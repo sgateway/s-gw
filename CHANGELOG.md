@@ -13,6 +13,9 @@ Notable changes to s-gw are documented here. The project follows [Semantic Versi
 
 - Documented the AppArmor settings the Anthropic sandbox needs on Ubuntu 24.04 and 26.04.
 - Approved 1Password reads and `s-gw onepassword import` work again on machines with a local op gate. When the resolved `op` has an executable `op.sgw-real` beside it, s-gw now uses that real CLI for approved executions and for import metadata listing instead of the agent-facing wrapper, which refused s-gw with "Direct 1Password CLI access is blocked by the s-gw op gate." Direct `op` calls and the unapproved `secret add-1password --verify` and `onepassword capture` paths still go through the gate.
+- Approving a request with "Always allow this request scope", or with a timed, until-logout or unlimited grant, now also approves the other pending requests that the new policy or grant covers, with an audit entry for each. Requests from other agents, other credentials, or actions the policy or grant does not match stay pending.
+- Pending requests older than 24 hours (the `s-gw requests cleanup` default) now expire whenever the console, menu bar or app lists requests, so 11-day-old prompts stop coming back. Audit history is kept, and approved requests are still only cleaned by `s-gw requests cleanup`.
+- The menu bar's policy section now reads "Policy: <agent> only", since "Always allow this request scope" covers only the requesting agent whatever the This agent / All agents picker shows.
 - MCP executions that run longer than the client waits for a tool call no longer lose their result. After 45 seconds `sgw_execute_request` and `sgw_run_execution` answer with `running: true` and a `runId`, and the new `sgw_wait_execution` tool returns the sanitized result when the command ends. Before, the client reported "Request timed out" while the command finished unseen.
 
 ## 0.1.22 - 2026-10-05
