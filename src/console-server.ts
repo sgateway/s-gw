@@ -352,7 +352,7 @@ async function handleApi(
   }
 
   if (req.method === "POST" && url.pathname === "/api/secrets") {
-    const body = await readJson(req);
+    const body = await readJson(req, { normalizeSyntaxError: true });
     const record = await addLocalSecret(store, {
       name: stringValue(body.name, "name"),
       type: secretType(body.type),
@@ -1027,7 +1027,10 @@ function consoleContentSecurityPolicy(nonce: string): string {
   ].join("; ");
 }
 
-async function readJson(req: IncomingMessage): Promise<Record<string, unknown>> {
+async function readJson(
+  req: IncomingMessage,
+  options: { normalizeSyntaxError?: boolean } = {}
+): Promise<Record<string, unknown>> {
   const chunks: Buffer[] = [];
   let size = 0;
 
@@ -1045,7 +1048,16 @@ async function readJson(req: IncomingMessage): Promise<Record<string, unknown>> 
     return {};
   }
 
-  const parsed = JSON.parse(Buffer.concat(chunks).toString("utf8")) as unknown;
+  const text = Buffer.concat(chunks).toString("utf8");
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch (error) {
+    if (options.normalizeSyntaxError && error instanceof SyntaxError) {
+      throw new HttpError(400, "Malformed JSON request body.");
+    }
+    throw error;
+  }
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
     throw new HttpError(400, "JSON body must be an object.");
   }
