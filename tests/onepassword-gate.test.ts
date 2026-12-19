@@ -101,8 +101,43 @@ describe.skipIf(process.platform === "win32")("1Password behind a local op gate"
     expect(status.command).toBe(path.join(binDir, "op.sgw-real"));
     expect(status.version).toBe("2.99.0-fake-real");
 
-    await expect(readOnePasswordReference(opRef("api", "credential"))).resolves.toBe(fakeSecret);
+    await expect(readOnePasswordReference(opRef("api", "credential"), "approved")).resolves.toBe(fakeSecret);
   });
+
+  it("keeps unapproved reads on the gate", async () => {
+    const failure = await readOnePasswordReference(opRef("api", "credential")).then(
+      () => undefined,
+      (error: unknown) => error
+    );
+    expect(failure).toBeInstanceOf(Error);
+    expect((failure as Error).message).toContain(GATE_MESSAGE);
+    expectNoSecret((failure as Error).message);
+  });
+
+  it("keeps secret add-1password --verify on the gate", async () => {
+    const result = runCli([
+      "secret", "add-1password",
+      "--name", "verify probe",
+      "--type", "api-token",
+      "--ref", opRef("api", "credential"),
+      "--verify"
+    ]);
+    expect(result.status).not.toBe(0);
+    expect(result.stderr).toContain(GATE_MESSAGE);
+    expectNoSecret(result.stdout + result.stderr);
+    expect(existsSync(path.join(sgwHome, "store.json"))).toBe(false);
+  }, 30_000);
+
+  it("keeps onepassword capture on the gate", async () => {
+    const result = runCli(
+      ["onepassword", "capture", "--text-stdin", "--vault", fakeVault, "--name", "capture probe"],
+      `OPENAI_API_KEY=${["sk", "-proj-", "gate_capture_probe_1234567890abcdef"].join("")}\n`
+    );
+    expect(result.status).not.toBe(0);
+    expect(result.stderr).toContain(GATE_MESSAGE);
+    expect(result.stdout + result.stderr).not.toContain("gate_capture_probe_1234567890abcdef");
+    expect(await new SecretStore().listHandles()).toHaveLength(0);
+  }, 30_000);
 
   it("runs a previously approved 1Password-backed broker request", async () => {
     const store = new SecretStore();
@@ -135,7 +170,7 @@ describe.skipIf(process.platform === "win32")("1Password behind a local op gate"
     expect(summary.stdout).toContain(tokenForHandle(record.handle));
     expect(summary.stdout).not.toContain(fakeSecret);
     expect(summary.stderr).not.toContain(GATE_MESSAGE);
-  });
+  }, 30_000);
 
   it("imports without companions through the CLI", async () => {
     const result = runCli(["onepassword", "import", "--vault", fakeVault]);
@@ -151,7 +186,7 @@ describe.skipIf(process.platform === "win32")("1Password behind a local op gate"
     const handles = await new SecretStore().listHandles();
     expect(handles).toHaveLength(2);
     expectNoSecret(await readFile(path.join(sgwHome, "store.json"), "utf8"));
-  });
+  }, 30_000);
 
   it("imports companion fields when asked", async () => {
     const result = runCli(["onepassword", "import", "--vault", fakeVault, "--include-companions"]);
@@ -167,7 +202,7 @@ describe.skipIf(process.platform === "win32")("1Password behind a local op gate"
       "password"
     ]);
     expect(await new SecretStore().listHandles()).toHaveLength(3);
-  });
+  }, 30_000);
 
   it("lists candidates on a dry run and writes nothing", async () => {
     const result = runCli(["onepassword", "import", "--vault", fakeVault, "--dry-run", "--include-companions"]);
@@ -178,7 +213,7 @@ describe.skipIf(process.platform === "win32")("1Password behind a local op gate"
     expect(output.candidates).toHaveLength(2);
     expect(output.candidates[0].companionFields).toHaveLength(1);
     expect(existsSync(path.join(sgwHome, "store.json"))).toBe(false);
-  });
+  }, 30_000);
 
   it("fails without printing secrets when only the gate is installed", async () => {
     await rm(path.join(binDir, "op.sgw-real"));
@@ -196,17 +231,17 @@ describe.skipIf(process.platform === "win32")("1Password behind a local op gate"
     expect(failure).toBeInstanceOf(Error);
     expect((failure as Error).message).toContain(GATE_MESSAGE);
     expectNoSecret((failure as Error).message);
-  });
+  }, 30_000);
 
   it("does not echo a secret when the real CLI itself fails", async () => {
-    const failure = await readOnePasswordReference(opRef("missing", "credential")).then(
+    const failure = await readOnePasswordReference(opRef("missing", "credential"), "approved").then(
       () => undefined,
       (error: unknown) => error
     );
     expect(failure).toBeInstanceOf(Error);
     expect((failure as Error).message).toMatch(/isn't an item/);
     expectNoSecret((failure as Error).message);
-  });
+  }, 30_000);
 });
 
 function gatedPath(): string {
@@ -218,7 +253,7 @@ function expectNoSecret(text: string): void {
   expect(text).not.toContain(fakeNote);
 }
 
-function runCli(args: string[]) {
+function runCli(args: string[], input?: string) {
   const env: NodeJS.ProcessEnv = {};
   for (const [key, value] of Object.entries(process.env)) {
     if (value !== undefined) env[key] = value;
@@ -228,6 +263,7 @@ function runCli(args: string[]) {
     cwd: repoRoot,
     encoding: "utf8",
     env,
+    input,
     timeout: 60_000
   });
 }
