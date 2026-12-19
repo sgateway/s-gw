@@ -580,6 +580,12 @@ struct ApprovalPromptCard: View {
       .labelsHidden()
       .help("Choose which agents can reuse this authorization")
 
+      if request.action.kind == "env_command" {
+        Text("Timed approval reuse requires matching command arguments and other grant details within the requester’s OS login session and the selected agent scope. The command preview may omit arguments or their boundaries.")
+          .font(.system(size: 11))
+          .foregroundStyle(.secondary)
+      }
+
       if model.isDeciding(request.id) {
         HStack(spacing: 7) {
           ProgressView().controlSize(.small)
@@ -651,10 +657,13 @@ struct ApprovalPromptCard: View {
         }
       }
 
-      Section("Policy") {
+      // The policy is always scoped to the requesting agent, whatever the picker says,
+      // so say so here instead of letting "All agents" imply otherwise.
+      Section("Policy: \(request.agentName) only") {
         Button("Always allow this request scope") {
           actions.approvePolicy(request.id)
         }
+        .help("Creates an allow policy for \(request.agentName) on this credential and command. Other agents still ask.")
       }
     }
   }

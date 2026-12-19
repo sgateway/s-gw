@@ -76,6 +76,9 @@ const emptyStoreLockStaleMs = 1_000;
 // stranded. Anything still "executing" past this window almost certainly lost its runner,
 // so we reap it back to a terminal failed state instead of bricking it forever.
 const staleExecutionMs = 10 * 60 * 1000;
+// Same defaults as `s-gw requests cleanup`. Pending requests past this age never reach the prompts.
+const defaultPendingRequestTtlMs = 24 * 60 * 60 * 1000;
+const defaultApprovedRequestTtlMs = 60 * 60 * 1000;
 const maxStoreBackups = 20;
 /**
  * Retained files inspected when rebuilding request/audit history after a history-free recovery.
@@ -177,6 +180,8 @@ export interface ApproveRequestWithPolicyResult {
   request: RequestRecord;
   rule: ApprovalPolicyRule;
   created: boolean;
+  // Other pending requests the policy now covers, approved in the same decision.
+  settled: RequestRecord[];
 }
 
 export interface ApproveRequestOptions {
@@ -959,6 +964,7 @@ export class SecretStore {
 
   async listRequests(stateOrOptions?: RequestState | RequestListOptions): Promise<RequestRecord[]> {
     await this.recoverStaleExecutions();
+    await this.expireStalePendingRequests();
     const store = await this.read();
     const options = typeof stateOrOptions === "string" ? { state: stateOrOptions } : stateOrOptions || {};
     let requests = sortRequestsForOperators(store.requests);
@@ -981,8 +987,8 @@ export class SecretStore {
         cleaned.push(...cleanupDuplicatePendingRequests(store, now));
       }
 
-      const pendingMs = options.pendingOlderThanMs ?? 24 * 60 * 60 * 1000;
-      const approvedMs = options.approvedOlderThanMs ?? 60 * 60 * 1000;
+      const pendingMs = options.pendingOlderThanMs ?? defaultPendingRequestTtlMs;
+      const approvedMs = options.approvedOlderThanMs ?? defaultApprovedRequestTtlMs;
       cleaned.push(...cleanupOldRequests(store, now, pendingMs, approvedMs));
 
       return {
@@ -1008,7 +1014,12 @@ export class SecretStore {
 
   async approveRequest(id: string, options: ApproveRequestOptions = {}): Promise<RequestRecord> {
     return this.updateRequest(id, (request, store) => {
-      approvePendingRequest(store, request, id, options);
+      const wasPending = request.state === "pending";
+      const now = new Date().toISOString();
+      approvePendingRequest(store, request, id, options, now);
+      if (wasPending && request.approvalGrantId) {
+        settleCoveredPendingRequests(store, request, now);
+      }
     });
   }
 
@@ -1058,7 +1069,8 @@ export class SecretStore {
       }
 
       approvePendingRequest(store, request, id, { mode: "per-transaction", agentScope: "same-agent" }, now, rule);
-      return { request, rule, created };
+      const settled = settleCoveredPendingRequests(store, request, now);
+      return { request, rule, created, settled };
     });
   }
 
@@ -1181,6 +1193,22 @@ export class SecretStore {
       recovered = reapStaleExecutions(mutable, new Date().toISOString());
     });
     return recovered;
+  }
+
+  // Nothing else expires pending requests on a normal install, so every feed that lists
+  // requests (console, menu bar, app) drops the stale ones here. Approved requests are left
+  // for `requests cleanup`; an agent may still be about to run them.
+  async expireStalePendingRequests(): Promise<RequestRecord[]> {
+    const store = await this.read();
+    const cutoff = Date.now() - defaultPendingRequestTtlMs;
+    const hasStale = store.requests.some((request) => {
+      return request.state === "pending" && Date.parse(request.createdAt) <= cutoff;
+    });
+    if (!hasStale) {
+      return [];
+    }
+
+    return this.mutate((mutable) => cleanupOldRequests(mutable, new Date().toISOString(), defaultPendingRequestTtlMs, 0));
   }
 
   /**
@@ -3876,6 +3904,84 @@ function approvePendingRequest(
       ? audit("request.approved_by_policy", `Approved execution request ${id} with approval policy ${policyRule.name}.`, request.handle, id)
       : audit("request.approved", `Approved execution request ${id}.`, request.handle, id)
   );
+}
+
+// After an operator approves `decided` with a policy or reusable grant, settle every other
+// pending request that a fresh request would now get auto-approved for. Anything the policy
+// or grant does not cover stays pending for the operator.
+function settleCoveredPendingRequests(store: StoreFile, decided: RequestRecord, nowIso: string): RequestRecord[] {
+  // Expired ones are not worth approving; nobody is waiting on them anymore.
+  cleanupOldRequests(store, nowIso, defaultPendingRequestTtlMs, 0);
+
+  const settled: RequestRecord[] = [];
+  for (const request of store.requests) {
+    if (request.state !== "pending" || request.id === decided.id) {
+      continue;
+    }
+    if (settlePendingRequestIfCovered(store, request, decided.id, nowIso)) {
+      settled.push(request);
+    }
+  }
+
+  return settled;
+}
+
+function settlePendingRequestIfCovered(store: StoreFile, request: RequestRecord, decidedId: string, nowIso: string): boolean {
+  const secret = store.secrets.find((item) => item.handle === request.handle);
+  if (!secret) {
+    return false;
+  }
+
+  try {
+    assertActionAllowed(secret, request.action);
+    assertBoundHandlesAllowed(store, request.handle, request.action);
+    assertCredentialBackedExecutableAllowed(request.action);
+  } catch {
+    // A fresh request would be refused outright, so leave this one for the operator.
+    return false;
+  }
+
+  const agentName = request.agentName || requestAgentName(request.reason);
+  const rule = matchingApprovalPolicyRuleForAction(store, secret, request.action, agentName, nowIso);
+  if (rule?.decision === "deny") {
+    return false;
+  }
+
+  if (rule?.decision === "allow") {
+    request.state = "approved";
+    request.approvedAt = nowIso;
+    request.updatedAt = nowIso;
+    request.approvalSource = "policy";
+    request.approvalPolicyRuleId = rule.id;
+    store.audit.push(audit(
+      "request.approved_by_policy",
+      `Approved pending request ${request.id} with approval policy ${rule.name} after request ${decidedId} was approved.`,
+      request.handle,
+      request.id
+    ));
+    return true;
+  }
+
+  // Legacy requests without a login session only match "always" grants, same as createApprovalGrant.
+  const grant = activeApprovalGrant(store, request.handle, request.action, agentName, nowIso, request.loginSessionId || "");
+  if (!grant) {
+    return false;
+  }
+
+  request.state = "approved";
+  request.approvedAt = nowIso;
+  request.updatedAt = nowIso;
+  request.approvalSource = "grant";
+  request.approvalGrantId = grant.id;
+  grant.lastRequestId = request.id;
+  grant.updatedAt = nowIso;
+  store.audit.push(audit(
+    "request.auto_approved",
+    `Approved pending request ${request.id} using approval grant ${grant.id} after request ${decidedId} was approved.`,
+    request.handle,
+    request.id
+  ));
+  return true;
 }
 
 function durablePolicyAgentName(request: RequestRecord): string {
