@@ -36,7 +36,8 @@ if (mode === 'readonly') {
     await closed;
     await waitFor(() => {
       try { return readFileSync(`/proc/${pid}/stat`, 'utf8').split(') ')[1].startsWith('Z '); }
-      catch (error) { if (error.code === 'ENOENT') return true; throw error; }
+      // A reap between open and read surfaces as ESRCH instead of ENOENT; both mean the process is gone.
+      catch (error) { if (error.code === 'ENOENT' || error.code === 'ESRCH') return true; throw error; }
     });
     await waitFor(() => !existsSync(path.join('/sys/fs/cgroup', group)));
     console.log(JSON.stringify({ detachedChildKilled: true, groupRemoved: true }));
