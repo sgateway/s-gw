@@ -21,7 +21,8 @@ describe("approval surface copy", () => {
   });
 
   it("explains timed grant matching and preview limits beside the menu bar agent picker", async () => {
-    const text = await readFile(path.join(repoRoot, "native/menu-bar-helper/Sources/HelperDashboard.swift"), "utf8");
+    // Windows checkouts get CRLF, and the snippet below spans two lines
+    const text = (await readFile(path.join(repoRoot, "native/menu-bar-helper/Sources/HelperDashboard.swift"), "utf8")).replace(/\r\n/g, "\n");
     const picker = text.indexOf(`Picker("Agent scope", selection: $agentScope)`);
     const choices = text.indexOf("if model.isDeciding(request.id)", picker);
     const guidance = text.slice(picker, choices);
