@@ -145,18 +145,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
 
   override init() {
     let env = ProcessInfo.processInfo.environment
-    let cwd = FileManager.default.currentDirectoryPath
-    let bundledRoot = Bundle.main.bundleURL
-      .deletingLastPathComponent()
-      .deletingLastPathComponent()
-    let discoveredRoot = FileManager.default.fileExists(
-      atPath: bundledRoot.appendingPathComponent("dist/cli.js").path
-    ) ? bundledRoot.path : cwd
-    let root = env["SGW_REPO_ROOT"] ?? discoveredRoot
-    let cli = env["SGW_CLI_PATH"] ?? URL(fileURLWithPath: root)
-      .appendingPathComponent("dist/cli.js")
-      .path
-    let node = env["SGW_NODE_PATH"] ?? "/usr/bin/env"
+    let runtime = HelperRuntimeLocator().resolve(
+      bundleURL: Bundle.main.bundleURL,
+      cwd: FileManager.default.currentDirectoryPath,
+      env: env
+    )
+    let root = runtime.repoRoot
+    let cli = runtime.cliPath
+    let node = runtime.nodePath
     let console = URL(string: env["SGW_CONSOLE_URL"] ?? "http://127.0.0.1:8718/")!
     let countMode = StatusCountMode.parse(UserDefaults.standard.string(forKey: Self.countModeDefaultsKey))
       ?? StatusCountMode.parse(env["SGW_MENU_BAR_COUNT_MODE"])
@@ -290,11 +286,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     refreshIncludesRuntimeStatus = shouldRefreshRuntimeStatus
     let loader = snapshotLoader
     let previousStatus = cachedStatus
+    let previousStatusCheckFailed = model.state.statusCheckFailed
 
     Task { [weak self] in
       let result = await Task.detached(priority: .utility) {
         loader.load(
           cachedStatus: previousStatus,
+          cachedStatusCheckFailed: previousStatusCheckFailed,
           refreshRuntimeStatus: shouldRefreshRuntimeStatus
         )
       }.value
