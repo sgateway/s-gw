@@ -26,6 +26,23 @@ export function requestTarget(request: RequestRecord): string {
   return request.action.injectEnv || "local command";
 }
 
+export function requestTargetPreview(request: RequestRecord): string {
+  const { action } = request;
+  if (action.kind === "http_request") {
+    try {
+      const url = new URL(action.http?.url || "");
+      if (url.protocol === "http:" || url.protocol === "https:") return `${url.origin}${url.pathname}`;
+    } catch {
+      // Older records can lack a parseable URL.
+    }
+    return "HTTPS operation";
+  }
+  if ((action.kind === "ssh_session" && action.ssh?.target) || action.workingDir || action.args[0] === "-e") {
+    return requestTarget(request);
+  }
+  return action.injectEnv || "local command";
+}
+
 export function relativeTime(iso?: string): string {
   if (!iso) return "-";
   const time = new Date(iso).getTime();
