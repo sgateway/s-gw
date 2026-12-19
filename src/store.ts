@@ -561,7 +561,8 @@ export class SecretStore {
       }
 
       const reference = decryptSecret(record.encrypted);
-      const value = await readOnePasswordReference(reference);
+      // Only the executor reaches this, after claiming an approved request or permit.
+      const value = await readOnePasswordReference(reference, "approved");
       if (options.cache !== false) {
         await this.storeOnePasswordCache(handle, value, request);
       }
