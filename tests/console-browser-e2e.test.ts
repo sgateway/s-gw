@@ -1,11 +1,12 @@
 import { spawn, type ChildProcess } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { startConsoleServer, type RunningConsoleServer } from "../src/console-server.js";
 import { ReleaseChecker } from "../src/update-check.js";
+import { sampleState } from "../src/console-ui/src/lib/sample-data.js";
 
 const CHROME_CANDIDATES = [
   "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
@@ -22,6 +23,7 @@ const chromePath = findChrome();
 const hasReactBuild = existsSync(path.join(repoRoot, "dist/console-ui/index.html"));
 const describeBrowser = chromePath && hasReactBuild ? describe : describe.skip;
 
+const probeRoot = process.env.SGW_TOAST_PROBE_ROOT;
 let tmpHome = "";
 let profileDir = "";
 let running: RunningConsoleServer | undefined;
@@ -54,6 +56,2237 @@ afterEach(async () => {
 });
 
 describeBrowser("React local console (real headless Chrome)", () => {
+  const addCredentialCases = [false, true].flatMap((nativeShell) =>
+    [200, 640].flatMap((height) => [false, true].flatMap((multiline) =>
+      [false, true].map((nameFocused) => ({ nativeShell, height, multiline, nameFocused }))))
+  );
+
+  it.each(addCredentialCases)(
+    "keeps Add credential reachable at 320x$height (native-shell=$nativeShell, multiline=$multiline, name-focused=$nameFocused)",
+    async ({ nativeShell, height, multiline, nameFocused }) => {
+      const client = await launchAddCredentialChrome();
+      const fixture = await mockAddCredentialConsole(client, nativeShell, height);
+      const trigger = nativeShell ? ".sgw-native-action-add" : ".sgw-topbar [data-slot=dialog-trigger]";
+      const dialog = "[data-slot=dialog-content]";
+      const scroller = `document.querySelector('${dialog} [data-add-credential-scroll]') ?? document.querySelector('${dialog}')`;
+      const nameField = 'input[placeholder="Name"]';
+      const typeField = '[role="combobox"]';
+      const providerField = 'input[placeholder^="Provider,"]';
+      const envField = 'input[placeholder^="Inject env,"]';
+      const commandField = 'input[placeholder^="Allowed command,"]';
+      const valueField = 'textarea[placeholder="Credential value"]';
+      const create = "[data-add-credential-create]";
+      const discard = '[data-slot=dialog-footer] button:not([data-add-credential-create])';
+      const close = "[data-slot=dialog-close]";
+      const errorMessage = "Synthetic Create failure";
+      const name = "Synthetic test credential";
+      const value = multiline
+        ? "  \tSynthetic café\n\n" + Array.from({ length: 48 }, (_, i) => `  generated line ${i} \t`).join("\n") + "\n  \n"
+        : "synthetic-unbroken-" + "x".repeat(4096);
+
+      const focusIs = (selector: string) => client.eval<boolean>(
+        `document.activeElement === document.querySelector(${JSON.stringify(selector)})`
+      );
+      const tabTo = async (selector: string) => {
+        await pressCredentialKey(client, "Tab", 9);
+        await waitFor(() => focusIs(`${dialog} ${selector}`), `focus on ${selector}`);
+      };
+      const insert = (text: string) => client.send("Input.insertText", { text });
+      const centerIsHittable = (selector: string) => client.eval<boolean>(`(() => {
+        const target = document.querySelector(${JSON.stringify(selector)});
+        const { x, y, width, height } = target.getBoundingClientRect();
+        return target.contains(document.elementFromPoint(x + width / 2, y + height / 2));
+      })()`);
+
+      await waitFor(() => client.eval<boolean>(`Boolean(document.querySelector(${JSON.stringify(trigger)}))`), "Add credential trigger");
+      await waitFor(() => fixture.refreshes > 0, "initial mocked state");
+      await waitFor(() => centerIsHittable(trigger), "Add credential trigger can be clicked");
+      await client.eval(`document.querySelector(${JSON.stringify(trigger)}).focus()`);
+      await pressCredentialKey(client, "Enter", 13);
+      await waitFor(() => client.eval<boolean>(`Boolean(document.querySelector('${dialog}'))`), "keyboard opens Add credential");
+      await waitFor(() => focusIs(`${dialog} ${nameField}`), "initial name focus");
+      expect(await client.eval<boolean>(`document.querySelector('${dialog} ${create}').disabled`)).toBe(true);
+      await insert(name);
+      expect(await client.eval<boolean>(`document.querySelector('${dialog} ${create}').disabled`)).toBe(true);
+      if (multiline) {
+        await tabTo(typeField);
+        await chooseSelectOption(client, `${dialog} ${typeField}`, "Private key");
+        await waitFor(() => focusIs(`${dialog} ${typeField}`), "focus returns from the type picker");
+        await tabTo(providerField);
+        await insert("synthetic-provider");
+        await tabTo(envField);
+        await insert("SYNTHETIC_TEST_VALUE");
+        await tabTo(commandField);
+        await insert("synthetic-command");
+      } else {
+        for (const field of [typeField, providerField, envField, commandField]) await tabTo(field);
+      }
+      await tabTo(valueField);
+      await insert(value);
+      await waitFor(() => client.eval<boolean>(`!document.querySelector('${dialog} ${create}').disabled`), "Create becomes enabled");
+
+      const layout = await client.eval<{ top: number; bottom: number; horizontalOverflow: number }>(`(() => {
+        const dialog = document.querySelector('${dialog}');
+        const { top, bottom } = dialog.getBoundingClientRect();
+        const centerY = (selector) => {
+          const { top, height } = dialog.querySelector(selector).getBoundingClientRect();
+          return top + height / 2;
+        };
+        return {
+          top, bottom, horizontalOverflow: dialog.scrollWidth - dialog.clientWidth,
+          createY: centerY('${create}'), closeY: centerY('${close}')
+        };
+      })()`);
+      expect(layout.top, `dialog outside viewport: ${JSON.stringify(layout)}`).toBeGreaterThanOrEqual(0);
+      expect(layout.bottom).toBeLessThanOrEqual(height);
+      expect(layout.horizontalOverflow).toBeLessThanOrEqual(1);
+      const valuePoint = await client.eval<{ x: number; y: number }>(`(() => {
+        const field = document.querySelector(${JSON.stringify(valueField)});
+        field.scrollIntoView({ block: "center" });
+        field.scrollTop = 0;
+        const { left, top, width, height } = field.getBoundingClientRect();
+        return { x: left + width / 2, y: top + height / 2 };
+      })()`);
+      await client.send("Input.dispatchMouseEvent", { type: "mouseWheel", ...valuePoint, deltaX: 0, deltaY: 600 });
+      await waitFor(
+        () => client.eval<boolean>(`document.querySelector(${JSON.stringify(valueField)}).scrollTop > 0`),
+        "wheel scrolls the long credential value"
+      );
+      await tabTo(create);
+      expect(await centerIsHittable(`${dialog} ${create}`)).toBe(true);
+      await tabTo(discard);
+      await tabTo(close);
+      expect(await centerIsHittable(`${dialog} ${close}`)).toBe(true);
+      await pressCredentialKey(client, "Tab", 9);
+      await waitFor(() => focusIs(`${dialog} ${nameField}`), "focus wraps to name");
+      await client.eval(`(${scroller}).scrollTop = 0`);
+      if (height === 200 || !(await centerIsHittable(`${dialog} ${create}`))) {
+        const rect = await client.eval<{ x: number; y: number }>(`(() => {
+          const { left, top } = (${scroller}).getBoundingClientRect();
+          return { x: left + 8, y: top + 12 };
+        })()`);
+        await client.send("Input.dispatchMouseEvent", { type: "mouseWheel", ...rect, deltaX: 0, deltaY: 600 });
+        await waitFor(() => client.eval<boolean>(`(${scroller}).scrollTop > 0`), "wheel scrolls dialog");
+        expect(await centerIsHittable(`${dialog} ${create}`)).toBe(true);
+      }
+
+      const expected = JSON.stringify({
+        name,
+        type: multiline ? "private-key" : "api-token",
+        ...(multiline ? { provider: "synthetic-provider", injectEnv: "SYNTHETIC_TEST_VALUE" } : {}),
+        allowedCommands: multiline ? ["synthetic-command"] : [],
+        value,
+        backend: "keychain"
+      });
+      await clickElement(client, `${dialog} ${create}`);
+      await waitFor(() => fixture.posts.length === 1, "mock receives Create POST");
+      expect(fixture.posts[0]!.body === expected).toBe(true);
+      expect(await client.eval<boolean>(`document.querySelector('${dialog} ${create}').disabled`)).toBe(true);
+      await clickElement(client, `${dialog} ${create}`);
+      expect(fixture.posts).toHaveLength(1);
+
+      const expectVisibleFailure = async (post: number) => {
+        if (nameFocused) {
+          await client.eval(`document.querySelector(${JSON.stringify(nameField)}).scrollIntoView({ block: "nearest" })`);
+          await clickElement(client, `${dialog} ${nameField}`);
+          await waitFor(() => focusIs(`${dialog} ${nameField}`), "user focuses Name while Create is pending");
+        }
+        await fixture.reply(fixture.posts[post]!.id, 503, { error: errorMessage });
+        await waitFor(() => client.eval<boolean>(`[...document.querySelectorAll('[data-sonner-toast] [data-title]')]
+          .filter((node) => node.textContent === ${JSON.stringify(errorMessage)}).length === ${post + 1}
+          && !document.querySelector('${dialog} ${create}').disabled`), "one original error toast per Create attempt");
+        const errorState = await client.eval(`(() => {
+          const modal = document.querySelector('${dialog}');
+          const feedback = modal.querySelector('[role=alert]');
+          const range = document.createRange();
+          if (feedback) range.selectNodeContents(feedback);
+          const rects = [...range.getClientRects()];
+          const visible = rects.length > 0 && rects.every(({ left, top, right, bottom }) =>
+            left >= 0 && top >= 0 && right <= innerWidth && bottom <= innerHeight
+            && feedback.contains(document.elementFromPoint((left + right) / 2, (top + bottom) / 2)));
+          const submit = modal.querySelector('${create}');
+          return {
+            text: feedback?.textContent,
+            unoccluded: visible,
+            focus: document.activeElement === submit
+              ? "Retry Create"
+              : document.activeElement?.getAttribute("placeholder") ?? document.activeElement?.getAttribute("data-slot")
+          };
+        })()`);
+        expect(errorState).toEqual({ text: "Save unconfirmed", unoccluded: true, focus: nameFocused ? "Name" : "Retry Create" });
+        expect(await client.eval<boolean>(`document.querySelector('${dialog}')?.innerText.includes('Attempt ${post + 1} may still take effect')`)).toBe(true);
+        expect(await centerIsHittable(`${dialog} ${nameFocused ? nameField : create}`)).toBe(true);
+        expect(await centerIsHittable(`${dialog} ${close}`)).toBe(true);
+
+        const { root } = await client.send("DOM.getDocument") as { root: { nodeId: number } };
+        const { nodeId } = await client.send("DOM.querySelector", {
+          nodeId: root.nodeId, selector: `${dialog} [role=alert]`
+        }) as { nodeId: number };
+        const { nodes } = await client.send("Accessibility.getPartialAXTree", {
+          nodeId, fetchRelatives: false
+        }) as { nodes: Array<{ ignored: boolean; role: { value: string } }> };
+        expect(nodes[0]).toMatchObject({ ignored: false, role: { value: "alert" } });
+        expect((await client.eval<string>(`document.querySelector(${JSON.stringify(valueField)}).value`)) === value).toBe(true);
+        expect(fixture.posts).toHaveLength(post + 1);
+      };
+
+      await expectVisibleFailure(0);
+      if (nameFocused) {
+        for (const field of [typeField, providerField, envField, commandField, valueField, create]) await tabTo(field);
+      }
+      await pressCredentialKey(client, "Enter", 13);
+      await waitFor(() => fixture.posts.length === 2, "mock receives keyboard retry");
+      expect(fixture.posts[1]!.body === expected).toBe(true);
+      expect(await client.eval<boolean>(`Boolean(document.querySelector('${dialog} [role=alert]'))`)).toBe(false);
+      await expectVisibleFailure(1);
+
+      if (nameFocused && !(await centerIsHittable(`${dialog} ${create}`))) {
+        const wheelTarget = await client.eval<{ x: number; y: number }>(`(() => {
+          const { left, top } = (${scroller}).getBoundingClientRect();
+          return { x: left + 8, y: top + 12 };
+        })()`);
+        await client.send("Input.dispatchMouseEvent", { type: "mouseWheel", ...wheelTarget, deltaX: 0, deltaY: 600 });
+        await waitFor(() => centerIsHittable(`${dialog} ${create}`), "pointer can reach Create after scrolling");
+      }
+      await clickElement(client, `${dialog} ${create}`);
+      await waitFor(() => fixture.posts.length === 3, "mock receives pointer retry");
+      expect(fixture.posts[2]!.body === expected).toBe(true);
+      const refreshes = fixture.refreshes;
+      await fixture.reply(fixture.posts[2]!.id, 200, { handle: "synthetic-handle" });
+      await waitFor(() => fixture.refreshes > refreshes, "success refreshes mocked state");
+      await waitFor(() => focusIs(trigger), "focus returns after success");
+
+      // Moving away from the submit point lets a hovered toast stack collapse.
+      const hadExpandedToast = await client.eval<boolean>(`Boolean(document.querySelector('[data-sonner-toast][data-expanded="true"]'))`);
+      await client.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: 1, y: 1 });
+      if (hadExpandedToast) {
+        await waitFor(() => client.eval<boolean>(`!document.querySelector('[data-sonner-toast][data-expanded="true"]')`), "toast stack collapses as the pointer leaves");
+      }
+      await waitFor(() => centerIsHittable(trigger), "Add credential trigger can be clicked again");
+      await clickElement(client, trigger);
+      await waitFor(() => focusIs(`${dialog} ${nameField}`), "pointer reopen");
+      expect(await client.eval<string>(`document.querySelector(${JSON.stringify(valueField)}).value`)).toBe("");
+      expect(await client.eval<boolean>(`Boolean(document.querySelector('${dialog} [role=alert]'))`)).toBe(true);
+      expect(await centerIsHittable(`${dialog} ${close}`)).toBe(true);
+      await clickElement(client, `${dialog} ${close}`);
+      await waitFor(() => focusIs(trigger), "focus returns after Close");
+
+      await pressCredentialKey(client, "Enter", 13);
+      await waitFor(() => focusIs(`${dialog} ${nameField}`), "keyboard reopen after Close");
+      await pressCredentialKey(client, "Escape", 27);
+      await waitFor(() => focusIs(trigger), "focus returns after Escape");
+      expect(fixture.posts).toHaveLength(3);
+      expect(fixture.unexpected).toEqual([]);
+    },
+    45_000
+  );
+
+  const pendingDraftCases = [false, true].flatMap((nativeShell) =>
+    [200, 640].flatMap((height) =>
+      ["all", "optional", "type", "restored", "unchanged"].map((mode) => ({ nativeShell, height, mode }))
+    )
+  );
+
+  it.each(pendingDraftCases)(
+    "preserves edits made during Create (native=$nativeShell, height=$height, mode=$mode)",
+    async ({ nativeShell, height, mode }) => {
+      const client = await launchAddCredentialChrome();
+      const fixture = await mockAddCredentialConsole(client, nativeShell, height);
+      const form = credentialFixtureControls(client, nativeShell);
+      const fields = {
+        name: form.name,
+        value: form.value,
+        provider: `${form.dialog} input[placeholder^="Provider,"]`,
+        injectEnv: `${form.dialog} input[placeholder^="Inject env,"]`,
+        command: `${form.dialog} input[placeholder^="Allowed command,"]`
+      };
+      const type = `${form.dialog} [role=combobox]`;
+      const initial = {
+        name: "Synthetic submitted draft",
+        value: "  \tsynthetic first line\nsynthetic café \t\n",
+        provider: "synthetic-original-provider",
+        injectEnv: "SYNTHETIC_ORIGINAL_ENV",
+        command: "synthetic-original-command",
+        type: "API token"
+      };
+      const newer = {
+        name: "Synthetic unsent draft",
+        value: "  \tsynthetic newer line\n\nβ  \t\n",
+        provider: "synthetic-new-provider",
+        injectEnv: "SYNTHETIC_NEW_ENV",
+        command: "synthetic-new-command",
+        type: initial.type
+      };
+      const expectedBody = (draft: typeof initial) => JSON.stringify({
+        name: draft.name,
+        type: draft.type === "Private key" ? "private-key" : "api-token",
+        provider: draft.provider,
+        injectEnv: draft.injectEnv,
+        allowedCommands: [draft.command],
+        value: draft.value,
+        backend: "keychain"
+      });
+      const readDraft = () => client.eval<typeof initial>(`(() => {
+        const fields = ${JSON.stringify(fields)};
+        return {
+          ...Object.fromEntries(Object.entries(fields).map(([key, selector]) => [key, document.querySelector(selector).value])),
+          type: document.querySelector(${JSON.stringify(type)}).textContent.trim()
+        };
+      })()`);
+      const submit = () => client.eval(`document.querySelector('${form.create}').click()`);
+      const dialogOpen = () => client.eval<boolean>(`Boolean(document.querySelector('${form.dialog}'))`);
+
+      await form.open();
+      for (const field of Object.keys(fields) as Array<keyof typeof fields>) {
+        await form.enter(fields[field], initial[field]);
+      }
+      await submit();
+      await waitFor(() => fixture.posts.length === 1, "original Create request");
+      expect(fixture.posts[0]!.body === expectedBody(initial)).toBe(true);
+      expect(await form.disabled()).toBe(true);
+
+      const expectedDraft = { ...initial };
+      let focusAfterEdit = fields.command;
+      if (mode === "all" || mode === "optional") {
+        for (const field of ["provider", "injectEnv", "command", "name", "value"] as const) {
+          if (mode === "optional" && (field === "name" || field === "value")) continue;
+          await form.enter(fields[field], newer[field]);
+          expectedDraft[field] = newer[field];
+          focusAfterEdit = fields[field];
+        }
+      } else if (mode === "type") {
+        await client.eval(`document.querySelector(${JSON.stringify(type)}).scrollIntoView({ block: "nearest" })`);
+        await chooseSelectOption(client, type, "Private key");
+        await waitFor(() => form.focused(type), "focus returns to selected type");
+        expectedDraft.type = "Private key";
+        focusAfterEdit = type;
+      } else if (mode === "restored") {
+        await form.enter(fields.name, newer.name);
+        expect(await form.read(fields.name)).toBe(newer.name);
+        await form.enter(fields.name, initial.name);
+        focusAfterEdit = fields.name;
+      }
+      const pendingDraft = await readDraft();
+      expect(JSON.stringify(pendingDraft) === JSON.stringify(expectedDraft)).toBe(true);
+      expect(await form.focused(focusAfterEdit)).toBe(true);
+      expect(await form.disabled()).toBe(true);
+      expect(fixture.posts).toHaveLength(1);
+
+      const before = fixture.refreshes;
+      await client.eval(`(() => {
+        window.syntheticSuccessAt = null;
+        new MutationObserver(() => {
+          if (window.syntheticSuccessAt === null && [...document.querySelectorAll('[data-sonner-toast] [data-title]')]
+              .some((title) => title.textContent === "Credential handle created")) {
+            window.syntheticSuccessAt = performance.now();
+          }
+        }).observe(document.body, { subtree: true, childList: true });
+      })()`);
+      const releasedAt = await client.eval<number>("performance.now()");
+      await fixture.reply(fixture.posts[0]!.id, 200, { handle: "synthetic-original-handle" });
+      await waitFor(() => fixture.refreshes === before + 1, "original success refreshes once");
+      await waitFor(() => client.eval<boolean>("window.syntheticSuccessAt !== null"), "immediate success toast");
+      const toastDelay = await client.eval<number>(`window.syntheticSuccessAt - ${releasedAt}`);
+      expect(toastDelay).toBeGreaterThanOrEqual(0);
+      expect(toastDelay).toBeLessThan(500);
+      const stayedOpen = await dialogOpen();
+      const keptFocus = await form.focused(focusAfterEdit);
+      if (!stayedOpen) await form.open();
+      const after = await readDraft();
+      const receipt = {
+        submittedMatches: fixture.posts[0]!.body === expectedBody(initial),
+        pendingMatches: JSON.stringify(pendingDraft) === JSON.stringify(expectedDraft),
+        afterMatches: JSON.stringify(after) === JSON.stringify(mode === "unchanged" ? { ...initial, name: "", value: "" } : expectedDraft),
+        stayedOpen, keptFocus,
+        refreshes: fixture.refreshes - before, posts: fixture.posts.length, toastDelay
+      };
+      const key = `${nativeShell ? "compact" : "regular"}-${height}-${mode}`;
+      // receipts are only for manual review runs; CI checks the assertions below
+      if (probeRoot) writeFileSync(path.join(probeRoot, key + ".json"), JSON.stringify(receipt, null, 2) + "\n");
+
+      expect(fixture.posts).toHaveLength(1);
+      expect(fixture.refreshes).toBe(before + 1);
+      if (mode === "unchanged") {
+        expect(stayedOpen).toBe(false);
+        expect(JSON.stringify(after) === JSON.stringify({ ...initial, name: "", value: "" })).toBe(true);
+        expect(await form.focused(form.name)).toBe(true);
+      } else {
+        expect(stayedOpen).toBe(true);
+        expect(JSON.stringify(after) === JSON.stringify(expectedDraft)).toBe(true);
+        expect(keptFocus).toBe(true);
+        expect(await form.disabled()).toBe(false);
+        expect(await form.inlineAlert()).toBe(false);
+        await submit();
+        await waitFor(() => fixture.posts.length === 2, "explicitly submits the retained draft");
+        expect(fixture.posts[1]!.body === expectedBody(expectedDraft)).toBe(true);
+        await fixture.reply(fixture.posts[1]!.id, 200, { handle: "synthetic-second-handle" });
+        await waitFor(() => fixture.refreshes === before + 2, "explicit success refreshes once");
+        await waitFor(async () => !(await dialogOpen()), "next unchanged submission clears and closes");
+      }
+      expect(fixture.unexpected).toEqual([]);
+    },
+    45_000
+  );
+
+  const deferredCredentialCases = [
+    { nativeShell: false, reopen: true, success: false, type: "API token", kind: "api-token" },
+    { nativeShell: false, reopen: true, success: true, type: "Private key", kind: "private-key" },
+    { nativeShell: false, reopen: false, success: false, type: "Password", kind: "password" },
+    { nativeShell: false, reopen: false, success: true, type: "Credential pair", kind: "credential" },
+    { nativeShell: true, reopen: true, success: false, type: "Access key", kind: "access-key" },
+    { nativeShell: true, reopen: true, success: true, type: "Private key", kind: "private-key" },
+    { nativeShell: true, reopen: false, success: false, type: "Password", kind: "password" },
+    { nativeShell: true, reopen: false, success: true, type: "API token", kind: "api-token" }
+  ];
+
+  it.each(deferredCredentialCases)(
+    "isolates Add credential deferred results (native-shell=$nativeShell, reopened=$reopen, success=$success)",
+    async ({ nativeShell, reopen, success, type, kind }) => {
+      const client = await launchAddCredentialChrome();
+      const fixture = await mockAddCredentialConsole(client, nativeShell, reopen ? 200 : 640);
+      const form = credentialFixtureControls(client, nativeShell);
+      const marker = "SYNTHETIC-OLD-" + "XY".repeat(18);
+      const original = `  \t${marker}\r\n\r\nsynthetic café \t\r\n`;
+      const expectedValue = original.replaceAll("\r\n", "\n");
+      const newName = "new synthetic draft";
+      const newValue = "  \tNEW-SYNTHETIC-DRAFT\n\nβ  \n";
+      const reason = "Credential helper status 17. Unlock the user keyring.";
+
+      await form.open();
+      await form.enter(form.name, "old synthetic draft");
+      await client.eval(`document.querySelector('${form.dialog} [role=combobox]').scrollIntoView({ block: "nearest" })`);
+      await chooseSelectOption(client, `${form.dialog} [role=combobox]`, type);
+      await waitFor(() => form.focused(`${form.dialog} [role=combobox]`), "focus returns from the type picker");
+      await form.enter(form.value, original);
+      expect((await form.read(form.value)) === expectedValue).toBe(true);
+      await form.submit();
+      await waitFor(() => fixture.posts.length === 1, "old POST");
+      expect(fixture.posts[0]!.body === JSON.stringify({
+        name: "old synthetic draft", type: kind, allowedCommands: [], value: expectedValue, backend: "keychain"
+      })).toBe(true);
+      await form.escape();
+      await form.open();
+      await form.enter(form.name, newName);
+      await form.enter(form.value, newValue);
+      expect(await form.disabled()).toBe(true);
+      if (!reopen) await form.escape();
+
+      const beforeResponse = fixture.refreshes;
+      const legacyError = `${reason} Input: ${JSON.stringify(expectedValue)}`;
+      if (success) {
+        await fixture.reply(fixture.posts[0]!.id, 200, { handle: "synthetic-old-handle" });
+        await waitFor(() => fixture.refreshes === beforeResponse + 1, "old success refreshes once");
+      } else {
+        await fixture.reply(fixture.posts[0]!.id, 503, { error: legacyError });
+        await waitFor(() => client.eval<boolean>(`document.querySelector('[data-sonner-toast] [data-title]')
+          ?.textContent === ${JSON.stringify(legacyError)}`), "old failure uses immediate legacy toast");
+        if (reopen) await waitFor(async () => !(await form.disabled()), "old failure releases busy state");
+      }
+
+      if (reopen) {
+        expect((await form.read(form.name)) === newName).toBe(true);
+        expect((await form.read(form.value)) === newValue).toBe(true);
+        expect(await form.focused(form.value)).toBe(true);
+        expect(await form.inlineAlert()).toBe(!success);
+        await form.escape();
+      }
+      const toastText = success ? "Credential handle created" : reason;
+      await waitFor(() => client.eval<boolean>(`document.body.innerText.includes(${JSON.stringify(toastText)})`), "old result toast after close");
+      expect(await client.eval<boolean>(`document.body.innerText.includes(${JSON.stringify(marker)})`)).toBe(!success);
+      if (!success) expect(fixture.refreshes).toBe(beforeResponse);
+
+      await form.open();
+      expect((await form.read(form.name)) === newName).toBe(true);
+      expect((await form.read(form.value)) === newValue).toBe(true);
+      expect(await form.inlineAlert()).toBe(!success);
+      expect(await form.disabled()).toBe(false);
+      expect(fixture.posts).toHaveLength(1);
+      await form.escape();
+      expect(fixture.unexpected).toEqual([]);
+    },
+    45_000
+  );
+
+  it.each([false, true].flatMap((nativeShell) => [200, 640].map((height) => ({ nativeShell, height }))))(
+    "does not restore a late check after navigation (native-shell=$nativeShell, height=$height)",
+    async ({ nativeShell, height }) => {
+      const client = await launchAddCredentialChrome();
+      const fixture = await mockAddCredentialConsole(client, nativeShell, height);
+      const form = credentialFixtureControls(client, nativeShell);
+      await form.open();
+      await form.enter(form.name, "example handle");
+      await form.enter(form.value, "example value");
+      await form.submit();
+      await waitFor(() => fixture.posts.length === 1, "Create POST before navigation");
+      await client.eval(`(() => {
+        const original = location.pathname + location.search;
+        history.pushState({}, '', '/overview' + location.search);
+        window.dispatchEvent(new PopStateEvent('popstate'));
+        history.pushState({}, '', original);
+        window.dispatchEvent(new PopStateEvent('popstate'));
+        window.dispatchEvent(new PopStateEvent('popstate'));
+      })()`);
+      await fixture.reply(fixture.posts[0]!.id, 503, { error: "Example provider error" });
+      await waitFor(() => form.inlineAlert(), "late failure is visible");
+      expect(await client.eval<boolean>(`Boolean(document.querySelector('[data-add-credential-check]'))`)).toBe(false);
+      expect(await form.read(form.name)).toBe("example handle");
+      expect(await form.read(form.value)).toBe("example value");
+      expect(fixture.posts).toHaveLength(1);
+      expect(fixture.unexpected).toEqual([]);
+    },
+    45_000
+  );
+
+  it.each([false, true].flatMap((nativeShell) => [200, 640].map((height) => ({ nativeShell, height }))))(
+    "serializes checks across invalidated attempts (native-shell=$nativeShell, height=$height)",
+    async ({ nativeShell, height }) => {
+      const client = await launchAddCredentialChrome();
+      const fixture = await mockAddCredentialConsole(client, nativeShell, height);
+      const form = credentialFixtureControls(client, nativeShell);
+      await form.open();
+      await form.enter(form.name, "example handle");
+      await form.enter(form.value, "example value");
+      await form.submit();
+      await waitFor(() => fixture.posts.length === 1, "first Create POST");
+      await fixture.reply(fixture.posts[0]!.id, 503, { error: "Example provider error" });
+      await waitFor(() => client.eval<boolean>(`Boolean(document.querySelector('[data-add-credential-check]'))`), "first check action");
+      await client.eval(`(() => {
+        window.SGW_CONSOLE_TOKEN = 'synthetic-console-token';
+        window.__credentialChecks = [];
+        const original = window.fetch;
+        window.fetch = (input, options) => input === '/api/state'
+          ? new Promise((resolve) => { window.__credentialChecks.push(() => {
+              const reply = new Response(JSON.stringify({ status: { daemonRunning: true }, handles: [] }),
+                { status: 200, headers: { 'Content-Type': 'application/json' } });
+              Object.defineProperty(reply, 'url', { value: location.origin + '/api/state' });
+              resolve(reply);
+            }); })
+          : original(input, options);
+      })()`);
+      await clickElement(client, "[data-add-credential-check]");
+      await waitFor(() => client.eval<boolean>(`window.__credentialChecks.length === 1`), "first check is pending");
+      await form.enter(form.name, "changed draft");
+      await form.submit();
+      await waitFor(() => fixture.posts.length === 2, "explicit second Create POST");
+      await fixture.reply(fixture.posts[1]!.id, 503, { error: "Example provider error" });
+      await waitFor(() => client.eval<boolean>(`document.querySelector('[data-add-credential-check]')?.disabled === true`), "second check waits for first");
+      expect(await client.eval<number>(`window.__credentialChecks.length`)).toBe(1);
+      await client.eval(`window.__credentialChecks[0]()`);
+      await waitFor(() => client.eval<boolean>(`document.querySelector('[data-add-credential-check]')?.disabled === false`), "second check becomes available");
+      await clickElement(client, "[data-add-credential-check]");
+      await waitFor(() => client.eval<boolean>(`window.__credentialChecks.length === 2`), "explicit second check");
+      await client.eval(`window.__credentialChecks[1]()`);
+      await waitFor(() => client.eval<boolean>(`document.body.innerText.includes('Matching label not seen in this check.')`), "second check hint");
+      expect(fixture.posts).toHaveLength(2);
+      expect(fixture.unexpected).toEqual([]);
+    },
+    45_000
+  );
+
+  it.each([false, true].flatMap((nativeShell) => [200, 640].map((height) => ({ nativeShell, height }))))(
+    "retains earlier uncertainty across discard and edited retry success (native-shell=$nativeShell, height=$height)",
+    async ({ nativeShell, height }) => {
+      const client = await launchAddCredentialChrome();
+      const fixture = await mockAddCredentialConsole(client, nativeShell, height);
+      const form = credentialFixtureControls(client, nativeShell);
+      const discard = `${form.dialog} [data-slot=dialog-footer] button:not([data-add-credential-create])`;
+      const warningAssociated = () => client.eval<boolean>(`(() => {
+        const submit = document.querySelector(${JSON.stringify(form.create)});
+        const warning = document.getElementById(submit?.getAttribute('aria-describedby'));
+        return Boolean(warning?.textContent?.includes('Attempt 1 may still take effect'));
+      })()`);
+      await form.open();
+      await form.enter(form.name, "first example");
+      await form.enter(form.value, "first value");
+      await form.submit();
+      await waitFor(() => fixture.posts.length === 1, "first Create POST");
+      await fixture.reply(fixture.posts[0]!.id, 503, { error: "Example provider error" });
+      await waitFor(() => form.inlineAlert(), "first outcome remains unconfirmed");
+      await client.eval(`document.querySelector(${JSON.stringify(discard)}).focus()`);
+      await pressCredentialKey(client, "Enter", 13);
+      await waitFor(() => client.eval<boolean>(`Boolean(document.querySelector('[data-slot=alert-dialog-action]'))`), "discard confirmation");
+      await client.eval(`document.querySelector('[data-slot=alert-dialog-action]').focus()`);
+      await pressCredentialKey(client, "Enter", 13);
+      await waitFor(() => form.focused(form.name), "discard completes");
+      expect(await client.eval<boolean>(`document.body.innerText.includes('Attempt 1 may still take effect')`)).toBe(true);
+      await form.enter(form.name, "second example");
+      await form.enter(form.value, "second value");
+      expect(await warningAssociated()).toBe(true);
+      await form.submit();
+      await waitFor(() => fixture.posts.length === 2, "explicit retry POST");
+      expect(await warningAssociated()).toBe(true);
+      await form.enter(form.name, "later draft");
+      const refreshes = fixture.refreshes;
+      await fixture.reply(fixture.posts[1]!.id, 200, { handle: "fixture-handle" });
+      await waitFor(() => fixture.refreshes > refreshes, "successful retry refreshes");
+      expect(await client.eval<boolean>(`document.body.innerText.includes('Attempt 1 may still take effect')`)).toBe(true);
+      expect(await warningAssociated()).toBe(true);
+      expect((await form.read(form.name)) === "later draft").toBe(true);
+      expect(fixture.posts).toHaveLength(2);
+      expect(fixture.unexpected).toEqual([]);
+    },
+    45_000
+  );
+
+  it.each([false, true])(
+    "shows a still-pending check after reopening (native-shell=%s)",
+    async (nativeShell) => {
+      const client = await launchAddCredentialChrome();
+      const fixture = await mockAddCredentialConsole(client, nativeShell, 640);
+      const form = credentialFixtureControls(client, nativeShell);
+      await form.open();
+      await form.enter(form.name, "example handle");
+      await form.enter(form.value, "example value");
+      await form.submit();
+      await waitFor(() => fixture.posts.length === 1, "Create POST");
+      await fixture.reply(fixture.posts[0]!.id, 503, { error: "Example provider error" });
+      await waitFor(() => client.eval<boolean>(`Boolean(document.querySelector('[data-add-credential-check]'))`), "check action appears");
+      await client.eval(`(() => {
+        window.SGW_CONSOLE_TOKEN = 'synthetic-console-token';
+        const original = window.fetch;
+        window.fetch = (input, options) => input === '/api/state'
+          ? new Promise((resolve) => { window.__finishPendingCheck = () => {
+              const reply = new Response(JSON.stringify({ status: { daemonRunning: true }, handles: [] }),
+                { status: 200, headers: { 'Content-Type': 'application/json' } });
+              Object.defineProperty(reply, 'url', { value: location.origin + '/api/state' });
+              resolve(reply);
+            }; })
+          : original(input, options);
+      })()`);
+      await clickElement(client, "[data-add-credential-check]");
+      await waitFor(() => client.eval<boolean>(`typeof window.__finishPendingCheck === 'function'`), "check is pending");
+      await form.escape();
+      await form.open();
+      expect(await client.eval<boolean>(`document.body.innerText.includes('A credential check is still running')`)).toBe(true);
+      await client.eval(`window.__finishPendingCheck()`);
+      await waitFor(() => client.eval<boolean>(`!document.body.innerText.includes('A credential check is still running')`), "pending warning clears on response");
+      expect(await client.eval<boolean>(`document.body.innerText.includes('Attempt 1 may still take effect')`)).toBe(true);
+      expect(fixture.posts).toHaveLength(1);
+      expect(fixture.unexpected).toEqual([]);
+    },
+    45_000
+  );
+
+  it.each([false, true])(
+    "keeps an unknown check warning after reopening (native-shell=%s)",
+    async (nativeShell) => {
+      const client = await launchAddCredentialChrome();
+      const fixture = await mockAddCredentialConsole(client, nativeShell, 640);
+      const form = credentialFixtureControls(client, nativeShell);
+      await form.open();
+      await form.enter(form.name, "example handle");
+      await form.enter(form.value, "example value");
+      await form.submit();
+      await waitFor(() => fixture.posts.length === 1, "Create POST");
+      await fixture.reply(fixture.posts[0]!.id, 503, { error: "Example provider error" });
+      await waitFor(() => client.eval<boolean>(`Boolean(document.querySelector('[data-add-credential-check]'))`), "check action appears");
+      await client.eval(`(() => {
+        window.SGW_CONSOLE_TOKEN = 'synthetic-console-token';
+        const original = window.fetch;
+        window.fetch = (input, options) => input === '/api/state'
+          ? Promise.reject(new Error('Synthetic transport failure')) : original(input, options);
+      })()`);
+      await clickElement(client, "[data-add-credential-check]");
+      await waitFor(() => client.eval<boolean>(`document.body.innerText.includes('Check did not return.')`), "unknown check warning");
+      expect(await client.eval<boolean>(`document.querySelector('[data-add-credential-check]')?.disabled === true`)).toBe(true);
+      await form.escape();
+      await form.open();
+      expect(await client.eval<boolean>(`document.body.innerText.includes('Checking again could overlap recovery.')`)).toBe(true);
+      expect(await form.read(form.name)).toBe("example handle");
+      expect(await form.read(form.value)).toBe("example value");
+      expect(fixture.posts).toHaveLength(1);
+      expect(fixture.unexpected).toEqual([]);
+    },
+    45_000
+  );
+
+  it.each([false, true])(
+    "drops a credential check after the draft changes (native-shell=%s)",
+    async (nativeShell) => {
+      const client = await launchAddCredentialChrome();
+      const fixture = await mockAddCredentialConsole(client, nativeShell, 640);
+      const form = credentialFixtureControls(client, nativeShell);
+      await form.open();
+      await form.enter(form.name, "example handle");
+      await form.enter(form.value, "example value");
+      await form.submit();
+      await waitFor(() => fixture.posts.length === 1, "initial Create POST");
+      await fixture.reply(fixture.posts[0]!.id, 503, { error: "Example provider error" });
+      await waitFor(() => client.eval<boolean>(`Boolean(document.querySelector('[data-add-credential-check]'))`), "check action appears");
+      await client.eval(`(() => {
+        window.SGW_CONSOLE_TOKEN = 'synthetic-console-token';
+        const original = window.fetch;
+        window.fetch = (input, options) => input === '/api/state'
+          ? new Promise((resolve) => { window.__resolveCredentialCheck = () => {
+              const reply = new Response(JSON.stringify({ status: { daemonRunning: true }, handles: [] }),
+                { status: 200, headers: { 'Content-Type': 'application/json' } });
+              Object.defineProperty(reply, 'url', { value: location.origin + '/api/state' });
+              resolve(reply);
+            }; })
+          : original(input, options);
+      })()`);
+      await clickElement(client, "[data-add-credential-check]");
+      await waitFor(() => client.eval<boolean>(`typeof window.__resolveCredentialCheck === 'function'`), "check is pending");
+      await form.enter(form.name, "changed draft");
+      await client.eval(`window.__resolveCredentialCheck()`);
+      await client.eval(`new Promise((resolve) => setTimeout(resolve, 0))`);
+      expect(await client.eval<boolean>(`document.body.innerText.includes('Matching label')`)).toBe(false);
+      expect(await form.read(form.name)).toBe("changed draft");
+      expect(await form.read(form.value)).toBe("example value");
+      expect(fixture.posts).toHaveLength(1);
+      expect(fixture.unexpected).toEqual([]);
+    },
+    45_000
+  );
+
+  it.each([false, true])(
+    "keeps and discards a draft with keyboard confirmation (native-shell=%s)",
+    async (nativeShell) => {
+      const client = await launchAddCredentialChrome();
+      const fixture = await mockAddCredentialConsole(client, nativeShell, 200);
+      const form = credentialFixtureControls(client, nativeShell);
+      const discard = `${form.dialog} [data-slot=dialog-footer] button:not([data-add-credential-create])`;
+      await form.open();
+      await form.enter(form.name, "example handle");
+      await form.enter(form.value, "example value");
+      await client.eval(`document.querySelector(${JSON.stringify(discard)}).focus()`);
+      await pressCredentialKey(client, "Enter", 13);
+      await waitFor(() => client.eval<boolean>(`document.activeElement?.textContent === "Keep draft"`), "focus Keep draft");
+      await pressCredentialKey(client, "Escape", 27);
+      await waitFor(() => form.focused(discard), "Escape returns to discard action");
+      expect(await form.read(form.name)).toBe("example handle");
+      expect(await form.read(form.value)).toBe("example value");
+      await pressCredentialKey(client, "Enter", 13);
+      await waitFor(() => client.eval<boolean>(`Boolean(document.querySelector('[data-slot=alert-dialog-content]'))`), "discard confirmation");
+      await client.eval(`document.querySelector('[data-slot=alert-dialog-action]').focus()`);
+      await pressCredentialKey(client, "Enter", 13);
+      await waitFor(() => form.focused(form.name), "discard returns focus to name");
+      expect(await form.read(form.name)).toBe("");
+      expect(await form.read(form.value)).toBe("");
+      expect(fixture.posts).toHaveLength(0);
+      expect(fixture.unexpected).toEqual([]);
+    },
+    45_000
+  );
+
+  it.each([false, true])(
+    "guards Add credential same-task submits and echoed errors (native-shell=%s)",
+    async (nativeShell) => {
+      const client = await launchAddCredentialChrome();
+      const fixture = await mockAddCredentialConsole(client, nativeShell, 320);
+      const form = credentialFixtureControls(client, nativeShell);
+      const marker = "SYNTHETIC-CREATE-" + "ZX".repeat(18);
+      const value = `  \t${marker}\n\nsynthetic café \t\n`;
+      const reason = "Credential helper status 17. Unlock the user keyring. " +
+        Array.from({ length: 10 }, (_, index) => `Synthetic provider diagnostic ${index + 1}.`).join(" ");
+      await form.open();
+      await form.enter(form.name, "synthetic double submit");
+      await form.enter(form.value, value);
+      const beforeCommit = await client.eval<boolean>(`(() => {
+        const submit = document.querySelector('${form.create}');
+        submit.click();
+        const enabledBeforeSecond = !submit.disabled;
+        submit.click();
+        return enabledBeforeSecond;
+      })()`);
+      expect(beforeCommit).toBe(true);
+      await waitFor(() => fixture.posts.length > 0, "intercept same-task Create");
+      const legacyError = `${reason} Input: ${value.trim()}`;
+      await fixture.reply(fixture.posts[0]!.id, 503, { error: legacyError });
+      await waitFor(() => client.eval<boolean>(`document.querySelector('[data-sonner-toast] [data-title]')
+        ?.textContent === ${JSON.stringify(legacyError)}`), "unmodified legacy diagnostic");
+      expect((await form.read(form.value)) === value).toBe(true);
+      expect(fixture.posts).toHaveLength(1);
+      expect(await client.eval<string>(`document.querySelector('${form.dialog} [role=alert]')?.textContent`)).toBe("Save unconfirmed");
+      await form.escape();
+      expect(fixture.unexpected).toEqual([]);
+    },
+    45_000
+  );
+
+  const transportFault = process.env.SGW_TOAST_PROBE_TRANSPORT;
+  const toastExposureCases = [false, true].flatMap((nativeShell) => {
+    if (transportFault) {
+      return [200, 640].map((height) => ({ nativeShell, height, state: "active", size: 12 }));
+    }
+    if (process.env.SGW_TOAST_PROBE_FALLBACK) {
+      return [200, 640].flatMap((height) => ["active", "closed", "reopened"].flatMap((state) =>
+        [12, 4096].map((size) => ({ nativeShell, height, state, size }))));
+    }
+    if (process.env.SGW_TOAST_PROBE_BOUNDARY) {
+      return ["active", "reopened"].flatMap((state) =>
+        [12, 100, 156, 220, 300].map((size) => ({ nativeShell, height: 640, state, size })));
+    }
+    return [200, 640].flatMap((height) =>
+      ["active", "closed", "reopened"].map((state) => ({ nativeShell, height, state, size: 4096 })));
+  });
+
+  it.each(toastExposureCases)(
+    "compares viewport and AX toast exposure (native=$nativeShell, height=$height, state=$state, size=$size)",
+    async ({ nativeShell, height, state, size }) => {
+      const client = await launchAddCredentialChrome();
+      const fixture = await mockAddCredentialConsole(client, nativeShell, height);
+      const form = credentialFixtureControls(client, nativeShell);
+      const visualSample = "Example provider detail";
+      const value = "Example visual sample " + "x".repeat(size);
+      const fallback = !!process.env.SGW_TOAST_PROBE_FALLBACK;
+      const diagnostic = transportFault === "abort" ? "Failed to fetch"
+        : transportFault === "malformed" ? "HTTP 503"
+        : fallback ? "Provider status 17. Unlock the user keyring."
+        : "Provider status 17. Input excerpt: " + visualSample;
+      await form.open();
+      await form.enter(form.name, "synthetic toast exposure");
+      await form.enter(form.value, value);
+      await client.eval(`document.querySelector('${form.create}').click()`);
+      await waitFor(() => fixture.posts.length === 1, "Create POST");
+      expect(fixture.posts[0]!.body === JSON.stringify({
+        name: "synthetic toast exposure", type: "api-token", allowedCommands: [], value, backend: "keychain"
+      })).toBe(true);
+      if (state !== "active") await form.escape();
+      if (state === "reopened") {
+        await form.open();
+        await form.enter(form.name, "synthetic newer opening");
+        await form.enter(form.value, value + "new");
+      }
+      if (state !== "closed") {
+        await client.eval(`document.querySelector(${JSON.stringify(form.name)}).focus()`);
+        expect(await form.focused(form.name)).toBe(true);
+      }
+
+      const title = "[data-sonner-toast] [data-title]";
+      await client.eval(`(() => {
+        const style = document.createElement("style");
+        style.textContent = "* { caret-color: transparent !important; }";
+        document.head.append(style);
+        if (${fallback && state !== "closed"}) {
+          document.querySelector('[data-slot="dialog-overlay"]').style.setProperty("backdrop-filter", "none", "important");
+        }
+        window.syntheticToastAt = null;
+        new MutationObserver(() => {
+          if (window.syntheticToastAt === null && document.querySelector('${title}')) {
+            window.syntheticToastAt = performance.now();
+          }
+        }).observe(document.body, { subtree: true, childList: true });
+      })()`);
+      if (fallback && state !== "closed") {
+        await waitFor(() => client.eval<boolean>(`getComputedStyle(document.querySelector('[data-slot="dialog-overlay"]')).backdropFilter === "none"`), "optional backdrop filter disabled");
+      }
+      const bounds = () => client.eval<{ top: number; height: number } | null>(`(() => {
+        const rect = document.querySelector('${form.dialog}')?.getBoundingClientRect();
+        return rect ? { top: rect.top, height: rect.height } : null;
+      })()`);
+      const beforeBounds = await bounds();
+      const releasedAt = await client.eval<number>("performance.now()");
+      const requestId = fixture.posts[0]!.id;
+      if (transportFault === "abort") {
+        await client.send("Fetch.failRequest", { requestId, errorReason: "Failed" });
+      } else if (transportFault === "malformed") {
+        await client.send("Fetch.fulfillRequest", {
+          requestId,
+          responseCode: 503,
+          responseHeaders: [{ name: "Content-Type", value: "application/json" }],
+          body: Buffer.from("SYNTHETIC-INVALID-JSON").toString("base64")
+        });
+      } else {
+        await fixture.reply(requestId, 503, { error: diagnostic });
+      }
+      await waitFor(() => client.eval<boolean>(`document.querySelector('${title}')?.textContent === ${JSON.stringify(diagnostic)}`), "one immediate legacy toast");
+      await delay(500);
+      const { nodes } = await client.send("Accessibility.getFullAXTree") as {
+        nodes: Array<{ ignored: boolean; role?: { value?: string }; name?: { value?: string }; description?: { value?: string } }>;
+      };
+      const scene = await client.eval<{
+        toastCount: number; elapsed: number; inlineText: string | null; coveredByDialog: boolean;
+        inlineUnoccluded: boolean;
+        dialogBottom: number | null;
+        toastAriaHidden: boolean; clip: { x: number; y: number; width: number; height: number; scale: number };
+      }>(`(() => {
+        const text = document.querySelector('${title}');
+        const modal = document.querySelector('${form.dialog}');
+        const range = document.createRange();
+        range.selectNodeContents(text);
+        const rect = range.getBoundingClientRect();
+        const { left, top, right, bottom } = rect;
+        const x = Math.max(0, Math.floor(left));
+        const y = Math.max(0, Math.floor(top));
+        const inline = modal?.querySelector('[role=alert]');
+        const inlineRect = inline?.getBoundingClientRect();
+        const inlineUnoccluded = !!inlineRect && inlineRect.top >= 0 && inlineRect.bottom <= innerHeight
+          && inline.contains(document.elementFromPoint(inlineRect.x + inlineRect.width / 2, inlineRect.y + inlineRect.height / 2));
+        return {
+          toastCount: document.querySelectorAll('${title}').length,
+          elapsed: window.syntheticToastAt - ${releasedAt},
+          inlineText: inline?.textContent ?? null,
+          inlineUnoccluded,
+          coveredByDialog: !!modal?.contains(document.elementFromPoint((left + right) / 2, (top + bottom) / 2)),
+          dialogBottom: modal?.getBoundingClientRect().bottom ?? null,
+          toastAriaHidden: !!text.closest('[aria-hidden="true"]'),
+          clip: { x, y, width: Math.min(innerWidth, Math.ceil(right)) - x,
+            height: Math.min(innerHeight, Math.ceil(bottom)) - y, scale: 1 }
+        };
+      })()`);
+      expect(scene.toastCount).toBe(1);
+      expect(scene.elapsed).toBeLessThan(500);
+      expect(scene.inlineText?.includes(visualSample) ?? false).toBe(false);
+      if (state !== "closed") expect(await form.focused(form.name)).toBe(true);
+      const rawAX = nodes.some((node) => !node.ignored && node.name?.value?.includes(diagnostic));
+      const alertAX = nodes.some((node) => !node.ignored && node.role?.value === "alert");
+      const dialogDescription = nodes.find((node) => !node.ignored && node.role?.value === "dialog")?.description?.value ?? null;
+      const afterBounds = await bounds();
+      if (scene.inlineText !== null) {
+        expect(scene.inlineUnoccluded).toBe(true);
+        expect(alertAX).toBe(true);
+        expect(afterBounds).toEqual(beforeBounds);
+      }
+      if (state !== "closed") {
+        expect(dialogDescription).toBe("The value is sent only to the local s-gw daemon and stored using the configured local backend.");
+      }
+      const take = async (clip?: typeof scene.clip) => {
+        const result = await client.send("Page.captureScreenshot", { format: "png", ...(clip ? { clip } : {}) }) as { data: string };
+        return result.data;
+      };
+      const visible = await take(scene.clip);
+      await client.eval(`document.querySelector('${title}').style.visibility = "hidden"`);
+      const textHidden = await take(scene.clip);
+      await client.eval(`document.querySelector('${title}').style.removeProperty("visibility")`);
+      const restored = await take(scene.clip);
+      expect(restored).toBe(visible);
+      const key = `${nativeShell ? "compact" : "regular"}-${height}-${state}${size === 4096 ? "" : "-" + size}`;
+      const paintProof = { ...scene, beforeBounds, afterBounds, rawAX, alertAX, dialogDescription, rawPaint: visible !== textHidden };
+      if (probeRoot) {
+        writeFileSync(path.join(probeRoot, key + ".json"), JSON.stringify(paintProof, null, 2) + "\n");
+        writeFileSync(path.join(probeRoot, key + ".png"), Buffer.from(await take(), "base64"));
+        writeFileSync(path.join(probeRoot, key + "-text.png"), Buffer.from(visible, "base64"));
+        writeFileSync(path.join(probeRoot, key + "-text-hidden.png"), Buffer.from(textHidden, "base64"));
+      }
+      if (fallback && size === 12 && state === "closed" && height === 640) {
+        await waitFor(() => client.eval<boolean>(
+          `!document.querySelector('${title}') || document.querySelector('[data-sonner-toast]')?.getAttribute('data-removed') === 'true'`
+        ), "legacy toast expires");
+        const lifetime = await client.eval<number>("performance.now() - window.syntheticToastAt");
+        if (probeRoot) writeFileSync(path.join(probeRoot, key + "-lifetime.txt"), String(lifetime) + "\n");
+      }
+      expect(fixture.unexpected).toEqual([]);
+    },
+    45_000
+  );
+
+  it.each(["desktop", "native shell", "narrow web"])("keeps the queue visible and supports deliberate legacy metadata lookup on %s", async (surface) => {
+    process.env.SGW_MASTER_PASSPHRASE = "synthetic metadata parity passphrase";
+    running = await startConsoleServer({ port: 0, agentHomeDir: tmpHome, agentPathEnv: tmpHome });
+    const addCredential = (name: string) => api<{ handle: string }>("api/secrets", {
+      name, type: "api-token", value: `synthetic-parity-token-${name}-1234567890`,
+      injectEnv: "SGW_PARITY_TEST_TOKEN", allowedCommands: [process.execPath]
+    });
+    const known = await addCredential("known");
+    const other = await addCredential("other");
+    const knownTarget = path.join(tmpHome, "synthetic-parity-destination");
+    mkdirSync(knownTarget);
+    const createRequest = (index: number, matching: boolean) => api<{ id: string }>("api/requests", {
+      handle: matching ? known.handle : other.handle,
+      command: process.execPath, args: ["-e", String(index)],
+      injectEnv: "SGW_PARITY_TEST_TOKEN", workingDir: matching ? knownTarget : tmpHome,
+      agentName: "Codex", reason: matching ? "synthetic-parity-private-reason" : "synthetic unrelated request"
+    });
+    const expected = await createRequest(0, true);
+    for (let index = 1; index < 10; index++) await createRequest(index, false);
+
+    cdp = (await launchChrome("about:blank", true)).cdp;
+    const url = new URL(surface === "native shell" ? "credentials?native-shell=1" : "credentials", running.url);
+    if (surface === "narrow web") {
+      await cdp.send("Emulation.setDeviceMetricsOverride", { width: 390, height: 720, deviceScaleFactor: 1, mobile: true });
+    }
+    await cdp.send("Page.navigate", { url: url.toString() });
+    const credentials = 'input[placeholder="Search credentials"]';
+    await waitFor(() => cdp!.eval<boolean>(`Boolean(document.querySelector('${credentials}'))`), "credential search");
+    await clickElement(cdp, credentials);
+    await cdp.send("Input.insertText", { text: "synthetic-unrelated-credential-filter" });
+    await waitFor(() => cdp!.eval<boolean>("document.body.innerText.includes('No credentials match')"), "unrelated credential search");
+    await clickElement(cdp, 'button[aria-label^="Approve Queue."]');
+    const rowCount = () => cdp!.eval<number>("document.querySelectorAll('[data-review-request]').length");
+    await waitFor(async () => (await rowCount()) === 10, "all ten requests are visible");
+    expect(await cdp.eval<string>("document.querySelector('[data-approval-queue-status]').textContent")).toContain("10 pending requests");
+
+    const summary = 'summary[data-approval-metadata-toggle]';
+    const search = 'input[aria-label="Search request metadata"]';
+    const clear = 'button[data-clear-approval-metadata]';
+    expect(await cdp.eval<boolean>(`Boolean(document.querySelector('${summary}'))`)).toBe(true);
+    await clickElement(cdp, '[data-approval-queue-search]');
+    await key(cdp, "Tab", 8);
+    expect(await cdp.eval<boolean>(`document.activeElement.matches('${summary}')`)).toBe(true);
+    await key(cdp, "Enter");
+    await key(cdp, "Tab");
+    expect(await cdp.eval<boolean>(`document.activeElement.matches('${search}')`)).toBe(true);
+
+    for (const query of [known.handle.toUpperCase(), expected.id, "synthetic-parity-private-reason", "synthetic-parity-destination"]) {
+      await cdp.send("Input.insertText", { text: query });
+      await waitFor(async () => (await rowCount()) === 1, "explicit legacy lookup selects one request");
+      expect(await cdp.eval<boolean>(`(() => {
+        const query = ${JSON.stringify(query)};
+        return [...document.querySelectorAll('body *')].some(node => [...node.attributes].some(attribute => attribute.value.includes(query)));
+      })()`)).toBe(false);
+      const ax = await cdp.send("Accessibility.getFullAXTree") as { nodes: Array<{ role?: { value: string }; name?: { value: string }; description?: { value: string } }> };
+      const controls = ax.nodes.filter(({ role }) => ["DisclosureTriangle", "textbox", "button"].includes(role?.value ?? ""));
+      expect(controls.some(({ name, description }) => name?.value?.includes(query) || description?.value?.includes(query))).toBe(false);
+      expect(await cdp.eval<string>("document.querySelector('[data-review-request]').getAttribute('aria-label')")).toBe("Review pending request, row 1");
+      await key(cdp, "Tab");
+      expect(await cdp.eval<boolean>(`document.activeElement.matches('${clear}')`)).toBe(true);
+      await key(cdp, "Enter");
+      await waitFor(async () => (await rowCount()) === 10, "clear restores the complete queue");
+      expect(await cdp.eval<boolean>(`document.activeElement.matches('${search}') && document.activeElement.value === ''`)).toBe(true);
+    }
+    await cdp.send("Input.insertText", { text: "synthetic-unknown-request-metadata" });
+    await waitFor(async () => (await rowCount()) === 0, "explicit metadata search reports no match");
+    expect(await cdp.eval<string>("document.querySelector('[data-approval-queue-status]').textContent")).toContain("10 pending requests");
+    await key(cdp, "Tab", 8);
+    await key(cdp, "Enter");
+    await key(cdp, "Tab");
+    expect(await cdp.eval<boolean>(`document.activeElement.matches('${clear}')`)).toBe(true);
+    await key(cdp, "Enter");
+    await waitFor(async () => (await rowCount()) === 10, "collapsed metadata search can still be cleared");
+    expect(await cdp.eval<boolean>("document.activeElement.matches('[data-approval-queue-search]')")).toBe(true);
+    await key(cdp, "Tab", 8);
+    await key(cdp, "Enter");
+    await key(cdp, "Tab");
+    await cdp.send("Input.insertText", { text: known.handle });
+    await waitFor(async () => (await rowCount()) === 1, "known handle isolates the expected row");
+    await clickElement(cdp, reviewAt(0));
+    await waitFor(() => cdp!.eval<boolean>(`Boolean(document.querySelector('[role=dialog] [data-approve="${expected.id}"]'))`), "metadata lookup opens the exact Review");
+    await key(cdp, "Escape");
+    await waitFor(() => cdp!.eval<boolean>("document.activeElement.matches('[data-review-request]')"), "Escape returns to Review");
+    expect((await api<{ pendingRequests: unknown[] }>("api/state")).pendingRequests).toHaveLength(10);
+  }, 45_000);
+
+  it.each(["desktop", "narrow web"])("shows ten pending requests with direct Approve and Deny on %s without expanding anything", async (surface) => {
+    process.env.SGW_MASTER_PASSPHRASE = "synthetic direct queue passphrase";
+    running = await startConsoleServer({ port: 0, agentHomeDir: tmpHome, agentPathEnv: tmpHome });
+    const credential = await api<{ handle: string }>("api/secrets", {
+      name: "Synthetic direct queue", type: "api-token", value: "synthetic-direct-queue-value-1234567890",
+      injectEnv: "SGW_DIRECT_QUEUE_TOKEN", allowedCommands: [process.execPath]
+    });
+    const ids: string[] = [];
+    for (let index = 0; index < 10; index++) {
+      const created = await api<{ id: string; state: string }>("api/requests", {
+        handle: credential.handle, command: process.execPath, args: [`direct-target-${index}`],
+        injectEnv: "SGW_DIRECT_QUEUE_TOKEN", agentName: "Codex", reason: `synthetic direct queue ${index}`
+      });
+      expect(created.state).toBe("pending");
+      ids.push(created.id);
+    }
+    const stateOf = async (index: number) =>
+      (await api<{ requests: Array<{ id: string; state: string }> }>("api/state")).requests.find((item) => item.id === ids[index])?.state;
+    // rows carry no request IDs, so find each one by the target text it shows
+    const rowAction = (index: number, action: "approve" | "deny") => `(() => {
+      const row = [...document.querySelectorAll('tbody tr')].find((tr) => tr.textContent.includes('direct-target-${index}'));
+      return row ? row.querySelector('[data-row-${action}]') : null;
+    })()`;
+    const clickRow = async (index: number, action: "approve" | "deny") => {
+      const point = await cdp!.eval<{ x: number; y: number }>(`(() => {
+        const button = ${rowAction(index, action)};
+        button.scrollIntoView({ block: "center", inline: "nearest" });
+        const r = button.getBoundingClientRect();
+        return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+      })()`);
+      await cdp!.send("Input.dispatchMouseEvent", { type: "mousePressed", ...point, button: "left", clickCount: 1 });
+      await cdp!.send("Input.dispatchMouseEvent", { type: "mouseReleased", ...point, button: "left", clickCount: 1 });
+    };
+
+    const launched = await launchChrome("about:blank", true);
+    cdp = launched.cdp;
+    if (surface === "narrow web") {
+      await cdp.send("Emulation.setDeviceMetricsOverride", { width: 390, height: 720, deviceScaleFactor: 1, mobile: true });
+    }
+    await cdp.send("Page.navigate", { url: new URL("approvals", running.url).toString() });
+    await waitFor(() => cdp!.eval<boolean>("document.querySelectorAll('[data-row-approve]').length === 10"), "ten direct Approve buttons");
+    expect(await cdp.eval<string>("document.querySelector('[data-approval-queue-status]').textContent")).toContain("10 pending requests");
+
+    // Every pending row carries its own enabled Approve and Deny, reachable by scrolling only.
+    const reachable = await cdp.eval<boolean[]>(`Array.from({ length: 10 }, (_, index) => {
+      const row = [...document.querySelectorAll('tbody tr')].find((tr) => tr.textContent.includes('direct-target-' + index));
+      const buttons = row ? [row.querySelector('[data-row-approve]'), row.querySelector('[data-row-deny]')] : [];
+      return buttons.length === 2 && buttons.every((button) => {
+        if (!button || button.disabled) return false;
+        button.scrollIntoView({ block: "center", inline: "nearest" });
+        const r = button.getBoundingClientRect();
+        return r.width > 0 && r.height > 0 && button.contains(document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2));
+      });
+    })`);
+    expect(reachable).toEqual(Array(10).fill(true));
+    expect(await cdp.eval<boolean>("Boolean(document.querySelector('[role=dialog]'))")).toBe(false);
+
+    await clickRow(0, "approve");
+    await waitFor(async () => (await stateOf(0)) === "approved", "row Approve approves only that request");
+    await waitFor(() => cdp!.eval<boolean>(`!${rowAction(0, "approve")} && document.querySelectorAll('[data-row-approve]:not(:disabled)').length === 9`), "approved row leaves the pending actions");
+
+    await clickRow(1, "deny");
+    await waitFor(async () => (await stateOf(1)) === "denied", "row Deny denies only that request");
+    await waitFor(() => cdp!.eval<boolean>("document.querySelectorAll('[data-row-approve]:not(:disabled)').length === 8"), "denied row leaves the pending actions");
+
+    // Another surface denies a request the page still shows as pending; the row Approve must be rechecked and refused.
+    await api(`api/requests/${encodeURIComponent(ids[2])}/deny`, {});
+    await clickRow(2, "approve");
+    await waitFor(() => cdp!.eval<boolean>(`!${rowAction(2, "approve")}`), "stale row clears after the refused decision");
+    const after = await api<{ pendingRequests: Array<{ id: string }> }>("api/state");
+    expect(await stateOf(2)).toBe("denied");
+    expect(after.pendingRequests.map((item) => item.id).sort()).toEqual(ids.slice(3).sort());
+    expect(await cdp.eval<boolean>("Boolean(document.querySelector('[role=dialog]'))")).toBe(false);
+    expect(launched.approvePostCount()).toBe(2);
+  }, 45_000);
+
+  it.each(["pointer", "touch", "keyboard"])("reaches and submits both 320 by 640 approval decisions by %s", async (input) => {
+    process.env.SGW_MASTER_PASSPHRASE = "synthetic phone approval passphrase";
+    running = await startConsoleServer({ port: 0, agentHomeDir: tmpHome, agentPathEnv: tmpHome });
+    const credential = await api<{ handle: string }>("api/secrets", {
+      name: "Synthetic phone review", type: "api-token", value: "synthetic-phone-review-value-1234567890",
+      injectEnv: "SGW_PHONE_TEST_TOKEN", allowedCommands: [process.execPath]
+    });
+    const longAgent = `PhoneAgent${"x".repeat(800)}`;
+    const createRequest = (agentName: string, index: string) => api<{ id: string; action: unknown }>("api/requests", {
+      handle: credential.handle, command: process.execPath, args: ["-e", index],
+      injectEnv: "SGW_PHONE_TEST_TOKEN", workingDir: tmpHome, agentName
+    });
+    const approved = await createRequest(longAgent, "0");
+    const denied = await createRequest("PhoneAgent", "1");
+    const readQueue = () => api<{
+      pendingRequests: Array<{ id: string }>;
+      requests: Array<{ id: string; state: string; action: unknown }>;
+      approvalGrants: unknown[];
+      approvalPolicyRules: unknown[];
+    }>("api/state");
+    const pending = (await readQueue()).pendingRequests;
+    cdp = (await launchChrome("about:blank", true)).cdp;
+    const client = cdp;
+    const posts: Array<{ path: string; body: unknown }> = [];
+    client.on((message) => {
+      if (message.method !== "Network.requestWillBeSent") return;
+      const request = message.params?.request as { method: string; url: string; postData?: string };
+      const pathname = new URL(request.url).pathname;
+      if (request.method === "POST" && /^\/api\/requests\/[^/]+\//.test(pathname)) {
+        posts.push({ path: pathname, body: JSON.parse(request.postData || "null") });
+      }
+    });
+    await client.send("Emulation.setDeviceMetricsOverride", { width: 320, height: 640, deviceScaleFactor: 1, mobile: true });
+    if (input === "touch") await client.send("Emulation.setTouchEmulationEnabled", { enabled: true });
+    await client.send("Page.navigate", { url: new URL("approvals", running.url).toString() });
+    await waitFor(() => client.eval<boolean>("document.querySelectorAll('[data-review-request]').length === 2"), "phone queue");
+
+    const sheet = '[data-slot="sheet-content"]';
+    const buttonAt = (index: number) => `${sheet} [data-slot="sheet-footer"] > button:nth-child(${index})`;
+    const hitPoint = (selector: string) => client.eval<{ x: number; y: number } | null>(`(() => {
+      const node = document.querySelector(${JSON.stringify(selector)});
+      const rect = node?.getBoundingClientRect();
+      if (!rect) return null;
+      const x = Math.round(rect.left + rect.width / 2);
+      const y = Math.round(rect.top + rect.height / 2);
+      return node.contains(document.elementFromPoint(x, y)) ? { x, y } : null;
+    })()`);
+    const tap = async (selector: string) => {
+      const point = await hitPoint(selector);
+      expect(point).not.toBeNull();
+      await client.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [point] });
+      await client.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+    };
+    const open = async (review: string, id: string) => {
+      await client.eval(`document.querySelector(${JSON.stringify(review)}).scrollIntoView({ block: 'center' })`);
+      if (input === "keyboard") {
+        await client.eval("document.querySelector('[data-approval-queue-search]').focus()");
+        await key(client, "Tab");
+        // each pending row also has direct Approve and Deny after its Review
+        if (review === reviewAt(1)) for (let step = 0; step < 3; step++) await key(client, "Tab");
+        expect(await client.eval<boolean>(`document.activeElement.matches(${JSON.stringify(review)})`)).toBe(true);
+        await key(client, "Enter");
+      } else if (input === "touch") await tap(review);
+      else await clickElement(client, review);
+      await waitFor(() => client.eval<boolean>(`Boolean(document.querySelector('[data-approve="${id}"]'))`), "exact phone request opened");
+    };
+    const activateFooter = async (selector: string) => {
+      if (input === "keyboard") {
+        await tabToDialogControl(client, selector);
+        await waitFor(() => hitPoint(selector), "keyboard scrolls the focused decision into view");
+        await key(client, "Enter");
+        return;
+      }
+      const x = await client.eval<number>(`document.querySelector(${JSON.stringify(sheet)}).getBoundingClientRect().left + 8`);
+      for (let step = 0; step < 6 && !(await hitPoint(selector)); step++) {
+        if (input === "touch") {
+          await client.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x, y: 580 }] });
+          for (const y of [530, 470, 400, 330, 250, 170, 100]) {
+            await client.send("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: [{ x, y }] });
+            await delay(20);
+          }
+          await client.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+        } else {
+          await client.send("Input.dispatchMouseEvent", { type: "mouseWheel", x, y: 520, deltaY: 550, deltaX: 0 });
+        }
+        await delay(120);
+      }
+      expect(await hitPoint(selector)).not.toBeNull();
+      expect(await client.eval<number>(`document.querySelector(${JSON.stringify(sheet)}).scrollTop`)).toBeGreaterThan(0);
+      if (input === "touch") await tap(selector);
+      else await clickElement(client, selector);
+    };
+
+    await open(reviewAt(pending.findIndex((item) => item.id === approved.id)), approved.id);
+    const geometry = await client.eval<{ top: number; height: number; scrollHeight: number; horizontal: boolean; footerBelow: boolean; overflow: string }>(`(() => {
+      const sheet = document.querySelector('[data-slot="sheet-content"]');
+      return { top: sheet.scrollTop, height: sheet.clientHeight, scrollHeight: sheet.scrollHeight,
+        horizontal: sheet.scrollWidth > sheet.clientWidth, footerBelow: sheet.querySelector('[data-approve]').getBoundingClientRect().top > innerHeight,
+        overflow: getComputedStyle(sheet).overflowY };
+    })()`);
+    expect(geometry).toMatchObject({ top: 0, height: 640, horizontal: false, footerBelow: true, overflow: "auto" });
+    expect(geometry.scrollHeight).toBeGreaterThan(640);
+    expect(await client.eval<string>(`document.querySelector(${JSON.stringify(sheet)}).innerText`)).toContain(longAgent);
+    await waitFor(() => client.eval<boolean>("document.activeElement.matches('[data-slot=sheet-title]')"), "Review starts at its title");
+    await activateFooter(buttonAt(2));
+    const choices = '[data-slot="popover-content"] button';
+    await waitFor(() => client.eval<boolean>(`document.querySelectorAll(${JSON.stringify(choices)}).length === 5`), "phone scoped choices");
+    expect(await client.eval<string[]>(`Array.from(document.querySelectorAll(${JSON.stringify(choices)}), button => button.textContent.trim())`)).toEqual([
+      "15 minutes", "1 hour", "1 day", "Current login session", "Always allow this request scope"
+    ]);
+    for (const index of [1, 2, 3, 4, 6]) {
+      await waitFor(() => hitPoint(`${choices}:nth-child(${index})`), "phone choice is in the viewport", 3000);
+    }
+    await key(client, "Escape");
+    await waitFor(() => client.eval<boolean>(`!document.querySelector(${JSON.stringify(choices)})`), "Escape closes only the choices");
+    if (input === "keyboard") {
+      await waitFor(() => client.eval<boolean>(`document.activeElement.matches(${JSON.stringify(buttonAt(2))})`), "keyboard focus returns to Allow for");
+    }
+    expect(posts).toEqual([]);
+    await activateFooter(buttonAt(1));
+    await waitFor(async () => (await readQueue()).requests.some((item) => item.id === approved.id && item.state === "approved"), "phone approval persisted");
+    await waitFor(() => client.eval<boolean>("document.querySelectorAll('[data-pending-review-cell]').length === 1 && !document.querySelector('[role=dialog]')"), "remaining phone Review");
+    expect((await readQueue()).pendingRequests.map(({ id }) => id)).toEqual([denied.id]);
+
+    await open(reviewAt(0), denied.id);
+    expect(await hitPoint(buttonAt(3))).toBeNull();
+    await activateFooter(buttonAt(3));
+    await waitFor(async () => (await readQueue()).requests.some((item) => item.id === denied.id && item.state === "denied"), "phone denial persisted");
+    const result = await readQueue();
+    expect(result.pendingRequests).toEqual([]);
+    expect(result.requests.find((item) => item.id === approved.id)?.action).toEqual(approved.action);
+    expect(result.requests.find((item) => item.id === denied.id)?.action).toEqual(denied.action);
+    expect(result.approvalGrants).toEqual([]);
+    expect(result.approvalPolicyRules).toEqual([]);
+    expect(posts).toEqual([
+      { path: `/api/requests/${approved.id}/approve`, body: { mode: "per-transaction", agentScope: "same-agent" } },
+      { path: `/api/requests/${denied.id}/deny`, body: {} }
+    ]);
+  }, 45_000);
+
+  it.each(["wheel", "touch", "keyboard"])("keeps the named Allow for choices reachable at 320 by 200 by %s", async (input) => {
+    process.env.SGW_MASTER_PASSPHRASE = "synthetic short approval menu passphrase";
+    running = await startConsoleServer({ port: 0, agentHomeDir: tmpHome, agentPathEnv: tmpHome });
+    const secret = await api<{ handle: string }>("api/secrets", {
+      name: "Synthetic short approval menu", type: "api-token", value: "synthetic-short-menu-value-1234567890",
+      injectEnv: "SGW_SHORT_MENU_TEST", allowedCommands: [process.execPath]
+    });
+    const request = await api<{ id: string; action: unknown }>("api/requests", {
+      handle: secret.handle, command: process.execPath, args: ["-e", "0"],
+      injectEnv: "SGW_SHORT_MENU_TEST", workingDir: tmpHome, agentName: "Codex"
+    });
+    cdp = (await launchChrome("about:blank", true)).cdp;
+    const client = cdp;
+    const posts: Array<{ path: string; body: unknown }> = [];
+    client.on((message) => {
+      if (message.method !== "Network.requestWillBeSent") return;
+      const req = message.params?.request as { method: string; url: string; postData?: string };
+      const pathname = new URL(req.url).pathname;
+      if (req.method === "POST" && pathname.startsWith("/api/requests/")) {
+        posts.push({ path: pathname, body: JSON.parse(req.postData || "null") });
+      }
+    });
+    const resize = (height: number) => client.send("Emulation.setDeviceMetricsOverride", { width: 320, height, deviceScaleFactor: 1, mobile: true });
+    await resize(640);
+    if (input === "touch") await client.send("Emulation.setTouchEmulationEnabled", { enabled: true });
+    await client.send("Page.navigate", { url: new URL("approvals", running.url).toString() });
+    const review = reviewAt(0);
+    await waitFor(() => client.eval<boolean>(`Boolean(document.querySelector('${review}'))`), "short viewport queue");
+    await client.eval(`document.querySelector('${review}').focus()`);
+    await key(client, "Enter");
+    await waitFor(() => client.eval<boolean>(`Boolean(document.querySelector('[role=dialog] [data-approve="${request.id}"]'))`), "exact Review request");
+    const trigger = '[data-slot="sheet-footer"] [data-slot="popover-trigger"]';
+    const panel = '[data-slot="popover-content"]';
+    const choices = `${panel} button`;
+    const choiceLabels = ["15 minutes", "1 hour", "1 day", "Current login session", "Always allow this request scope"];
+    await tabToDialogControl(client, trigger);
+    await key(client, "Enter");
+    await waitFor(() => client.eval<boolean>(`document.querySelectorAll(${JSON.stringify(choices)}).length === 5`), "Allow for choices open");
+
+    const ax = await client.send("Accessibility.getFullAXTree") as { nodes: Array<{ role?: { value: string }; name?: { value: string } }> };
+    expect.soft(ax.nodes.some((node) => node.role?.value === "dialog" && node.name?.value === "Allow for")).toBe(true);
+    expect(await client.eval<string[]>(`Array.from(document.querySelectorAll(${JSON.stringify(choices)}), button => button.textContent.trim())`)).toEqual(choiceLabels);
+    await resize(200);
+    const readViewport = () => client.eval<{ bottom: number; top: number; height: number; clientHeight: number; scrollHeight: number; available: string; visualHeight: number }>(`(() => {
+      const panel = document.querySelector(${JSON.stringify(panel)});
+      const rect = panel.getBoundingClientRect();
+      return { top: rect.top, bottom: rect.bottom, height: innerHeight, clientHeight: panel.clientHeight, scrollHeight: panel.scrollHeight,
+        available: getComputedStyle(panel).getPropertyValue('--radix-popover-content-available-height'), visualHeight: visualViewport.height };
+    })()`);
+    const fits = (box: Awaited<ReturnType<typeof readViewport>>) => box.height === 200 && box.top >= 0 && box.bottom <= 200 && box.scrollHeight > box.clientHeight;
+    try {
+      await waitFor(async () => fits(await readViewport()), "the open menu fits after the viewport shrinks", 2000);
+    } catch {
+      const box = await readViewport();
+      expect.soft(fits(box), JSON.stringify(box)).toBe(true);
+    }
+    await waitFor(() => client.eval<boolean>(`(() => {
+      const first = document.querySelector(${JSON.stringify(choices)});
+      const rect = first.getBoundingClientRect();
+      return document.activeElement === first && first.contains(document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2));
+    })()`), "the open menu retains a visible focused choice after resize", 2500);
+
+    await key(client, "Escape");
+    await waitFor(() => client.eval<boolean>(`!document.querySelector(${JSON.stringify(panel)}) && document.activeElement.matches(${JSON.stringify(trigger)})`), "Escape returns to Allow for in the open Review");
+    expect(posts).toEqual([]);
+    if (input === "wheel") {
+      await key(client, "Escape");
+      await waitFor(() => client.eval<boolean>(`!document.querySelector('[data-slot="sheet-content"]') && document.activeElement.matches('${review}')`), "Escape restores Review in the short queue");
+      await key(client, "Enter");
+      await waitFor(() => client.eval<boolean>(`document.activeElement.matches('[data-slot="sheet-title"]') && Boolean(document.querySelector('[data-approve="${request.id}"]'))`), "fresh Review opens at 320 by 200");
+      await tabToDialogControl(client, trigger);
+    }
+    const selector = (index: number) => `${choices}:nth-of-type(${index + 1})`;
+    const hitPoint = (target: string) => client.eval<{ x: number; y: number } | null>(`(() => {
+      const node = document.querySelector(${JSON.stringify(target)});
+      const rect = node.getBoundingClientRect();
+      const x = Math.round(rect.left + rect.width / 2);
+      const y = Math.round(rect.top + rect.height / 2);
+      return node.contains(document.elementFromPoint(x, y)) ? { x, y } : null;
+    })()`);
+    await waitFor(() => hitPoint(trigger), "Allow for trigger remains reachable after resize");
+    if (input === "touch") {
+      const point = await hitPoint(trigger);
+      await client.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [point] });
+      await client.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+    } else if (input === "wheel") await clickElement(client, trigger);
+    else await key(client, "Enter");
+    await waitFor(() => client.eval<boolean>(`document.activeElement === document.querySelector(${JSON.stringify(choices)})`), "first choice receives focus on reopening");
+
+    let endpoint = "approve";
+    let body: Record<string, unknown>;
+    if (input === "keyboard") {
+      for (const [index, label] of choiceLabels.entries()) {
+        if (index > 0) await key(client, "Tab");
+        expect(await client.eval<string>("document.activeElement.textContent.trim()")).toBe(label);
+        await waitFor(() => hitPoint(selector(index)), `focused choice is in view: ${label}`, 2500);
+      }
+      await key(client, "Tab", 8);
+      expect(await client.eval<string>("document.activeElement.textContent.trim()")).toBe("Current login session");
+      await key(client, "Enter");
+      body = { mode: "login-session", agentScope: "same-agent" };
+    } else {
+      const index = input === "touch" ? 4 : 2;
+      const target = selector(index);
+      expect(await hitPoint(selector(4))).toBeNull();
+      const box = await client.eval<{ x: number; top: number; bottom: number }>(`(() => {
+        const rect = document.querySelector(${JSON.stringify(panel)}).getBoundingClientRect();
+        return { x: Math.round(rect.left + rect.width / 2), top: Math.ceil(rect.top + 6), bottom: Math.floor(rect.bottom - 6) };
+      })()`);
+      if (input === "touch") {
+        for (let attempt = 0; attempt < 6 && !(await hitPoint(target)); attempt++) {
+          await client.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x: box.x, y: box.bottom }] });
+          for (const part of [0.2, 0.4, 0.6, 0.8, 1]) {
+            const y = Math.round(box.bottom - part * (box.bottom - box.top));
+            await client.send("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: [{ x: box.x, y }] });
+            await delay(20);
+          }
+          await client.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+          await delay(160);
+        }
+        const point = await hitPoint(target);
+        expect(point).not.toBeNull();
+        await client.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [point] });
+        await client.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+        endpoint = "approve-policy";
+        body = {};
+      } else {
+        const y = Math.round((box.bottom + box.top) / 2);
+        await client.send("Input.dispatchMouseEvent", { type: "mouseWheel", x: box.x, y, deltaY: 250, deltaX: 0 });
+        await waitFor(() => hitPoint(selector(4)), "wheel scroll reaches the last choice", 2500);
+        if (!(await hitPoint(target))) {
+          const movement = await client.eval<number>(`(() => {
+            const rect = document.querySelector(${JSON.stringify(target)}).getBoundingClientRect();
+            return Math.round(rect.top + rect.height / 2 - ${y});
+          })()`);
+          await client.send("Input.dispatchMouseEvent", { type: "mouseWheel", x: box.x, y, deltaY: movement, deltaX: 0 });
+        }
+        await waitFor(() => hitPoint(target), "wheel brings timed choice into view", 2500);
+        await clickElement(client, target);
+        body = { mode: "timed-session", durationMs: 24 * 60 * 60 * 1000, agentScope: "same-agent" };
+      }
+    }
+
+    const state = () => api<{ requests: Array<{ id: string; state: string; action: unknown }>; approvalGrants: unknown[]; approvalPolicyRules: unknown[] }>("api/state");
+    await waitFor(async () => (await state()).requests.find((row) => row.id === request.id)?.state === "approved", "short viewport selection persisted");
+    const result = await state();
+    expect(posts).toEqual([{ path: `/api/requests/${request.id}/${endpoint}`, body }]);
+    expect(result.requests.find((row) => row.id === request.id)?.action).toEqual(request.action);
+    expect(result.approvalGrants).toHaveLength(input === "touch" ? 0 : 1);
+    expect(result.approvalPolicyRules).toHaveLength(input === "touch" ? 1 : 0);
+    if (input === "touch") {
+      expect(result.approvalPolicyRules[0]).toMatchObject({ decision: "allow", conditions: { handles: [secret.handle], agents: ["codex"], actionKinds: ["env_command"] } });
+    } else {
+      expect(result.approvalGrants[0]).toMatchObject({ handle: secret.handle, mode: body.mode, agentScope: "same-agent", agentName: "Codex" });
+    }
+  }, 45_000);
+
+  it.each(["desktop", "mobile"].flatMap(viewport =>
+    ["wrap", "durable resize", "login resize"].map(journey => ({ viewport, journey }))
+  ))("keeps the focused Allow for option visible during $journey on $viewport", async ({ viewport, journey }) => {
+    process.env.SGW_MASTER_PASSPHRASE = "synthetic approval menu focus passphrase";
+    running = await startConsoleServer({ port: 0, agentHomeDir: tmpHome, agentPathEnv: tmpHome });
+    const { handle } = await api<{ handle: string }>("api/secrets", {
+      name: "Synthetic approval menu focus", type: "api-token", value: "synthetic-menu-focus-value-1234567890",
+      injectEnv: "SGW_MENU_FOCUS_TEST", allowedCommands: [process.execPath]
+    });
+    const request = await api<{ id: string }>("api/requests", {
+      handle, command: process.execPath, args: ["-e", "0"],
+      injectEnv: "SGW_MENU_FOCUS_TEST", workingDir: tmpHome, agentName: "Codex"
+    });
+    cdp = (await launchChrome("about:blank", true)).cdp;
+    const client = cdp;
+    const posts: string[] = [];
+    client.on((message) => {
+      if (message.method !== "Network.requestWillBeSent") return;
+      const sent = message.params?.request as { method: string; url: string };
+      if (sent.method === "POST") posts.push(new URL(sent.url).pathname);
+    });
+    const resize = (height: number) => client.send("Emulation.setDeviceMetricsOverride", { width: 320, height, deviceScaleFactor: 1, mobile: viewport === "mobile" });
+    await resize(journey === "wrap" ? 200 : 640);
+    await client.send("Page.navigate", { url: new URL("approvals", running.url).toString() });
+    const review = reviewAt(0);
+    await waitFor(() => client.eval<boolean>(`Boolean(document.querySelector('${review}'))`), "approval row");
+    await client.eval(`document.querySelector('${review}').focus()`);
+    await key(client, "Enter");
+    await waitFor(() => client.eval<boolean>(`Boolean(document.querySelector('[role=dialog] [data-approve="${request.id}"]'))`), "exact Review");
+    const trigger = '[data-slot="sheet-footer"] [data-slot="popover-trigger"]';
+    const menu = '[data-slot="popover-content"]';
+    await tabToDialogControl(client, trigger);
+    await key(client, "Enter");
+    const first = "15 minutes";
+    const durable = "Always allow this request scope";
+    const login = "Current login session";
+
+    const measureFocus = () => client.eval<{
+      label: string; fullyVisible: boolean; focusRingVisible: boolean; labelVisible: boolean; labelLines: number;
+      width: number; height: number; horizontalOverflow: number; rightOverhang: number; fittedShort: boolean; scrollbarEnabled: boolean;
+    }>(`(() => {
+      const panel = document.querySelector(${JSON.stringify(menu)});
+      const active = document.activeElement;
+      const bounds = active.getBoundingClientRect();
+      const frame = panel.getBoundingClientRect();
+      const clipTop = Math.max(0, frame.top + panel.clientTop);
+      const clipBottom = Math.min(innerHeight, frame.top + panel.clientTop + panel.clientHeight);
+      const clipLeft = Math.max(0, frame.left + panel.clientLeft);
+      const clipRight = Math.min(innerWidth, frame.left + panel.clientLeft + panel.clientWidth);
+      const hit = (x, y) => active.contains(document.elementFromPoint(x, y));
+      const centerX = (bounds.left + bounds.right) / 2;
+      const centerY = (bounds.top + bounds.bottom) / 2;
+      const withinClip = rect => rect.top >= clipTop && rect.bottom <= clipBottom && rect.left >= clipLeft && rect.right <= clipRight;
+      const labelRects = [];
+      const walker = document.createTreeWalker(active, NodeFilter.SHOW_TEXT);
+      for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+        if (!node.textContent.trim()) continue;
+        const range = document.createRange();
+        range.selectNodeContents(node);
+        labelRects.push(...range.getClientRects());
+      }
+      const ring = 3;
+      const panelStyle = getComputedStyle(panel);
+      return {
+        label: active.textContent.trim(), width: innerWidth, height: innerHeight,
+        horizontalOverflow: panel.scrollWidth - panel.clientWidth, rightOverhang: bounds.right - clipRight,
+        scrollbarEnabled: panelStyle.overflowY === 'auto' && panelStyle.scrollbarWidth !== 'none',
+        fittedShort: innerHeight === 200 && frame.top >= 0 && frame.bottom <= 200 && panel.clientHeight < panel.scrollHeight,
+        fullyVisible: panel.contains(active) && withinClip(bounds) && hit(centerX, centerY)
+          && hit(bounds.left + 0.5, centerY) && hit(bounds.right - 0.5, centerY)
+          && hit(centerX, bounds.top + 2) && hit(centerX, bounds.bottom - 2),
+        focusRingVisible: active.matches(':focus-visible') && bounds.top - clipTop >= ring && clipBottom - bounds.bottom >= ring
+          && bounds.left - clipLeft >= ring && clipRight - bounds.right >= ring,
+        labelVisible: labelRects.length > 0 && labelRects.every(rect => withinClip(rect)
+          && rect.left >= bounds.left && rect.right <= bounds.right && rect.top >= bounds.top && rect.bottom <= bounds.bottom
+          && hit((rect.left + rect.right) / 2, (rect.top + rect.bottom) / 2)),
+        labelLines: new Set(labelRects.map(rect => rect.top)).size
+      };
+    })()`);
+    const visible = (reading: Awaited<ReturnType<typeof measureFocus>>, label: string, height: number) => reading.label === label
+      && reading.width === 320 && reading.height === height && reading.scrollbarEnabled
+      && reading.horizontalOverflow === 0 && reading.fullyVisible && reading.focusRingVisible && reading.labelVisible;
+    const expectVisibleFocus = async (label: string, height: number, step: string) => {
+      try {
+        await waitFor(async () => visible(await measureFocus(), label, height), step, 1000);
+      } catch {
+        const reading = await measureFocus();
+        expect.soft(visible(reading, label, height), `${step}: ${JSON.stringify(reading)}`).toBe(true);
+      }
+    };
+    const expectRecentlyScrolledFocus = async (label: string, step: string) => {
+      // Sample before a transient overlay scrollbar can fade. Polling could miss the overlap.
+      await delay(225);
+      const reading = await measureFocus();
+      expect.soft(visible(reading, label, 200), `${step}, just scrolled: ${JSON.stringify(reading)}`).toBe(true);
+      if (viewport === "desktop") await delay(1500);
+      await expectVisibleFocus(label, 200, `${step}, settled`);
+    };
+
+    if (journey === "wrap") {
+      await expectVisibleFocus(first, 200, "first choice on open");
+      await key(client, "Tab", 8);
+      await expectRecentlyScrolledFocus(durable, "reverse wrap reveals the last choice");
+      await key(client, "Tab", 8);
+      await key(client, "Tab");
+      await expectVisibleFocus(durable, 200, "last choice before forward wrap");
+      await key(client, "Tab");
+      await expectRecentlyScrolledFocus(first, "forward wrap reveals the first choice");
+
+      const longLabel = "ExtremelyLongSyntheticApprovalOption".repeat(2);
+      await client.eval(`(() => {
+        const button = document.querySelector(${JSON.stringify(`${menu} [data-approve-policy]`)});
+        const walker = document.createTreeWalker(button, NodeFilter.SHOW_TEXT);
+        let node = walker.nextNode();
+        while (node && !node.textContent.trim()) node = walker.nextNode();
+        node.textContent = ${JSON.stringify(longLabel)};
+      })()`);
+      await key(client, "Tab", 8);
+      await expectRecentlyScrolledFocus(longLabel, "unbroken fixture label wraps within the entire focused button");
+      expect.soft((await measureFocus()).labelLines).toBeGreaterThan(1);
+    } else {
+      const label = journey === "durable resize" ? durable : login;
+      await expectVisibleFocus(first, 640, "first choice before resize");
+      if (journey === "durable resize") {
+        await key(client, "Tab", 8);
+        await expectVisibleFocus(durable, 640, "reverse wrap at full height");
+        await key(client, "Tab");
+        await expectVisibleFocus(first, 640, "forward wrap at full height");
+      }
+      for (let index = 0; index < (label === durable ? 4 : 3); index++) await key(client, "Tab");
+      await expectVisibleFocus(label, 640, "later choice before resize");
+      await resize(200);
+      await waitFor(async () => (await measureFocus()).fittedShort, "popover fits the short viewport");
+      await expectRecentlyScrolledFocus(label, "resize preserves and reveals the same choice");
+    }
+
+    await key(client, "Escape");
+    await waitFor(() => client.eval<boolean>(`(() => {
+      const active = document.activeElement;
+      const rect = active.getBoundingClientRect();
+      return !document.querySelector(${JSON.stringify(menu)}) && active.matches(${JSON.stringify(trigger)})
+        && active.contains(document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2));
+    })()`), "Escape restores focus to the visible Allow for trigger");
+    await key(client, "Escape");
+    await waitFor(() => client.eval<boolean>(`!document.querySelector('[data-slot="sheet-content"]') && document.activeElement.matches('${review}')`), "Escape restores focus to the opening Review");
+    expect(posts).toEqual([]);
+    const state = await api<{ pendingRequests: Array<{ id: string }>; approvalGrants: unknown[]; approvalPolicyRules: unknown[] }>("api/state");
+    expect(state.pendingRequests.map(({ id }) => id)).toEqual([request.id]);
+    expect(state.approvalGrants).toEqual([]);
+    expect(state.approvalPolicyRules).toEqual([]);
+  }, 30_000);
+
+  it("settles initial loading when an accepted failure precedes an outstanding quiet poll", async () => {
+    process.env.SGW_MASTER_PASSPHRASE = "synthetic initial approval loading passphrase";
+    running = await startConsoleServer({ port: 0, agentHomeDir: tmpHome, agentPathEnv: tmpHome });
+    const empty = await api<Record<string, unknown>>("api/state");
+    cdp = (await launchChrome("about:blank", true)).cdp;
+    await cdp.send("Page.addScriptToEvaluateOnNewDocument", { source: `
+      window.__loadingPolls = [];
+      const fetchActual = window.fetch.bind(window);
+      window.fetch = (input, options) => input === '/api/state'
+        ? new Promise(resolve => window.__loadingPolls.push((data, status) => {
+            resolve(new Response(JSON.stringify(data), { status }));
+          }))
+        : fetchActual(input, options);
+    ` });
+    await cdp.send("Page.navigate", { url: new URL("approvals?native-shell=1", running.url).toString() });
+    const polls = (count: number) =>
+      waitFor(() => cdp!.eval<boolean>(`window.__loadingPolls?.length >= ${count}`), `${count} in-flight snapshot requests`);
+    const finish = (index: number, data: unknown, status = 200) =>
+      cdp!.eval(`window.__loadingPolls[${index}](${JSON.stringify(data)}, ${status})`);
+    const hasSkeleton = () => cdp!.eval<boolean>("Boolean(document.querySelector('main.sgw-page-bg [data-slot=skeleton]'))");
+    const refreshIsBusy = () => cdp!.eval<boolean>(`
+      Boolean([...document.querySelectorAll('.sgw-native-actions button')]
+        .find(button => button.textContent.trim() === 'Refresh')?.querySelector('.animate-spin'))
+    `);
+
+    await polls(2);
+    expect(await hasSkeleton()).toBe(true);
+    await finish(0, { error: "Synthetic initial state failure" }, 503);
+    await waitFor(() => cdp!.eval<boolean>("document.body.innerText.includes('Synthetic initial state failure')"), "accepted initial failure");
+    expect(await hasSkeleton()).toBe(false);
+    expect(await refreshIsBusy()).toBe(false);
+    expect(await cdp.eval<boolean>("Boolean(document.querySelector('[data-approval-queue-status]'))")).toBe(false);
+    await finish(1, empty);
+    await waitFor(() => cdp!.eval<boolean>("document.body.innerText.includes('No pending requests in the live queue')"), "quiet poll recovers the initial load");
+
+    await polls(3);
+    await cdp.eval("[...document.querySelectorAll('.sgw-native-actions button')].find(button => button.textContent.trim() === 'Refresh').click()");
+    await polls(4);
+    expect(await refreshIsBusy()).toBe(true);
+    await finish(2, { error: "Synthetic quiet failure during manual refresh" }, 503);
+    await waitFor(() => cdp!.eval<boolean>("document.body.innerText.includes('Synthetic quiet failure during manual refresh')"), "accepted earlier quiet failure");
+    expect(await refreshIsBusy()).toBe(true);
+    await finish(3, empty);
+    await waitFor(() => cdp!.eval<boolean>("!document.body.innerText.includes('Synthetic quiet failure during manual refresh')"), "manual refresh recovers");
+    expect(await refreshIsBusy()).toBe(false);
+  }, 30_000);
+
+  it("qualifies the compact empty message when its last loaded snapshot is cached", async () => {
+    process.env.SGW_MASTER_PASSPHRASE = "synthetic compact cached queue passphrase";
+    running = await startConsoleServer({ port: 0, agentHomeDir: tmpHome, agentPathEnv: tmpHome });
+    cdp = (await launchChrome("about:blank", true)).cdp;
+    await cdp.send("Page.addScriptToEvaluateOnNewDocument", { source: `
+      const fetchActual = window.fetch.bind(window);
+      window.fetch = (input, options) => input === '/api/state' && window.__failCompactPoll
+        ? Promise.resolve(new Response(JSON.stringify({ error: 'Synthetic compact poll failure' }), { status: 503 }))
+        : fetchActual(input, options);
+    ` });
+    await cdp.send("Page.navigate", { url: new URL("menubar", running.url).toString() });
+    const compactLines = () => cdp!.eval<string[]>("document.body.innerText.split('\\n').map(line => line.trim())");
+    await waitFor(async () => (await compactLines()).includes("No pending approvals."), "fresh compact empty message");
+    await cdp.eval("window.__failCompactPoll = true");
+    await waitFor(async () => (await compactLines()).includes("Last loaded live queue had no pending requests"), "cached compact count");
+    expect(await compactLines()).not.toContain("No pending approvals.");
+    expect(await compactLines()).toContain("No pending approvals in the last loaded queue.");
+    await cdp.eval("window.__failCompactPoll = false");
+    await waitFor(async () => (await compactLines()).includes("No pending approvals."), "compact poll recovers to fresh wording");
+    expect(await compactLines()).not.toContain("No pending approvals in the last loaded queue.");
+  }, 25_000);
+
+  it("keeps newer approval snapshots and errors when older polls finish last", async () => {
+    process.env.SGW_MASTER_PASSPHRASE = "synthetic ordered approval refresh passphrase";
+    running = await startConsoleServer({ port: 0, agentHomeDir: tmpHome, agentPathEnv: tmpHome });
+    const empty = await api<Record<string, unknown>>("api/state");
+    const credential = await api<{ handle: string }>("api/secrets", {
+      name: "Synthetic ordered approval refresh", type: "api-token",
+      value: "synthetic-ordered-refresh-value-1234567890",
+      injectEnv: "SGW_ORDERED_REFRESH_TOKEN", allowedCommands: [process.execPath]
+    });
+    for (let index = 0; index < 10; index++) {
+      await api("api/requests", {
+        handle: credential.handle, command: process.execPath, args: ["-e", String(index)],
+        injectEnv: "SGW_ORDERED_REFRESH_TOKEN", workingDir: tmpHome, agentName: "Codex"
+      });
+    }
+    const populated = await api<Record<string, unknown>>("api/state");
+    cdp = (await launchChrome("about:blank", true)).cdp;
+    await cdp.send("Page.addScriptToEvaluateOnNewDocument", { source: `
+      window.__approvalPolls = [];
+      const fetchActual = window.fetch.bind(window);
+      window.fetch = (input, options) => input === '/api/state'
+        ? new Promise(resolve => window.__approvalPolls.push((data, status) => {
+            resolve(new Response(JSON.stringify(data), { status }));
+          }))
+        : fetchActual(input, options);
+    ` });
+    await cdp.send("Page.navigate", { url: new URL("approvals?native-shell=1", running.url).toString() });
+    const waitForPoll = (index: number) => waitFor(() => cdp!.eval<boolean>(`window.__approvalPolls?.length > ${index}`), `snapshot request ${index}`);
+    const refresh = async (index: number) => {
+      await cdp!.eval("[...document.querySelectorAll('.sgw-native-actions button')].find(button => button.textContent.trim() === 'Refresh').click()");
+      await waitForPoll(index);
+    };
+    const resolve = (index: number, data: unknown, status = 200) =>
+      cdp!.eval(`window.__approvalPolls[${index}](${JSON.stringify(data)}, ${status})`);
+    const queueText = () => cdp!.eval<string>("document.querySelector('[data-approval-queue-status]')?.textContent");
+    await waitForPoll(0);
+    await refresh(1);
+    await resolve(1, populated);
+    await waitFor(async () => (await queueText())?.includes("10 pending requests"), "newer populated snapshot");
+    await resolve(0, empty);
+    await cdp.eval("new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))");
+    expect(await queueText()).toContain("10 pending requests");
+    expect(await cdp.eval<number>("document.querySelectorAll('[data-review-request]').length")).toBe(10);
+
+    await refresh(2);
+    await refresh(3);
+    await resolve(3, { error: "Synthetic newer connection error" }, 503);
+    await waitFor(() => cdp!.eval<boolean>("document.body.innerText.includes('Synthetic newer connection error')"), "newer failure");
+    await resolve(2, empty);
+    await cdp.eval("new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))");
+    expect(await queueText()).toContain("10 pending requests");
+    expect(await cdp.eval<boolean>("document.body.innerText.includes('Synthetic newer connection error')")).toBe(true);
+
+    await refresh(4);
+    await refresh(5);
+    await resolve(5, populated);
+    await waitFor(() => cdp!.eval<boolean>("!document.body.innerText.includes('Synthetic newer connection error')"), "next successful refresh clears error");
+    await resolve(4, { error: "Synthetic superseded error" }, 503);
+    await cdp.eval("new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))");
+    expect(await queueText()).toContain("10 pending requests");
+    expect(await cdp.eval<boolean>("document.body.innerText.includes('Synthetic superseded error')")).toBe(false);
+
+    await refresh(6);
+    await refresh(7);
+    await resolve(6, empty);
+    await waitFor(async () => (await queueText())?.includes("No pending requests"), "an available snapshot renders while a newer poll is pending");
+    await resolve(7, populated);
+    await waitFor(async () => (await queueText())?.includes("10 pending requests"), "normal completion order recovers");
+  }, 30_000);
+
+  it("keeps private metadata in the legacy toolbar search and out of new Review labels", async () => {
+    process.env.SGW_MASTER_PASSPHRASE = "synthetic approval privacy passphrase";
+    running = await startConsoleServer({ port: 0, agentHomeDir: tmpHome, agentPathEnv: tmpHome });
+    const snapshot = await api<Record<string, unknown>>("api/state");
+    const common = {
+      handle: "private-handle-marker",
+      agentName: "caller-attribution-marker",
+      createdAt: "2026-01-01T00:00:00.000Z",
+      updatedAt: "2026-01-01T00:00:00.000Z"
+    };
+    const pending = {
+      ...common, id: "req_pending_id_marker", state: "pending", reason: "private-reason-marker",
+      action: { kind: "env_command", command: "synthetic-tool", args: ["arg-target-marker"], injectEnv: "SGW_TEST", timeoutMs: 1 }
+    };
+    const historical = {
+      ...common, id: "req_history_id_marker", state: "denied", reason: "history-reason-marker",
+      action: {
+        kind: "http_request", command: "synthetic-http", args: [], injectEnv: "", timeoutMs: 1,
+        http: {
+          method: "POST", url: "https://example.invalid/path?value=url-query-marker",
+          auth: { kind: "bearer" }, headers: { "X-Synthetic": "history-header-marker" }, body: "history-body-marker"
+        }
+      }
+    };
+    const state = { ...snapshot, requests: [historical, pending], pendingRequests: [pending] };
+    cdp = (await launchChrome("about:blank", true)).cdp;
+    await cdp.send("Page.addScriptToEvaluateOnNewDocument", { source: `
+      const originalFetch = window.fetch.bind(window);
+      window.fetch = (input, options) => input === '/api/state'
+        ? Promise.resolve(new Response(JSON.stringify(${JSON.stringify(state)}), { status: 200 }))
+        : originalFetch(input, options);
+    ` });
+    await cdp.send("Page.navigate", { url: new URL("approvals", running.url).toString() });
+    await waitFor(() => cdp!.eval<boolean>("document.querySelectorAll('[data-review-request]').length === 2"), "privacy fixture rows");
+    const rawMarkers = /arg-target-marker|url-query-marker|private-(reason|handle)-marker|caller-attribution-marker|req_(pending|history)_id_marker|history-(reason|header|body)-marker/;
+    const dom = await cdp.eval<{ text: string; attributes: string }>(`(() => {
+      const rows = document.querySelector('tbody');
+      return {
+        text: rows.textContent,
+        attributes: [...rows.querySelectorAll('*')].flatMap((node) => [...node.attributes].map((attribute) => attribute.value)).join(' ')
+      };
+    })()`);
+    expect(dom.text).toContain("arg-target-marker");
+    expect(dom.text).toContain("url-query-marker");
+    expect(dom.text).toContain("caller-attribution-marker");
+    expect(dom.text).not.toMatch(/private-(reason|handle)-marker|history-(reason|header|body)-marker|req_(pending|history)_id_marker/);
+    expect(dom.attributes).not.toMatch(rawMarkers);
+    const ax = await cdp.send("Accessibility.getFullAXTree") as { nodes: Array<{ role?: { value: string }; name?: { value: string } }> };
+    const names = ax.nodes.filter((node) => node.role?.value === "button").map((node) => node.name?.value || "");
+    expect(names.filter((name) => /^(Review|View details for) .* request, row /.test(name))).toEqual(["Review pending request, row 1", "View details for denied request, row 2"]);
+    expect(names.join(" ")).not.toMatch(rawMarkers);
+
+    const denied = 'button[aria-label="View details for denied request, row 2"]';
+    await cdp.eval("document.querySelector('[data-review-request]').focus()");
+    for (let step = 0; step < 3; step++) await key(cdp, "Tab");
+    expect(await cdp.eval<boolean>(`document.activeElement.matches(${JSON.stringify(denied)})`)).toBe(true);
+    await key(cdp, "Enter");
+    await waitFor(() => cdp!.eval<boolean>("document.querySelector('[role=dialog]')?.innerText.includes('Request details')"), "settled request opens read-only details");
+    const history = await cdp.eval<string>("document.querySelector('[role=dialog]').innerText");
+    expect(history).toContain("Denied");
+    expect(history).toContain("https://example.invalid/path");
+    expect(history).not.toMatch(/url-query-marker|history-(reason|header|body)-marker|Approve once|Allow for|Request is already denied/);
+    await key(cdp, "Escape");
+    await waitFor(() => cdp!.eval<boolean>(`document.activeElement.matches(${JSON.stringify(denied)})`), "settled Review restores keyboard focus");
+
+    const local = '[data-approval-queue-search]';
+    for (const query of ["private-reason-marker", "private-handle-marker", "url-query-marker", "arg-target-marker"]) {
+      await clickElement(cdp, local);
+      await cdp.send("Input.insertText", { text: query });
+      await waitFor(() => cdp!.eval<boolean>("document.body.innerText.includes('No requests match this search.')"), `local filter excludes ${query}`);
+      await cdp.eval("[...document.querySelectorAll('main button')].find(button => button.textContent.trim() === 'Clear search').click()");
+    }
+    const toolbar = 'input[placeholder="Search or run a command..."]';
+    for (const [query, expected] of [["private-reason-marker", 1], ["private-handle-marker", 2]] as const) {
+      await clickElement(cdp, toolbar);
+      await waitFor(() => cdp!.eval<boolean>("Boolean(document.querySelector('[role=dialog]'))"), "existing toolbar palette");
+      await key(cdp, "Escape");
+      await waitFor(() => cdp!.eval<boolean>(`document.activeElement === document.querySelector('${toolbar}')`), "toolbar regains focus");
+      await cdp.send("Input.insertText", { text: query });
+      await waitFor(() => cdp!.eval<boolean>(`document.querySelectorAll('[data-review-request]').length === ${expected} && document.body.innerText.includes('Clear metadata search')`), "legacy toolbar search retains its matches");
+      await cdp.eval("document.querySelector('[data-clear-approval-metadata]').click()");
+    }
+  }, 30_000);
+
+  it("shows ten pending requests after leaving a filtered view", async () => {
+    process.env.SGW_MASTER_PASSPHRASE = "synthetic approval queue passphrase";
+    running = await startConsoleServer({ port: 0, agentHomeDir: tmpHome, agentPathEnv: tmpHome });
+    const credential = await api<{ handle: string }>("api/secrets", {
+      name: "Synthetic approval queue",
+      type: "api-token",
+      value: "synthetic-approval-queue-value-1234567890",
+      injectEnv: "SGW_QUEUE_TEST_TOKEN",
+      allowedCommands: [process.execPath]
+    });
+    const createRequest = (index: number) => api<{ id: string; state: string }>("api/requests", {
+      handle: credential.handle,
+      command: process.execPath,
+      args: ["-e", `"synthetic-argument-marker-${index}"`],
+      workingDir: tmpHome,
+      injectEnv: "SGW_QUEUE_TEST_TOKEN",
+      agentName: index === 9 ? "SyntheticAgent" + "L".repeat(800) : "Codex",
+      reason: `synthetic-reason-marker-${index}`
+    });
+    for (let index = 0; index < 10; index++) {
+      expect((await createRequest(index)).state).toBe("pending");
+    }
+    const historical = await createRequest(10);
+    await api(`api/requests/${historical.id}/deny`, {});
+    const state = await api<{ pendingRequests: Array<{ id: string }> }>("api/state");
+    const pendingIds = state.pendingRequests.map((request) => request.id);
+    expect(pendingIds).toHaveLength(10);
+
+    cdp = (await launchChrome(new URL("credentials?native-shell=1", running.url).toString(), true)).cdp;
+    const credentialSearch = 'input[placeholder="Search credentials"]';
+    await waitFor(() => cdp!.eval<boolean>(`Boolean(document.querySelector('${credentialSearch}'))`), "credentials search");
+    await clickElement(cdp, credentialSearch);
+    await cdp.send("Input.insertText", { text: "synthetic-no-matching-credential" });
+    await waitFor(() => cdp!.eval<boolean>("document.body.innerText.includes('No credentials match')"), "credentials filter applied");
+    await clickElement(cdp, '[data-nav="overview"]');
+    await waitFor(() => cdp!.eval<boolean>("Boolean(document.querySelector('main [data-approve]'))"), "dashboard still sees a pending request");
+    await clickElement(cdp, '[data-nav="approvals"]');
+    await waitFor(() => cdp!.eval<boolean>("document.querySelector('main h1')?.textContent === 'Approvals'"), "approvals page");
+    const reviewNames = () => cdp!.eval<string[]>("Array.from(document.querySelectorAll('[data-review-request]'), button => button.getAttribute('aria-label'))");
+    expect(await reviewNames()).toEqual([
+      ...pendingIds.map((_id, index) => `Review pending request, row ${index + 1}`),
+      "View details for denied request, row 11"
+    ]);
+    expect(await cdp.eval<string>("document.querySelector('[data-approval-queue-status]').textContent")).toContain("10 pending requests");
+    const pageText = await cdp.eval<string>("document.querySelector('main').innerText + Array.from(document.querySelectorAll('main [aria-label]'), node => node.getAttribute('aria-label')).join(' ')");
+    expect(pageText).not.toMatch(/synthetic-(reason|argument)-marker|synthetic-approval-queue-value/);
+    expect(await cdp.eval<boolean>("Boolean(document.querySelector('main [data-approve], main [data-queue-approve], main [data-queue-deny]'))")).toBe(false);
+
+    const approvalSearch = 'input[aria-label="Search approval requests"]';
+    await clickElement(cdp, approvalSearch);
+    await cdp.send("Input.insertText", { text: "pending" });
+    await waitFor(async () => (await reviewNames()).length === 10, "local approval filter");
+    expect(await reviewNames()).toHaveLength(10);
+    expect(await cdp.eval<string>("document.querySelector('[data-approval-queue-status]').textContent")).toContain("10 pending requests");
+    await clickElement(cdp, '[data-nav="credentials"]');
+    await waitFor(() => cdp!.eval<boolean>(`document.querySelector('${credentialSearch}')?.value === 'synthetic-no-matching-credential'`), "credentials filter retained");
+    await clickElement(cdp, '[data-nav="approvals"]');
+    await waitFor(async () => (await reviewNames()).length === 10, "local approval filter retained");
+    await clickElement(cdp, approvalSearch);
+    await cdp.send("Input.insertText", { text: "no-such-suffix" });
+    await waitFor(() => cdp!.eval<boolean>("document.body.innerText.includes('No requests match this search.')"), "filtered empty result");
+    expect(await reviewNames()).toEqual([]);
+    await key(cdp, "Tab");
+    expect(await cdp.eval<string>("document.activeElement.textContent.trim()")).toBe("Clear search");
+    await key(cdp, "Enter");
+    await waitFor(async () => (await reviewNames()).length === 11, "clear approval filter");
+    expect(await cdp.eval<boolean>(`document.activeElement === document.querySelector('${approvalSearch}')`)).toBe(true);
+    await key(cdp, "Tab");
+    const review = reviewAt(0);
+    expect(await cdp.eval<boolean>(`document.activeElement === document.querySelector('${review}')`)).toBe(true);
+    await key(cdp, "Enter");
+    await waitFor(() => cdp!.eval<boolean>(`Boolean(document.querySelector('[role=dialog] [data-approve="${pendingIds[0]}"]'))`), "existing Review sheet");
+    await key(cdp, "Escape");
+    await waitFor(() => cdp!.eval<boolean>(`document.activeElement === document.querySelector('${review}')`), "Review focus returns");
+
+    for (const width of [320, 1024]) {
+      await cdp.send("Emulation.setDeviceMetricsOverride", { width, height: 420, deviceScaleFactor: 1, mobile: width === 320 });
+      await cdp.eval(`document.querySelector('${review}').closest('tr').scrollIntoView({ block: 'center' })`);
+      await waitFor(() => cdp!.eval<boolean>(`(() => {
+        const button = document.querySelector('${review}');
+        const wrap = button.closest('[data-slot="table-container"]');
+        const rect = button.getBoundingClientRect();
+        const row = button.closest('tr');
+        const hits = (el) => {
+          if (!el) return false;
+          const box = el.getBoundingClientRect();
+          return el === document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2);
+        };
+        // CI Chrome draws classic scrollbars, so the page's vertical scrollbar eats into clientWidth
+        const page = document.documentElement;
+        return innerWidth === ${width} && page.scrollWidth === page.clientWidth
+          && wrap.scrollWidth > wrap.clientWidth
+          && button === document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2)
+          && hits(row.querySelector('[data-row-approve]')) && hits(row.querySelector('[data-row-deny]'));
+      })()`), `Review is reachable in an overflowing ${width}px table`);
+      await clickElement(cdp, review);
+      await waitFor(() => cdp!.eval<boolean>(`Boolean(document.querySelector('[role=dialog] [data-approve="${pendingIds[0]}"]'))`), `narrow Review opens at ${width}px`);
+      await key(cdp, "Escape");
+      await waitFor(() => cdp!.eval<boolean>(`document.activeElement === document.querySelector('${review}')`), "narrow Escape returns focus");
+    }
+    expect((await api<{ pendingRequests: unknown[] }>("api/state")).pendingRequests).toHaveLength(10);
+  }, 45_000);
+
+  it("distinguishes an unavailable queue, a loaded empty queue and cached rows", async () => {
+    process.env.SGW_MASTER_PASSPHRASE = "synthetic approval stale test passphrase";
+    running = await startConsoleServer({ port: 0, agentHomeDir: tmpHome, agentPathEnv: tmpHome });
+    cdp = (await launchChrome("about:blank", true)).cdp;
+    await cdp.send("Page.addScriptToEvaluateOnNewDocument", { source: `
+      window.__failQueuePoll = true;
+      const originalFetch = window.fetch.bind(window);
+      window.fetch = (input, options) => {
+        if (input === '/api/state' && window.__failQueuePoll) {
+          return Promise.resolve(new Response(JSON.stringify({ error: 'Synthetic queue unavailable' }), { status: 503 }));
+        }
+        return originalFetch(input, options);
+      };
+    ` });
+    await cdp.send("Page.navigate", { url: new URL("approvals?native-shell=1", running.url).toString() });
+    await waitFor(() => cdp!.eval<boolean>("document.querySelector('[role=alert]')?.innerText.includes('Synthetic queue unavailable')"), "initial queue error");
+    expect(await cdp.eval<boolean>("Boolean(document.querySelector('[data-approval-queue-status]'))")).toBe(false);
+    expect(await cdp.eval<string>("document.querySelector('[data-sidebar-approval-count]').textContent")).toBe("Approval count unavailable");
+    await cdp.eval("window.__failQueuePoll = false");
+    await waitFor(() => cdp!.eval<boolean>("document.body.innerText.includes('New requests will appear here for review.')"), "recovered empty queue");
+    expect(await cdp.eval<string>("document.querySelector('[data-approval-queue-status]').textContent")).toContain("No pending requests");
+    const credential = await api<{ handle: string }>("api/secrets", {
+      name: "Synthetic queue refresh",
+      type: "api-token",
+      value: "synthetic-queue-refresh-value-1234567890",
+      injectEnv: "SGW_QUEUE_REFRESH_TOKEN",
+      allowedCommands: [process.execPath]
+    });
+    await api("api/requests", {
+      handle: credential.handle, command: process.execPath, args: ["-e", "0"],
+      workingDir: tmpHome, injectEnv: "SGW_QUEUE_REFRESH_TOKEN"
+    });
+    const review = reviewAt(0);
+    await waitFor(() => cdp!.eval<boolean>(`Boolean(document.querySelector('${review}'))`), "request appears after poll");
+    await cdp.eval("window.__failQueuePoll = true");
+    await waitFor(() => cdp!.eval<boolean>("document.querySelector('[data-approval-queue-status]')?.textContent.includes('Last loaded')"), "cached queue identified");
+    expect(await cdp.eval<string>("document.querySelector('[data-sidebar-approval-count]').textContent")).toContain("Last loaded");
+    expect(await cdp.eval<boolean>(`Boolean(document.querySelector('${review}'))`)).toBe(true);
+    expect(await cdp.eval<string>("document.querySelector('[data-approval-queue-status]').textContent")).toContain("1 pending request");
+    await cdp.eval("window.__failQueuePoll = false");
+    await waitFor(() => cdp!.eval<boolean>("document.querySelector('[data-approval-queue-status]')?.textContent === '1 pending request in the live queue'"), "recovered queue count");
+    expect(await cdp.eval<boolean>("document.body.innerText.includes('Synthetic queue unavailable')")).toBe(false);
+  }, 45_000);
+
+  it("preserves Review for static samples and the live console demo overlay", async () => {
+    process.env.SGW_MASTER_PASSPHRASE = "synthetic approval sample test passphrase";
+    running = await startConsoleServer({ port: 0, agentHomeDir: tmpHome, agentPathEnv: tmpHome });
+    cdp = (await launchChrome("about:blank", true)).cdp;
+    const decisions: string[] = [];
+    cdp.on((message) => {
+      if (message.method !== "Network.requestWillBeSent") return;
+      const request = message.params.request as { method: string; url: string };
+      if (request.method === "POST" && /\/api\/requests\//.test(request.url)) decisions.push(request.url);
+    });
+    await cdp.send("Page.addScriptToEvaluateOnNewDocument", { source: `
+      const params = new URLSearchParams(location.search);
+      if (params.has("queue-static")) {
+        Object.defineProperties(window, {
+          SGW_CONSOLE_LIVE: { get: () => false, set: () => {} },
+          SGW_CONSOLE_TOKEN: { get: () => "", set: () => {} }
+        });
+      }
+      if (params.has("queue-demo")) localStorage.setItem("sgw.demo-data", "1");
+    ` });
+    const sampleReview = reviewAt(0);
+    const demoReview = reviewAt(1);
+    await cdp.send("Page.navigate", { url: new URL("approvals?queue-static=1", running.url).toString() });
+    await waitFor(() => cdp!.eval<boolean>(`Boolean(document.querySelector('${sampleReview}'))`), "static sample row");
+    expect(await cdp.eval<string>("document.querySelector('[data-approval-queue-status]').textContent")).toBe("3 pending sample requests");
+    expect(await cdp.eval<boolean>("Boolean(document.querySelector('main [data-approve], main [data-queue-approve], main [data-queue-deny]'))")).toBe(false);
+    await clickElement(cdp, sampleReview);
+    await waitFor(() => cdp!.eval<boolean>("document.querySelector('[role=dialog]')?.innerText.includes('Approval needed')"), "static sample review");
+    await key(cdp, "Escape");
+    await waitFor(() => cdp!.eval<boolean>(`document.activeElement === document.querySelector('${sampleReview}')`), "static sample focus");
+
+    await cdp.send("Page.navigate", { url: new URL("approvals?queue-demo=1", running.url).toString() });
+    await waitFor(() => cdp!.eval<boolean>(`Boolean(window.SGW_CONSOLE_LIVE && document.querySelector('${demoReview}'))`), "live console demo row");
+    expect(await cdp.eval<string>("document.querySelector('[data-approval-queue-status]').textContent")).toBe("No pending requests in the live queue · 3 pending demo requests");
+    expect(await cdp.eval<string>("document.querySelector('[data-sidebar-approval-count]').textContent")).toContain("3 pending demo requests");
+    await clickElement(cdp, demoReview);
+    await waitFor(() => cdp!.eval<boolean>("document.querySelector('[role=dialog]')?.innerText.includes('Demo requests are read-only')"), "live demo review");
+    expect(await cdp.eval<boolean>("Boolean(document.querySelector('[role=dialog] [data-approve]'))")).toBe(false);
+    expect((await api<{ requests: unknown[] }>("api/state")).requests).toHaveLength(0);
+    expect(decisions).toEqual([]);
+  }, 30_000);
+
+  it.each(["key", "pointer", "move", "reuse"])("keeps dashboard focus correct after delayed refresh: %s", async (scenario) => {
+    process.env.SGW_MASTER_PASSPHRASE = "synthetic delayed refresh passphrase";
+    process.env.SGW_DISABLE_UPDATE_CHECK = "1";
+    running = await startConsoleServer({ port: 0, agentHomeDir: tmpHome, agentPathEnv: tmpHome });
+    const created = await api<{ handle: string }>("api/secrets", {
+      name: "synthetic-delayed-refresh", type: "api-token", value: "synthetic-delayed-refresh-value-1234567890",
+      injectEnv: "SGW_DELAYED_TEST_TOKEN", allowedCommands: [process.execPath]
+    });
+    const createRequest = (arg: string) => api<{ id: string; action: unknown }>("api/requests", {
+      handle: created.handle, command: process.execPath, args: ["-e", arg],
+      injectEnv: "SGW_DELAYED_TEST_TOKEN", workingDir: tmpHome, agentName: "Codex"
+    });
+    await createRequest("0");
+    if (scenario === "reuse") await createRequest("1");
+    const initial = await api<{ pendingRequests: Array<{ id: string; action: unknown }> }>("api/state");
+    const first = initial.pendingRequests[0];
+    const next = initial.pendingRequests[1];
+    cdp = (await launchChrome(new URL("overview", running.url).toString(), true)).cdp;
+    const control = `[data-approve="${first.id}"]`;
+    await waitFor(() => cdp!.eval<boolean>(`Boolean(document.querySelector(${JSON.stringify(control)}))`), "dashboard review control");
+    await cdp.eval(`window.__reviewControl = document.querySelector(${JSON.stringify(control)}); document.querySelector('main.sgw-page-bg').focus(); true`);
+    for (let i = 0; i < 40 && !await cdp.eval<boolean>("document.activeElement === window.__reviewControl"); i++) {
+      await key(cdp, "Tab");
+    }
+    expect(await cdp.eval<boolean>("document.activeElement === window.__reviewControl")).toBe(true);
+    await key(cdp, "Enter");
+    await waitFor(() => cdp!.eval<boolean>(`Boolean(document.querySelector('[role=dialog] ${control}'))`), "approval sheet");
+    await tabToDialogControl(cdp, `[role=dialog] ${control}`);
+    await cdp.eval(`(() => {
+      const originalFetch = window.fetch.bind(window);
+      window.__holdState = true; window.__stateWaiters = [];
+      window.fetch = async (...args) => {
+        const response = await originalFetch(...args);
+        const url = typeof args[0] === 'string' ? args[0] : args[0].url;
+        if (window.__holdState && new URL(url, location.href).pathname === '/api/state') {
+          await new Promise(resolve => window.__stateWaiters.push(resolve));
+        }
+        return response;
+      };
+      return true;
+    })()`);
+    await key(cdp, "Enter");
+    await waitFor(() => cdp!.eval<boolean>("!document.querySelector('[role=dialog]') && document.activeElement === window.__reviewControl"), "restored review focus");
+    await waitFor(() => cdp!.eval<boolean>("window.__stateWaiters.length > 0"), "delayed state response");
+    if (scenario === "key") {
+      await cdp.send("Input.dispatchKeyEvent", { type: "keyDown", key: "Shift", code: "ShiftLeft", windowsVirtualKeyCode: 16 });
+      await cdp.send("Input.dispatchKeyEvent", { type: "keyUp", key: "Shift", code: "ShiftLeft", windowsVirtualKeyCode: 16 });
+    } else if (scenario === "pointer") {
+      const point = await cdp.eval<{ x: number; y: number }>("(() => { const r = window.__reviewControl.getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2 }; })()");
+      await cdp.send("Input.dispatchMouseEvent", { type: "mousePressed", x: point.x, y: point.y, button: "left", clickCount: 1 });
+      await cdp.send("Input.dispatchMouseEvent", { type: "mouseReleased", x: 0, y: 0, button: "left", clickCount: 1 });
+      expect(await cdp.eval<boolean>("document.activeElement === window.__reviewControl")).toBe(true);
+    } else if (scenario === "move") {
+      await key(cdp, "Tab");
+      expect(await cdp.eval<boolean>("document.activeElement !== window.__reviewControl && document.activeElement !== document.body")).toBe(true);
+      await cdp.eval("window.__movedFocus = document.activeElement; true");
+    }
+    await cdp.eval("window.__holdState = false; for (const resolve of window.__stateWaiters.splice(0)) resolve(); true");
+    if (scenario === "reuse") {
+      await waitFor(() => cdp!.eval<boolean>(`document.querySelector('[data-approve="${next.id}"]') === window.__reviewControl`), "dashboard control reused for next request");
+      expect(await cdp.eval<boolean>("document.activeElement === window.__reviewControl")).toBe(true);
+      await key(cdp, "Enter");
+      await waitFor(() => cdp!.eval<boolean>(`Boolean(document.querySelector('[role=dialog] [data-approve="${next.id}"]'))`), "next request sheet");
+      await tabToDialogControl(cdp, "[role=dialog] button", "Deny");
+      await key(cdp, "Enter");
+      await waitFor(async () => (await api<{ requests: Array<{ id: string; state: string }> }>("api/state")).requests.some((item) => item.id === next.id && item.state === "denied"), "next request denied");
+      await waitFor(() => cdp!.eval<boolean>("!window.__reviewControl.isConnected && document.activeElement === document.querySelector('main.sgw-page-bg')"), "focus fallback after denying reused control");
+      await key(cdp, "Tab");
+      expect(await cdp.eval<boolean>("document.activeElement !== document.body && document.activeElement !== document.querySelector('main.sgw-page-bg')")).toBe(true);
+    } else {
+      await waitFor(() => cdp!.eval<boolean>("!window.__reviewControl.isConnected"), "removed review control");
+      if (scenario === "move") {
+        expect(await cdp.eval<boolean>("document.activeElement === window.__movedFocus")).toBe(true);
+      } else {
+        await waitFor(() => cdp!.eval<boolean>("document.activeElement === document.querySelector('main.sgw-page-bg')"), "focus fallback after non-navigating input");
+        await key(cdp, "Tab");
+        expect(await cdp.eval<boolean>("document.activeElement !== document.body && document.activeElement !== document.querySelector('main.sgw-page-bg')")).toBe(true);
+      }
+    }
+    const final = await api<{ requests: Array<{ id: string; state: string; action: unknown }>; approvalGrants: unknown[]; approvalPolicyRules: unknown[] }>("api/state");
+    expect(final.requests.find(item => item.id === first.id)).toMatchObject({ state: "approved", action: first.action });
+    expect(final.approvalGrants).toHaveLength(0);
+    expect(final.approvalPolicyRules).toHaveLength(0);
+    if (next) expect(final.requests.find(item => item.id === next.id)).toMatchObject({ state: "denied", action: next.action });
+  }, 45_000);
+
+  it("returns focus safely when an approved dashboard request leaves the queue", async () => {
+    process.env.SGW_MASTER_PASSPHRASE = "synthetic dashboard test passphrase";
+    process.env.SGW_DISABLE_UPDATE_CHECK = "1";
+    running = await startConsoleServer({ port: 0, agentHomeDir: tmpHome, agentPathEnv: tmpHome });
+    const created = await api<{ handle: string }>("api/secrets", {
+      name: "synthetic-dashboard-test", type: "api-token", value: "synthetic-dashboard-value-1234567890",
+      injectEnv: "SGW_DASHBOARD_TEST_TOKEN", allowedCommands: [process.execPath]
+    });
+    const request = await api<{ id: string }>("api/requests", {
+      handle: created.handle, command: process.execPath, args: ["-e", "0"],
+      injectEnv: "SGW_DASHBOARD_TEST_TOKEN", workingDir: tmpHome, agentName: "Codex"
+    });
+    cdp = (await launchChrome(new URL("overview", running.url).toString(), true)).cdp;
+    const control = `[data-approve="${request.id}"]`;
+    await waitFor(() => cdp!.eval<boolean>(`Boolean(document.querySelector(${JSON.stringify(control)}))`), "dashboard review control");
+    await cdp.eval(`document.querySelector(${JSON.stringify(control)}).focus()`);
+    await key(cdp, "Enter");
+    await waitFor(() => cdp!.eval<boolean>("Boolean(document.querySelector('[role=dialog]'))"), "dashboard review sheet");
+    await cdp.eval(`document.querySelector(${JSON.stringify(`[role=dialog] ${control}`)}).focus()`);
+    await key(cdp, "Enter");
+    await waitFor(async () => (await api<{ requests: Array<{ id: string; state: string }> }>("api/state")).requests.some((item) => item.id === request.id && item.state === "approved"), "approved dashboard request");
+    await waitFor(() => cdp!.eval<boolean>(`!document.querySelector(${JSON.stringify(control)}) && !document.querySelector('[role=dialog]')`), "dashboard request removed");
+    await waitFor(() => cdp!.eval<boolean>("document.activeElement === document.querySelector('main.sgw-page-bg')"), "dashboard focus fallback");
+    await key(cdp, "Tab");
+    expect(await cdp.eval<boolean>("document.activeElement !== document.body && document.activeElement !== document.querySelector('main.sgw-page-bg')")).toBe(true);
+  }, 45_000);
+
+  it("returns focus to the page when an approval row disappears", async () => {
+    process.env.SGW_MASTER_PASSPHRASE = "synthetic fallback test passphrase";
+    process.env.SGW_DISABLE_UPDATE_CHECK = "1";
+    running = await startConsoleServer({ port: 0, agentHomeDir: tmpHome, agentPathEnv: tmpHome });
+    const created = await api<{ handle: string }>("api/secrets", {
+      name: "synthetic-fallback-test", type: "api-token", value: "synthetic-fallback-value-1234567890",
+      injectEnv: "SGW_FALLBACK_TEST_TOKEN", allowedCommands: [process.execPath]
+    });
+    const createRequest = (script: string) => api<{ id: string }>("api/requests", {
+      handle: created.handle, command: process.execPath, args: ["-e", script],
+      injectEnv: "SGW_FALLBACK_TEST_TOKEN", workingDir: tmpHome, agentName: "Codex"
+    });
+    const removed = await createRequest("0");
+    await createRequest("1");
+    const queued = await api<{ pendingRequests: Array<{ id: string }> }>("api/state");
+    const rowIndex = queued.pendingRequests.findIndex((request) => request.id === removed.id);
+    const review = reviewAt(rowIndex);
+    cdp = (await launchChrome(new URL("approvals", running.url).toString(), true)).cdp;
+    await waitFor(() => cdp!.eval<boolean>(`Boolean(document.querySelector('${review}'))`), "review row");
+    await clickElement(cdp, `tbody tr:nth-child(${rowIndex + 1}) td:first-child`);
+    await waitFor(() => cdp!.eval<boolean>(`Boolean(document.querySelector('[data-approve="${removed.id}"]'))`), "review sheet");
+    await key(cdp, "Escape");
+    await waitFor(() => cdp!.eval<boolean>(`document.activeElement === document.querySelector('${review}')`), "review focus after Escape");
+    await clickElement(cdp, review);
+    await waitFor(() => cdp!.eval<boolean>(`Boolean(document.querySelector('[data-approve="${removed.id}"]'))`), "reopened review sheet");
+    await cdp.eval(`document.querySelector('${review}').closest('tr').remove()`);
+    await key(cdp, "Escape");
+    await waitFor(() => cdp!.eval<boolean>("document.activeElement === document.querySelector('main.sgw-page-bg')"), "focus returned to page");
+    await key(cdp, "Tab");
+    expect(await cdp.eval<boolean>("document.activeElement.matches('summary[data-approval-metadata-toggle]')")).toBe(true);
+    await key(cdp, "Tab");
+    expect(await cdp.eval<boolean>("document.activeElement.matches('input[aria-label=\"Search approval requests\"]')")).toBe(true);
+    await key(cdp, "Tab");
+    expect(await cdp.eval<boolean>(`document.activeElement === document.querySelector('${reviewAt(0)}')`)).toBe(true);
+    const state = await api<{ requests: Array<{ id: string; state: string }> }>("api/state");
+    expect(state.requests.find((item) => item.id === removed.id)?.state).toBe("pending");
+  }, 45_000);
+
+  it("closes the search palette and continues keyboard navigation", async () => {
+    process.env.SGW_DISABLE_UPDATE_CHECK = "1";
+    running = await startConsoleServer({ port: 0, agentHomeDir: tmpHome, agentPathEnv: tmpHome });
+    cdp = (await launchChrome(new URL("approvals", running.url).toString(), true)).cdp;
+    const search = 'input[placeholder="Search or run a command..."]';
+    await waitFor(() => cdp!.eval<boolean>(`Boolean(document.querySelector(${JSON.stringify(search)}))`), "search control");
+    await waitFor(() => cdp!.eval<boolean>("Boolean(window.SGW_CONSOLE_LIVE)"), "live console");
+    await cdp.eval("document.activeElement.blur(); document.body.focus()");
+    let opened = false;
+    for (let i = 0; i < 40; i++) {
+      await key(cdp, "Tab");
+      if (await cdp.eval<boolean>("Boolean(document.querySelector('[role=dialog] input[placeholder=\"Search commands...\"]'))")) { opened = true; break; }
+    }
+    expect(opened).toBe(true);
+    await key(cdp, "Escape");
+    await waitFor(() => cdp!.eval<boolean>("!document.querySelector('[role=dialog]')"), "closed search palette");
+    await waitFor(() => cdp!.eval<boolean>(`document.activeElement === document.querySelector(${JSON.stringify(search)})`), "focus returned to search");
+    await key(cdp, "Enter");
+    await waitFor(() => cdp!.eval<boolean>("Boolean(document.querySelector('[role=dialog] input[placeholder=\"Search commands...\"]'))"), "reopened palette with Enter");
+    await key(cdp, "Escape");
+    await waitFor(() => cdp!.eval<boolean>(`document.activeElement === document.querySelector(${JSON.stringify(search)})`), "search focus after reopening");
+    await key(cdp, "Tab");
+    expect(await cdp.eval<boolean>(`document.activeElement !== document.querySelector(${JSON.stringify(search)}) && !document.querySelector('[role=dialog]')`)).toBe(true);
+    await cdp.eval("window.__shortcutFocus = document.activeElement; true");
+    await cdp.send("Input.dispatchKeyEvent", { type: "keyDown", key: "k", code: "KeyK", windowsVirtualKeyCode: 75, modifiers: 2 });
+    await cdp.send("Input.dispatchKeyEvent", { type: "keyUp", key: "k", code: "KeyK", windowsVirtualKeyCode: 75, modifiers: 2 });
+    await waitFor(() => cdp!.eval<boolean>("Boolean(document.querySelector('[role=dialog] input[placeholder=\"Search commands...\"]'))"), "shortcut opens palette");
+    await key(cdp, "Escape");
+    await waitFor(() => cdp!.eval<boolean>("document.activeElement === window.__shortcutFocus"), "focus returned after shortcut");
+    await clickElement(cdp, search);
+    await waitFor(() => cdp!.eval<boolean>("Boolean(document.querySelector('[role=dialog] input[placeholder=\"Search commands...\"]'))"), "mouse opens palette");
+  }, 45_000);
+
+  it("reviews and decides requests with a keyboard from the approvals table", async () => {
+    process.env.SGW_MASTER_PASSPHRASE = "synthetic keyboard test passphrase";
+    process.env.SGW_DISABLE_UPDATE_CHECK = "1";
+    running = await startConsoleServer({ port: 0, agentHomeDir: tmpHome, agentPathEnv: tmpHome });
+    const created = await api<{ handle: string }>("api/secrets", {
+      name: "synthetic-keyboard-test",
+      type: "api-token",
+      value: "synthetic-keyboard-token-1234567890",
+      injectEnv: "SGW_KEYBOARD_TEST_TOKEN",
+      allowedCommands: [process.execPath]
+    });
+    const createRequest = (script: string) => api<{ id: string; state: string; action: unknown }>("api/requests", {
+      handle: created.handle,
+      command: process.execPath,
+      args: ["-e", script],
+      injectEnv: "SGW_KEYBOARD_TEST_TOKEN",
+      workingDir: tmpHome,
+      reason: "Synthetic keyboard review",
+      agentName: "Codex"
+    });
+    const approved = await createRequest("'synthetic-approval-argument-marker'");
+    const denied = await createRequest("'synthetic-denial-argument-marker'");
+    expect(approved.state).toBe("pending");
+    expect(denied.state).toBe("pending");
+
+    const launched = await launchChrome(new URL("approvals", running.url).toString(), true);
+    cdp = launched.cdp;
+    const queued = await api<{ pendingRequests: Array<{ id: string }> }>("api/state");
+    const review = reviewAt(queued.pendingRequests.findIndex((request) => request.id === approved.id));
+    try {
+      await waitFor(() => cdp!.eval<boolean>("Boolean(window.SGW_CONSOLE_LIVE)"), "live console flag");
+    } catch (error) {
+      throw new Error(`${String(error)}: ${await cdp.eval<string>("location.href + ' ' + document.body.innerText.slice(0, 300)")}`);
+    }
+    await waitFor(() => cdp!.eval<boolean>("document.querySelectorAll('tbody tr').length === 2"), "request rows");
+    expect(await cdp.eval<boolean>(`Boolean(document.querySelector('${review}'))`)).toBe(true);
+    const control = await cdp.eval<{ name: string; tag: string }>(`(() => {
+      const button = document.querySelector('${review}');
+      return { name: button.getAttribute('aria-label'), tag: button.tagName };
+    })()`);
+    expect(control.tag).toBe("BUTTON");
+    expect(control.name).toMatch(/^Review pending request, row [12]$/);
+
+    const direction = await cdp.eval<number>(`(() => {
+      const buttons = [...document.querySelectorAll('[data-review-request]')];
+      const index = buttons.indexOf(document.querySelector('${review}'));
+      buttons[index === 0 ? 1 : 0].focus();
+      return index === 0 ? 1 : 0;
+    })()`);
+    // Approve and Deny sit between neighbouring Review buttons
+    for (let step = 0; step < 3; step++) {
+      await cdp.send("Input.dispatchKeyEvent", { type: "keyDown", key: "Tab", code: "Tab", windowsVirtualKeyCode: 9, modifiers: direction ? 8 : 0 });
+      await cdp.send("Input.dispatchKeyEvent", { type: "keyUp", key: "Tab", code: "Tab", windowsVirtualKeyCode: 9, modifiers: direction ? 8 : 0 });
+    }
+    expect(await cdp.eval<boolean>(`document.activeElement === document.querySelector('${review}')`)).toBe(true);
+    expect(await cdp.eval<boolean>("Boolean(document.querySelector('[role=dialog]'))")).toBe(false);
+    await cdp.send("Input.dispatchKeyEvent", { type: "keyDown", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13, text: "\r" });
+    await cdp.send("Input.dispatchKeyEvent", { type: "keyUp", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13, text: "\r" });
+    await waitFor(() => cdp!.eval<boolean>(`Boolean(document.querySelector('[data-approve="${approved.id}"]'))`), "keyboard opened approval");
+    const details = await cdp.eval<string>("document.querySelector('[role=dialog]').innerText");
+    expect(details).toContain("Action");
+    expect(details).toContain("Target");
+    expect(details).toContain(tmpHome);
+    expect(details).toContain(path.basename(process.execPath));
+    expect(details).not.toContain("synthetic-approval-argument-marker");
+    expect(approved.action).not.toEqual(denied.action);
+    await cdp.send("Input.dispatchKeyEvent", { type: "keyDown", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
+    await cdp.send("Input.dispatchKeyEvent", { type: "keyUp", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
+    await waitFor(() => cdp!.eval<boolean>("!document.querySelector('[role=dialog]')"), "dismissed review");
+    await waitFor(() => cdp!.eval<boolean>(`document.activeElement === document.querySelector('${review}')`), "focus returned after Escape");
+    await tabAwayAndBack(cdp, review);
+    await cdp.send("Input.dispatchKeyEvent", { type: "keyDown", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13, text: "\r" });
+    await cdp.send("Input.dispatchKeyEvent", { type: "keyUp", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13, text: "\r" });
+    await waitFor(() => cdp!.eval<boolean>(`Boolean(document.querySelector('[data-approve="${approved.id}"]'))`), "reopened approval");
+    await cdp.eval(`document.querySelector('[data-approve="${approved.id}"]').focus()`);
+    await cdp.send("Input.dispatchKeyEvent", { type: "keyDown", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13, text: "\r" });
+    await cdp.send("Input.dispatchKeyEvent", { type: "keyUp", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13, text: "\r" });
+    await waitFor(async () => (await api<{ requests: Array<{ id: string; state: string }> }>("api/state")).requests.some((item) => item.id === approved.id && item.state === "approved"), "approved request");
+    await waitFor(() => cdp!.eval<boolean>("!document.querySelector('[role=dialog]')"), "closed approval");
+    await waitFor(() => cdp!.eval<boolean>("document.activeElement.matches('[data-pending-review-cell]')"), "focus is before the remaining pending Review");
+    await key(cdp, "Tab");
+    expect(await cdp.eval<boolean>(`document.activeElement === document.querySelector('${reviewAt(0)}')`)).toBe(true);
+    await cdp.send("Input.dispatchKeyEvent", { type: "keyDown", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13, text: "\r" });
+    await cdp.send("Input.dispatchKeyEvent", { type: "keyUp", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13, text: "\r" });
+    await waitFor(() => cdp!.eval<boolean>(`Boolean(document.querySelector('[data-approve="${denied.id}"]'))`), "deny sheet");
+    await cdp.eval("[...document.querySelectorAll('[role=dialog] button')].find(button => button.textContent.trim() === 'Deny').focus()");
+    await cdp.send("Input.dispatchKeyEvent", { type: "keyDown", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13, text: "\r" });
+    await cdp.send("Input.dispatchKeyEvent", { type: "keyUp", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13, text: "\r" });
+    await waitFor(async () => (await api<{ requests: Array<{ id: string; state: string }> }>("api/state")).requests.some((item) => item.id === denied.id && item.state === "denied"), "denied request");
+    await waitFor(() => cdp!.eval<boolean>("document.activeElement.matches('[data-approval-queue-search]')"), "focus returns to search when queue is finished");
+    const result = await api<{ requests: Array<{ id: string; state: string; action: unknown }>; approvalGrants: unknown[]; approvalPolicyRules: unknown[] }>("api/state");
+    expect(result.requests.find((item) => item.id === approved.id)?.action).toEqual(approved.action);
+    expect(result.requests.find((item) => item.id === denied.id)?.action).toEqual(denied.action);
+    expect(result.approvalGrants).toHaveLength(0);
+    expect(result.approvalPolicyRules).toHaveLength(0);
+    expect(launched.approvePostCount()).toBe(1);
+
+    const execute = (id: string) => fetch(new URL(`api/requests/${id}/execute`, running!.url), {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-SGW-Console-Token": running!.token },
+      body: "{}"
+    });
+    expect((await execute(denied.id)).status).toBe(409);
+    const execution = await execute(approved.id);
+    expect(execution.status).toBe(200);
+    expect(await execution.json()).toMatchObject({ exitCode: 0 });
+    expect((await execute(approved.id)).status).toBe(409);
+  }, 45_000);
+
   it("adds and completely removes display-only demo data from the native menu", async () => {
     running = await startConsoleServer({ port: 0 });
     const url = new URL("overview", running.url);
@@ -1163,7 +3396,7 @@ describeBrowser("React local console (real headless Chrome)", () => {
     await waitFor(() => cdp!.eval<boolean>("document.body.innerText.includes('Approval queue')"), "menubar route");
 
     const text = await cdp.eval<string>("document.body.innerText");
-    expect(text).toContain("Pending");
+    expect(text).toContain("1 pending request in the live queue");
     expect(text).toContain("Handles");
     expect(text).toContain("Agents");
 
@@ -1187,11 +3420,11 @@ describeBrowser("React local console (real headless Chrome)", () => {
   }, 30_000);
 });
 
-async function launchChrome(url: string): Promise<{ cdp: Cdp; approvePostCount: () => number }> {
+async function launchChrome(url: string, browserOptions: boolean | string[] = false): Promise<{ cdp: Cdp; approvePostCount: () => number }> {
   let lastError: unknown;
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
-      return await launchChromeOnce(url);
+      return await launchChromeOnce(url, browserOptions);
     } catch (error) {
       lastError = error;
       await stopChrome();
@@ -1205,7 +3438,9 @@ async function launchChrome(url: string): Promise<{ cdp: Cdp; approvePostCount: 
   throw lastError instanceof Error ? lastError : new Error(String(lastError));
 }
 
-async function launchChromeOnce(url: string): Promise<{ cdp: Cdp; approvePostCount: () => number }> {
+async function launchChromeOnce(url: string, browserOptions: boolean | string[]): Promise<{ cdp: Cdp; approvePostCount: () => number }> {
+  const offline = browserOptions === true;
+  const browserArgs = Array.isArray(browserOptions) ? browserOptions : [];
   chrome = spawn(
     chromePath as string,
     [
@@ -1213,10 +3448,12 @@ async function launchChromeOnce(url: string): Promise<{ cdp: Cdp; approvePostCou
       "--disable-gpu",
       "--no-first-run",
       "--no-default-browser-check",
+      ...(offline ? ["--disable-background-networking", "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE localhost, EXCLUDE 127.0.0.1"] : []),
       "--remote-debugging-port=0",
       "--window-size=1500,950",
       `--user-data-dir=${profileDir}`,
       ...(process.platform === "darwin" ? ["--use-mock-keychain"] : []),
+      ...browserArgs,
       "about:blank"
     ],
     { stdio: ["ignore", "ignore", "pipe"] }
@@ -1274,6 +3511,132 @@ async function launchChromeOnce(url: string): Promise<{ cdp: Cdp; approvePostCou
   return { cdp: client, approvePostCount: () => approvePosts };
 }
 
+async function pressCredentialKey(client: Cdp, key: string, windowsVirtualKeyCode: number): Promise<void> {
+  const event = { key, code: key, windowsVirtualKeyCode };
+  await client.send("Input.dispatchKeyEvent", key === "Enter"
+    ? { ...event, type: "keyDown", text: "\r", unmodifiedText: "\r" }
+    : { ...event, type: "rawKeyDown" });
+  await client.send("Input.dispatchKeyEvent", { ...event, type: "keyUp" });
+}
+
+async function launchAddCredentialChrome(): Promise<Cdp> {
+  cdp = (await launchChrome("about:blank", [
+    "--disable-background-networking",
+    "--disable-component-update",
+    "--disk-cache-size=1048576",
+    "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE localhost"
+  ])).cdp;
+  return cdp;
+}
+
+function credentialFixtureControls(client: Cdp, nativeShell: boolean) {
+  const trigger = nativeShell ? ".sgw-native-action-add" : ".sgw-topbar [data-slot=dialog-trigger]";
+  const dialog = "[data-slot=dialog-content]";
+  const name = `${dialog} input[placeholder="Name"]`;
+  const value = `${dialog} textarea[placeholder="Credential value"]`;
+  const create = `${dialog} [data-add-credential-create]`;
+  const focused = (selector: string) => client.eval<boolean>(
+    `document.activeElement === document.querySelector(${JSON.stringify(selector)})`
+  );
+  return {
+    dialog, name, value, create, focused,
+    disabled: () => client.eval<boolean | undefined>(`document.querySelector('${create}')?.disabled`),
+    read: (selector: string) => client.eval<string | undefined>(`document.querySelector(${JSON.stringify(selector)})?.value`),
+    inlineAlert: () => client.eval<boolean>(`Boolean(document.querySelector('${dialog} [role=alert]'))`),
+    async open() {
+      await waitFor(() => client.eval<boolean>(`Boolean(document.querySelector('${trigger}'))`), "Add credential trigger");
+      await client.eval(`document.querySelector('${trigger}').focus()`);
+      await pressCredentialKey(client, "Enter", 13);
+      await waitFor(() => focused(name), "focus Name after Add credential");
+    },
+    async enter(selector: string, text: string) {
+      await client.eval(`(() => {
+        const field = document.querySelector(${JSON.stringify(selector)});
+        field.focus();
+        field.select();
+      })()`);
+      await client.send("Input.insertText", { text });
+    },
+    async submit() {
+      await client.eval(`document.querySelector('${create}').focus()`);
+      await pressCredentialKey(client, "Enter", 13);
+    },
+    async escape() {
+      await pressCredentialKey(client, "Escape", 27);
+      await waitFor(() => focused(trigger), "focus returns after Escape");
+    }
+  };
+}
+
+async function mockAddCredentialConsole(client: Cdp, nativeShell: boolean, height: number) {
+  const origin = "http://credential-dialog.test";
+  const build = path.join(repoRoot, "dist/console-ui");
+  const assetTypes: Record<string, string> = {
+    js: "text/javascript", css: "text/css", woff2: "font/woff2", png: "image/png", svg: "image/svg+xml"
+  };
+  const posts: Array<{ id: string; body?: string }> = [];
+  const unexpected: string[] = [];
+  let refreshes = 0;
+  const fulfill = (requestId: string, responseCode: number, contentType: string, body: Buffer) =>
+    client.send("Fetch.fulfillRequest", {
+      requestId,
+      responseCode,
+      responseHeaders: [{ name: "Content-Type", value: contentType }],
+      body: body.toString("base64")
+    });
+  const reply = (requestId: string, status: number, body: unknown) =>
+    fulfill(requestId, status, "application/json", Buffer.from(JSON.stringify(body)));
+
+  await client.send("Emulation.setDeviceMetricsOverride", { width: 320, height, deviceScaleFactor: 1, mobile: false });
+  await client.send("Emulation.setEmulatedMedia", { features: [{ name: "prefers-reduced-motion", value: "reduce" }] });
+  await client.send("Page.addScriptToEvaluateOnNewDocument", { source: `
+    window.SGW_CONSOLE_LIVE = true;
+    // Keep the state GET count specific to the initial load and the submit's refresh.
+    const setInterval = window.setInterval.bind(window);
+    window.setInterval = (callback, delay, ...args) =>
+      delay === 5000 ? 0 : setInterval(callback, delay, ...args);
+  ` });
+  await client.send("Fetch.enable", { patterns: [{ urlPattern: "*" }] });
+  client.on((message) => {
+    if (message.method !== "Fetch.requestPaused") return;
+    const { requestId, request } = message.params as {
+      requestId: string;
+      request: { method: string; url: string; postData?: string };
+    };
+    const url = new URL(request.url);
+    void (async () => {
+      if (url.origin === origin && url.pathname === "/api/secrets" && request.method === "POST") {
+        posts.push({ id: requestId, body: request.postData });
+        return;
+      }
+      if (url.origin === origin && request.method === "GET") {
+        if (url.pathname === "/api/state") {
+          await reply(requestId, 200, sampleState);
+          refreshes++;
+          return;
+        }
+        if (url.pathname === "/favicon.ico") {
+          await fulfill(requestId, 204, "image/x-icon", Buffer.alloc(0));
+          return;
+        }
+        if (url.pathname === "/credentials") {
+          await fulfill(requestId, 200, "text/html", readFileSync(path.join(build, "index.html")));
+          return;
+        }
+        const asset = /^\/assets\/[\w.-]+\.(js|css|woff2|png|svg)$/.exec(url.pathname);
+        if (asset) {
+          await fulfill(requestId, 200, assetTypes[asset[1]!]!, readFileSync(path.join(build, url.pathname)));
+          return;
+        }
+      }
+      unexpected.push(`${request.method} ${url.origin}${url.pathname}`);
+      await client.send("Fetch.failRequest", { requestId, errorReason: "BlockedByClient" });
+    })().catch((error: unknown) => unexpected.push(String(error)));
+  });
+  await client.send("Page.navigate", { url: `${origin}/credentials${nativeShell ? "?native-shell=1" : ""}` });
+  return { posts, unexpected, reply, get refreshes() { return refreshes; } };
+}
+
 async function sendCdpSetup(
   client: Cdp,
   method: string,
@@ -1318,9 +3681,48 @@ async function api<T = unknown>(pathName: string, body?: unknown): Promise<T> {
   return payload as T;
 }
 
+async function key(client: Cdp, name: "Tab" | "Escape" | "Enter", modifiers = 0): Promise<void> {
+  const code = name === "Tab" ? 9 : name === "Escape" ? 27 : 13;
+  const params = { key: name, code: name, windowsVirtualKeyCode: code, modifiers, ...(name === "Enter" ? { text: "\r" } : {}) };
+  await client.send("Input.dispatchKeyEvent", { type: "keyDown", ...params });
+  await client.send("Input.dispatchKeyEvent", { type: "keyUp", ...params });
+}
+
+async function tabToDialogControl(client: Cdp, selector: string, text?: string): Promise<void> {
+  for (let i = 0; i < 12; i++) {
+    await key(client, "Tab");
+    const match = await client.eval<boolean>(`(() => {
+      const active = document.activeElement;
+      return active.matches(${JSON.stringify(selector)}) && (${JSON.stringify(text ?? null)} === null || active.textContent.trim() === ${JSON.stringify(text ?? null)});
+    })()`);
+    if (match) return;
+    expect(await client.eval<boolean>("Boolean(document.activeElement.closest('[role=dialog]'))")).toBe(true);
+  }
+  throw new Error(`Could not reach dialog control by Tab: ${selector}`);
+}
+
+function reviewAt(index: number): string {
+  return `tbody tr:nth-child(${index + 1}) [data-review-request]`;
+}
+
+async function tabAwayAndBack(client: Cdp, selector: string): Promise<void> {
+  const direction = await client.eval<number>(`(() => {
+    const buttons = [...document.querySelectorAll('[data-review-request]')];
+    return buttons.indexOf(document.querySelector(${JSON.stringify(selector)})) === 0 ? 0 : 8;
+  })()`);
+  // pending rows put Approve and Deny between neighbouring Review buttons
+  for (let step = 0; step < 3; step++) await key(client, "Tab", direction);
+  expect(await client.eval<boolean>(`document.activeElement.matches('[data-review-request]') && document.activeElement !== document.querySelector(${JSON.stringify(selector)})`)).toBe(true);
+  for (let step = 0; step < 3; step++) await key(client, "Tab", direction ? 0 : 8);
+  expect(await client.eval<boolean>(`document.activeElement === document.querySelector(${JSON.stringify(selector)})`)).toBe(true);
+}
+
 async function clickElement(client: Cdp, selector: string): Promise<void> {
   const point = await client.eval<{ x: number; y: number }>(`(() => {
-    const rect = document.querySelector(${JSON.stringify(selector)}).getBoundingClientRect();
+    const target = document.querySelector(${JSON.stringify(selector)});
+    // a click outside a scrolled dialog lands on the overlay and closes it
+    target.scrollIntoView({ block: "nearest" });
+    const rect = target.getBoundingClientRect();
     return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
   })()`);
   await client.send("Input.dispatchMouseEvent", {
