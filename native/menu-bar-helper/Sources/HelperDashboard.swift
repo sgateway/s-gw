@@ -580,6 +580,12 @@ struct ApprovalPromptCard: View {
       .labelsHidden()
       .help("Choose which agents can reuse this authorization")
 
+      if request.action.kind == "env_command" {
+        Text("Timed approval reuse requires matching command arguments and other grant details within the requester’s OS login session and the selected agent scope. The command preview may omit arguments or their boundaries.")
+          .font(.system(size: 11))
+          .foregroundStyle(.secondary)
+      }
+
       if model.isDeciding(request.id) {
         HStack(spacing: 7) {
           ProgressView().controlSize(.small)

@@ -26,6 +26,23 @@ export function requestTarget(request: RequestRecord): string {
   return request.action.injectEnv || "local command";
 }
 
+export function requestTargetPreview(request: RequestRecord): string {
+  const { action } = request;
+  if (action.kind === "http_request") {
+    try {
+      const url = new URL(action.http?.url || "");
+      if (url.protocol === "http:" || url.protocol === "https:") return `${url.origin}${url.pathname}`;
+    } catch {
+      // Older records can lack a parseable URL.
+    }
+    return "HTTPS operation";
+  }
+  if ((action.kind === "ssh_session" && action.ssh?.target) || action.workingDir || action.args[0] === "-e") {
+    return requestTarget(request);
+  }
+  return action.injectEnv || "local command";
+}
+
 // Badges show the full count; a "99+" cap hid how many credentials people actually store.
 export function badgeCount(count: number): string {
   if (!Number.isFinite(count) || count < 0) return "0";
