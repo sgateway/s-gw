@@ -26,6 +26,12 @@ export function requestTarget(request: RequestRecord): string {
   return request.action.injectEnv || "local command";
 }
 
+// Badges show the full count; a "99+" cap hid how many credentials people actually store.
+export function badgeCount(count: number): string {
+  if (!Number.isFinite(count) || count < 0) return "0";
+  return Math.floor(count).toLocaleString();
+}
+
 export function relativeTime(iso?: string): string {
   if (!iso) return "-";
   const time = new Date(iso).getTime();
