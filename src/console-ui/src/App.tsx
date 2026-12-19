@@ -137,6 +137,7 @@ import { Toaster } from "@/components/ui/sonner";
 import {
   addPolicy,
   approveRequest,
+  isLiveConsole,
   approveRequestWithScopedPolicy,
   arrangePolicies,
   auditCsvUrl,
@@ -173,6 +174,7 @@ import {
   policyConditionSummary,
   relativeTime,
   requestTarget,
+  requestTargetPreview,
   severityRank,
   shortHandle,
   titleCase
@@ -298,24 +300,39 @@ function ConsoleProvider({ children }: { children: (ctx: ConsoleContext) => Reac
   const [state, setState] = React.useState<ConsoleState | null>(null);
   const [loading, setLoading] = React.useState(true);
   const [error, setError] = React.useState<string | null>(null);
+  const requestVersion = React.useRef(0);
+  const appliedVersion = React.useRef(0);
+  const loadingVersion = React.useRef(0);
 
   const refresh = React.useCallback(async (quiet = false) => {
-    if (!quiet) setLoading(true);
+    const version = ++requestVersion.current;
+    if (!quiet) {
+      loadingVersion.current = version;
+      setLoading(true);
+    }
     try {
       const next = await fetchConsoleState();
+      if (version < appliedVersion.current) return;
+      appliedVersion.current = version;
       setState(next);
       setError(null);
     } catch (err) {
+      if (version < appliedVersion.current) return;
+      appliedVersion.current = version;
       setError(err instanceof Error ? err.message : String(err));
     } finally {
-      setLoading(false);
+      // A quiet poll in flight does not keep an accepted foreground result loading.
+      if (version === appliedVersion.current && version >= loadingVersion.current) setLoading(false);
     }
   }, []);
 
   React.useEffect(() => {
     void refresh();
     const id = window.setInterval(() => void refresh(true), 5000);
-    return () => window.clearInterval(id);
+    return () => {
+      appliedVersion.current = ++requestVersion.current;
+      window.clearInterval(id);
+    };
   }, [refresh]);
 
   const ctx = React.useMemo(() => ({ state, loading, error, refresh }), [state, loading, error, refresh]);
@@ -333,12 +350,113 @@ function ConsoleShell({ ctx, theme, setTheme }: { ctx: ConsoleContext; theme: st
   const [view, setViewState] = React.useState<ViewId>(() => viewFromLocation());
   const navigationGeneration = React.useRef(0);
   const [commandOpen, setCommandOpen] = React.useState(false);
-  const [search, setSearch] = React.useState("");
+  const commandOpenRef = React.useRef(false);
+  const commandInitiator = React.useRef<HTMLElement | null>(null);
+  const restoringCommandFocus = React.useRef(false);
+  const [sharedSearch, setSharedSearch] = React.useState("");
+  const [approvalSearch, setApprovalSearch] = React.useState("");
+  const [toolbarApprovalSearch, setToolbarApprovalSearch] = React.useState("");
   const [approval, setApproval] = React.useState<RequestRecord | null>(null);
+  const historySelection = approval && !approval.demo && approval.state !== "pending" ? approval : null;
+  const currentHistory = historySelection && ctx.state?.requests.find(
+    (request) => request.id === historySelection.id && !request.demo
+  );
+  const historySource = currentHistory
+    ? (ctx.error ? "cached" : "current")
+    : historySelection ? "captured" : undefined;
+  const approvalInitiator = React.useRef<HTMLElement | null>(null);
+  const approvalInteraction = React.useRef<object | null>(null);
+  const resumeQueueReview = React.useRef(false);
+  const lastApprovalFocus = React.useRef<HTMLElement | null>(null);
+  const mainRef = React.useRef<HTMLElement | null>(null);
   const [credential, setCredential] = React.useState<HandleSummary | null>(null);
   const [overviewLayouts, setOverviewLayouts] = React.useState<Layouts>(() => readSavedLayouts());
   const [demoEnabled, setDemoEnabled] = React.useState(() => localStorage.getItem(DEMO_DATA_STORAGE_KEY) === "1");
   const nativeShell = isNativeShellRoute();
+  const search = view === "approvals" ? approvalSearch : sharedSearch;
+  const setSearch = view === "approvals" ? setApprovalSearch : setSharedSearch;
+
+  const openCommand = React.useCallback((open: boolean, initiator?: HTMLElement | null) => {
+    if (open && (restoringCommandFocus.current || commandOpenRef.current)) return;
+    if (open) commandInitiator.current = initiator || (document.activeElement instanceof HTMLElement ? document.activeElement : null);
+    commandOpenRef.current = open;
+    setCommandOpen(open);
+  }, []);
+
+  const returnCommandFocus = (event: Event) => {
+    event.preventDefault();
+    const initiator = commandInitiator.current;
+    restoringCommandFocus.current = true;
+    if (initiator?.isConnected && initiator.getClientRects().length && !initiator.matches(":disabled")) initiator.focus();
+    if (!initiator || document.activeElement !== initiator) mainRef.current?.focus();
+    restoringCommandFocus.current = false;
+    commandInitiator.current = null;
+  };
+
+  const openApproval = (request: RequestRecord, initiator?: HTMLElement | null) => {
+    approvalInitiator.current = initiator || (document.activeElement instanceof HTMLElement ? document.activeElement : null);
+    approvalInteraction.current = {};
+    resumeQueueReview.current = false;
+    setApproval(request);
+  };
+
+  const closeApproval = () => {
+    approvalInteraction.current = null;
+    setApproval(null);
+  };
+
+  const interaction = approvalInteraction.current;
+  const completeApproval = () => {
+    if (interaction && approvalInteraction.current === interaction) {
+      resumeQueueReview.current = true;
+      closeApproval();
+    }
+    void ctx.refresh();
+  };
+
+  const returnApprovalFocus = (event: Event) => {
+    event.preventDefault();
+    const initiator = approvalInitiator.current;
+    const resumeQueue = resumeQueueReview.current && initiator?.matches("[data-review-request]");
+    resumeQueueReview.current = false;
+    if (resumeQueue) {
+      const cells = mainRef.current?.querySelectorAll<HTMLElement>("[data-pending-review-cell]");
+      const next = Array.from(cells || []).find((cell) => !cell.contains(initiator));
+      const destination = next || mainRef.current?.querySelector<HTMLElement>("[data-approval-queue-search]") || mainRef.current;
+      destination?.focus();
+      lastApprovalFocus.current = next || null;
+      approvalInitiator.current = null;
+      return;
+    }
+    if (initiator?.isConnected && initiator.getClientRects().length && !initiator.matches(":disabled")) initiator.focus();
+    if (!initiator || document.activeElement !== initiator) mainRef.current?.focus();
+    lastApprovalFocus.current = document.activeElement === initiator ? initiator : null;
+    approvalInitiator.current = null;
+  };
+
+  React.useLayoutEffect(() => {
+    const previous = lastApprovalFocus.current;
+    if (!previous) return;
+    if (!previous.isConnected && document.activeElement === document.body) mainRef.current?.focus();
+    if (!previous.isConnected || document.activeElement !== previous) lastApprovalFocus.current = null;
+  }, [ctx.state]);
+
+  React.useEffect(() => {
+    const clearReturnFocus = (event: FocusEvent) => {
+      const previous = lastApprovalFocus.current;
+      if (!previous || event.target !== previous) return;
+      // Removal can also fire focusout, so check whether the control survived.
+      queueMicrotask(() => {
+        if (lastApprovalFocus.current === previous && previous.isConnected && document.activeElement !== previous) {
+          lastApprovalFocus.current = null;
+        }
+      });
+    };
+    window.addEventListener("focusout", clearReturnFocus);
+    return () => {
+      window.removeEventListener("focusout", clearReturnFocus);
+    };
+  }, []);
 
   React.useEffect(() => {
     const onPop = () => {
@@ -351,14 +469,15 @@ function ConsoleShell({ ctx, theme, setTheme }: { ctx: ConsoleContext; theme: st
   }, []);
 
   React.useEffect(() => {
-    if (!approval || approval.demo || !ctx.state) return;
+    if (!approval || approval.demo || approval.state !== "pending" || !ctx.state) return;
     const current = ctx.state.requests.find((request) => request.id === approval.id);
     if (current?.state === "pending") {
       if (current !== approval) setApproval(current);
       return;
     }
 
-    setApproval(null);
+    if (approval.state === "pending" && current) resumeQueueReview.current = true;
+    closeApproval();
     if (current?.state === "approved" || current?.state === "executing" || current?.state === "executed") {
       toast.success("Request already approved");
       return;
@@ -370,12 +489,12 @@ function ConsoleShell({ ctx, theme, setTheme }: { ctx: ConsoleContext; theme: st
     const onKeyDown = (event: KeyboardEvent) => {
       if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") {
         event.preventDefault();
-        setCommandOpen(true);
+        openCommand(true);
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, []);
+  }, [openCommand]);
 
   const setView = React.useCallback((next: ViewId) => {
     navigationGeneration.current += 1;
@@ -408,7 +527,7 @@ function ConsoleShell({ ctx, theme, setTheme }: { ctx: ConsoleContext; theme: st
 
   return (
     <SidebarProvider className="sgw-console-shell">
-      <ConsoleSidebar state={state} view={view} setView={setView} />
+      <ConsoleSidebar state={state} stale={Boolean(ctx.error)} view={view} setView={setView} />
 
       <SidebarInset className="sgw-console-main min-w-0 bg-transparent">
         {nativeShell ? (
@@ -423,7 +542,7 @@ function ConsoleShell({ ctx, theme, setTheme }: { ctx: ConsoleContext; theme: st
               view={view}
               navigationGeneration={navigationGeneration}
               onResetLayout={resetOverviewLayout}
-              setCommandOpen={setCommandOpen}
+              setCommandOpen={openCommand}
               demoEnabled={demoEnabled}
               onToggleDemoData={toggleDemoData}
             />
@@ -437,13 +556,13 @@ function ConsoleShell({ ctx, theme, setTheme }: { ctx: ConsoleContext; theme: st
             setView={setView}
             view={view}
             navigationGeneration={navigationGeneration}
-            search={search}
-            setSearch={setSearch}
-            setCommandOpen={setCommandOpen}
+            search={view === "approvals" ? toolbarApprovalSearch : search}
+            setSearch={view === "approvals" ? setToolbarApprovalSearch : setSearch}
+            setCommandOpen={openCommand}
           />
         )}
 
-        <main className={cn("sgw-page-bg bg-transparent", nativeShell ? "min-h-screen pt-6" : "min-h-[calc(100vh-4rem)]")}>
+        <main ref={mainRef} tabIndex={-1} className={cn("sgw-page-bg bg-transparent", nativeShell ? "min-h-screen pt-6" : "min-h-[calc(100vh-4rem)]")}>
           {ctx.error ? (
             <Alert variant="destructive" className="m-4">
               <AlertTriangle className="h-4 w-4" />
@@ -470,7 +589,7 @@ function ConsoleShell({ ctx, theme, setTheme }: { ctx: ConsoleContext; theme: st
             ctx={displayCtx}
             view={view}
             setView={setView}
-            setApproval={setApproval}
+            setApproval={openApproval}
             setCredential={setCredential}
             nativeShell={nativeShell}
             layouts={overviewLayouts}
@@ -478,15 +597,36 @@ function ConsoleShell({ ctx, theme, setTheme }: { ctx: ConsoleContext; theme: st
             onResetLayout={resetOverviewLayout}
             search={search}
             setSearch={setSearch}
+            metadataSearch={toolbarApprovalSearch}
+            setMetadataSearch={setToolbarApprovalSearch}
           />
         </main>
       </SidebarInset>
 
-      <ApprovalSheet request={approval} state={state} onOpenChange={(open) => !open && setApproval(null)} onDone={() => void ctx.refresh()} />
+      <ApprovalSheet
+        request={currentHistory ?? approval}
+        historySource={historySource}
+        state={state}
+        onOpenChange={(open) => !open && closeApproval()}
+        onCloseAutoFocus={returnApprovalFocus}
+        onDone={completeApproval}
+      />
       <CredentialSheet credential={credential} onOpenChange={(open) => !open && setCredential(null)} onDone={() => void ctx.refresh()} />
-      <CommandPalette open={commandOpen} onOpenChange={setCommandOpen} setView={setView} state={state} />
+      <CommandPalette open={commandOpen} onOpenChange={openCommand} onCloseAutoFocus={returnCommandFocus} setView={setView} state={state} stale={Boolean(ctx.error)} />
     </SidebarProvider>
   );
+}
+
+function useSearchInput(value: string) {
+  const input = React.useRef<HTMLInputElement>(null);
+
+  React.useLayoutEffect(() => {
+    // Keep the query in the editable field without reflecting it into a DOM attribute.
+    const field = input.current;
+    if (field && field.value !== value) field.value = value;
+  }, [value]);
+
+  return input;
 }
 
 function ConsoleTopbar({
@@ -510,41 +650,49 @@ function ConsoleTopbar({
   navigationGeneration: React.RefObject<number>;
   search: string;
   setSearch: (value: string) => void;
-  setCommandOpen: (open: boolean) => void;
+  setCommandOpen: (open: boolean, initiator?: HTMLElement | null) => void;
 }) {
+  const searchInput = useSearchInput(search);
+
   return (
-    <header className="sgw-topbar sticky top-0 z-30 flex h-16 items-center gap-2 overflow-hidden border-b bg-transparent px-3 backdrop-blur sm:gap-3 sm:px-4">
-      <SidebarTrigger />
-      <div className="relative hidden min-w-0 flex-1 md:block md:max-w-md">
-        <Search className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
-        <Input
-          value={search}
-          onChange={(event) => setSearch(event.target.value)}
-          placeholder="Search or run a command..."
-          className="pl-9"
-          onFocus={() => setCommandOpen(true)}
-        />
+    <header className="sgw-topbar @container/toolbar sticky top-0 z-30 border-b bg-transparent backdrop-blur">
+      <div className="flex min-h-16 flex-wrap items-center gap-x-2 gap-y-2 px-3 py-2 sm:gap-x-3 sm:px-4">
+        <SidebarTrigger />
+        <div className="relative hidden grow basis-32 md:block md:max-w-md">
+          <Search aria-hidden="true" className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
+          <Input
+            ref={searchInput}
+            onChange={(event) => setSearch(event.target.value)}
+            placeholder="Search or run a command..."
+            className="pl-9"
+            onFocus={(event) => setCommandOpen(true, event.currentTarget)}
+            onClick={(event) => setCommandOpen(true, event.currentTarget)}
+            onKeyDown={(event) => { if (event.key === "Enter") setCommandOpen(true, event.currentTarget); }}
+          />
+        </div>
+        <div className="order-last hidden w-full flex-wrap items-center gap-2 lg:flex @min-[72rem]/toolbar:order-none @min-[72rem]/toolbar:w-auto">
+          <StatusPill ok={state?.status.daemonRunning} label="Local daemon running" />
+          <StatusPill ok={state?.status.unlock.activeSource !== "none"} label="Credential store unlocked" />
+        </div>
+        <Button variant="outline" onClick={() => setView("approvals")} className="gap-2 px-2 sm:px-3" aria-label={`Approve Queue. ${approvalQueueSummary(state, Boolean(ctx.error))}`} title={approvalQueueSummary(state, Boolean(ctx.error))}>
+          <Bell className="h-4 w-4" />
+          <span className="sr-only sm:not-sr-only">Approve Queue</span>
+          <ApprovalQueueBadge state={state} stale={Boolean(ctx.error)} />
+        </Button>
+        <AddCredentialDialog navigationKey={view} navigationGeneration={navigationGeneration} onDone={() => void ctx.refresh()} />
+        <Button variant="outline" size="icon" onClick={() => void ctx.refresh()}>
+          {ctx.loading ? <Loader2 className="h-4 w-4 animate-spin" /> : <RefreshCw className="h-4 w-4" />}
+        </Button>
+        <Select value={theme} onValueChange={setTheme}>
+          <SelectTrigger className="hidden w-28 sm:flex">
+            <SelectValue />
+          </SelectTrigger>
+          <SelectContent>
+            <SelectItem value="dark">Dark</SelectItem>
+            <SelectItem value="light">Light</SelectItem>
+          </SelectContent>
+        </Select>
       </div>
-      <StatusPill ok={state?.status.daemonRunning} label="Local daemon running" />
-      <StatusPill ok={state?.status.unlock.activeSource !== "none"} label="Credential store unlocked" />
-      <Button variant="outline" onClick={() => setView("approvals")} className="gap-2 px-2 sm:px-3">
-        <Bell className="h-4 w-4" />
-        <span className="sr-only sm:not-sr-only">Approve Queue</span>
-        {state?.metrics.pendingApprovals ? <Badge>{state.metrics.pendingApprovals}</Badge> : null}
-      </Button>
-      <AddCredentialDialog navigationKey={view} navigationGeneration={navigationGeneration} onDone={() => void ctx.refresh()} />
-      <Button variant="outline" size="icon" onClick={() => void ctx.refresh()}>
-        {ctx.loading ? <Loader2 className="h-4 w-4 animate-spin" /> : <RefreshCw className="h-4 w-4" />}
-      </Button>
-      <Select value={theme} onValueChange={setTheme}>
-        <SelectTrigger className="hidden w-28 sm:flex">
-          <SelectValue />
-        </SelectTrigger>
-        <SelectContent>
-          <SelectItem value="dark">Dark</SelectItem>
-          <SelectItem value="light">Light</SelectItem>
-        </SelectContent>
-      </Select>
     </header>
   );
 }
@@ -570,23 +718,22 @@ function NativeWindowActions({
   view: ViewId;
   navigationGeneration: React.RefObject<number>;
   onResetLayout: () => void;
-  setCommandOpen: (open: boolean) => void;
+  setCommandOpen: (open: boolean, initiator?: HTMLElement | null) => void;
   demoEnabled: boolean;
   onToggleDemoData: () => void;
 }) {
-  const pendingCount = state?.metrics.pendingApprovals || 0;
   const nextTheme = theme === "light" ? "dark" : "light";
 
   return (
     <div className="sgw-native-actions">
-      <Button variant="outline" size="icon" onClick={() => setCommandOpen(true)} className="sgw-native-action-button">
+      <Button variant="outline" size="icon" onClick={(event) => setCommandOpen(true, event.currentTarget)} className="sgw-native-action-button">
         <CommandIcon className="h-4 w-4" />
         <span className="sr-only">Command Palette</span>
       </Button>
-      <Button variant="outline" onClick={() => setView("approvals")} className="sgw-native-action-button gap-2 px-2.5">
+      <Button variant="outline" onClick={() => setView("approvals")} className="sgw-native-action-button gap-2 px-2.5" aria-label={`Approve Queue. ${approvalQueueSummary(state, Boolean(ctx.error))}`} title={approvalQueueSummary(state, Boolean(ctx.error))}>
         <Bell className="h-4 w-4" />
         <span className="hidden md:inline">Approve Queue</span>
-        {pendingCount ? <Badge>{pendingCount}</Badge> : null}
+        <ApprovalQueueBadge state={state} stale={Boolean(ctx.error)} />
       </Button>
       {view === "overview" ? (
         <Button variant="outline" onClick={onResetLayout} className="sgw-native-action-button gap-2 px-2.5">
@@ -626,10 +773,12 @@ function NativeWindowActions({
 
 function ConsoleSidebar({
   state,
+  stale,
   view,
   setView
 }: {
   state: ConsoleState | null;
+  stale: boolean;
   view: ViewId;
   setView: (view: ViewId) => void;
 }) {
@@ -638,7 +787,7 @@ function ConsoleSidebar({
 
   const itemCount = (id: ViewId) => {
     if (!state) return 0;
-    if (id === "approvals") return state.metrics.pendingApprovals;
+    if (id === "approvals") return !stale && isLiveConsole() ? state.pendingRequests.length : 0;
     if (id === "credentials") return state.metrics.localSecrets;
     if (id === "agents") return state.metrics.activeAgents;
     return 0;
@@ -696,6 +845,7 @@ function ConsoleSidebar({
                       />
                       <SidebarMenuButton
                         data-nav={item.dataNav || item.id}
+                        aria-label={item.id === "approvals" ? `Approvals. ${approvalQueueSummary(state, stale)}` : undefined}
                         isActive={active}
                         size="lg"
                         tooltip={item.label}
@@ -715,7 +865,7 @@ function ConsoleSidebar({
                       </SidebarMenuButton>
                       {count > 0 ? (
                         <SidebarMenuBadge className="right-2 top-3 bg-sidebar-primary/16 text-sidebar-primary">
-                          {count > 99 ? "99+" : count}
+                          {item.id === "approvals" ? "Live " : ""}{count > 99 ? "99+" : count}
                         </SidebarMenuBadge>
                       ) : null}
                     </SidebarMenuItem>
@@ -741,7 +891,7 @@ function ConsoleSidebar({
             </div>
             <div className="ml-auto text-right">
               <div className="text-[0.66rem] uppercase tracking-normal">Queue</div>
-              <div className="font-medium text-sidebar-foreground">{state?.metrics.pendingApprovals || 0}</div>
+              <div className="font-medium text-sidebar-foreground" data-sidebar-approval-count>{approvalQueueSummary(state, stale)}</div>
             </div>
           </div>
         </div>
@@ -762,12 +912,14 @@ function ViewContent({
   setLayouts,
   onResetLayout,
   search,
-  setSearch
+  setSearch,
+  metadataSearch,
+  setMetadataSearch
 }: {
   ctx: ConsoleContext;
   view: ViewId;
   setView: (view: ViewId) => void;
-  setApproval: (request: RequestRecord) => void;
+  setApproval: (request: RequestRecord, initiator?: HTMLElement | null) => void;
   setCredential: (credential: HandleSummary) => void;
   nativeShell: boolean;
   layouts: Layouts;
@@ -775,13 +927,15 @@ function ViewContent({
   onResetLayout: () => void;
   search: string;
   setSearch: (value: string) => void;
+  metadataSearch: string;
+  setMetadataSearch: (value: string) => void;
 }) {
   if (ctx.loading && !ctx.state) return <LoadingDashboard />;
   if (!ctx.state) return null;
 
   switch (view) {
     case "approvals":
-      return <ApprovalsView state={ctx.state} setApproval={setApproval} search={search} />;
+      return <ApprovalsView state={ctx.state} setApproval={setApproval} search={search} setSearch={setSearch} metadataSearch={metadataSearch} setMetadataSearch={setMetadataSearch} stale={Boolean(ctx.error)} onDecided={() => ctx.refresh(true)} />;
     case "credentials":
       return <CredentialsView state={ctx.state} setCredential={setCredential} search={search} setSearch={setSearch} />;
     case "usage-flow":
@@ -800,6 +954,7 @@ function ViewContent({
       return (
         <OverviewDashboard
           state={ctx.state}
+          stale={Boolean(ctx.error)}
           setView={setView}
           setApproval={setApproval}
           setCredential={setCredential}
@@ -814,6 +969,7 @@ function ViewContent({
 
 function OverviewDashboard({
   state,
+  stale,
   setView,
   setApproval,
   setCredential,
@@ -823,8 +979,9 @@ function OverviewDashboard({
   onResetLayout
 }: {
   state: ConsoleState;
+  stale: boolean;
   setView: (view: ViewId) => void;
-  setApproval: (request: RequestRecord) => void;
+  setApproval: (request: RequestRecord, initiator?: HTMLElement | null) => void;
   setCredential: (credential: HandleSummary) => void;
   nativeShell: boolean;
   layouts: Layouts;
@@ -844,7 +1001,7 @@ function OverviewDashboard({
       case "readiness":
         return <ReadinessPanel state={state} />;
       case "approvals":
-        return <PendingApprovalsPanel state={state} setApproval={setApproval} setView={setView} />;
+        return <PendingApprovalsPanel state={state} stale={stale} setApproval={setApproval} setView={setView} />;
       case "credentials":
         return <CredentialHandlesPanel state={state} setView={setView} setCredential={setCredential} />;
       case "usageFlow":
@@ -979,13 +1136,12 @@ function ReadinessPanel({ state }: { state: ConsoleState }) {
   );
 }
 
-function PendingApprovalsPanel({ state, setApproval, setView }: { state: ConsoleState; setApproval: (request: RequestRecord) => void; setView: (view: ViewId) => void }) {
+function PendingApprovalsPanel({ state, stale, setApproval, setView }: { state: ConsoleState; stale: boolean; setApproval: (request: RequestRecord, initiator?: HTMLElement | null) => void; setView: (view: ViewId) => void }) {
   const first = state.pendingRequests[0];
   return (
     <div className="flex h-full flex-col justify-between gap-3">
       <div>
-        <div className="text-4xl font-semibold">{state.metrics.pendingApprovals}</div>
-        <div className="mt-1 text-sm text-amber-700 dark:text-amber-300">{state.metrics.pendingApprovals ? "Approval needed" : "No pending approvals"}</div>
+        <div className="text-base font-semibold" data-dashboard-approval-count>{approvalQueueSummary(state, stale)}</div>
       </div>
       {first ? (
         <div className="rounded-md border bg-muted/25 p-3 text-sm">
@@ -994,7 +1150,7 @@ function PendingApprovalsPanel({ state, setApproval, setView }: { state: Console
             <span>{first.agentName || "Agent"}</span>
           </div>
           <div className="text-muted-foreground">{commandName(first)} · {requestTarget(first)}</div>
-          <Button className="mt-3 w-full" onClick={() => setApproval(first)} data-approve={first.id}>Review request</Button>
+          <Button className="mt-3 w-full" onClick={(event) => setApproval(first, event.currentTarget)} data-approve={first.id}>Review request</Button>
         </div>
       ) : (
         <Button variant="outline" onClick={() => setView("approvals")}>Open approvals</Button>
@@ -1195,10 +1351,111 @@ function recentEventKind(eventType: string): string {
   return titleCase(parts[0] || "event");
 }
 
-function ApprovalsView({ state, setApproval, search }: { state: ConsoleState; setApproval: (request: RequestRecord) => void; search: string }) {
-  const rows = filterText(state.requests, search, (request) => `${request.id} ${request.agentName} ${request.reason} ${request.handle} ${requestTarget(request)}`);
+function approvalQueueSummary(state: ConsoleState | null, stale: boolean) {
+  if (!state) return "Approval count unavailable";
+  const count = state.pendingRequests.length;
+  const live = isLiveConsole();
+  const scope = live ? "" : "sample ";
+  const label = count ? `${count} pending ${scope}request${count === 1 ? "" : "s"}` : `No pending ${scope}requests`;
+  const demos = live ? state.requests.filter((request) => request.demo && request.state === "pending").length : 0;
+  const summary = stale
+    ? `Last loaded ${live ? "live" : "sample"} queue had ${label.replace(/^No/, "no")}`
+    : live ? `${label} in the live queue` : label;
+  return `${summary}${demos ? ` · ${demos} pending demo request${demos === 1 ? "" : "s"}` : ""}`;
+}
+
+function ApprovalQueueBadge({ state, stale }: { state: ConsoleState | null; stale: boolean }) {
+  if (!state) return <Badge>Unavailable</Badge>;
+  if (stale) return <Badge>Cached</Badge>;
+  if (!isLiveConsole()) return <Badge>Sample</Badge>;
+  return state.pendingRequests.length ? <Badge>Live {state.pendingRequests.length}</Badge> : null;
+}
+
+function ApprovalsView({ state, setApproval, search, setSearch, metadataSearch, setMetadataSearch, stale, onDecided }: {
+  state: ConsoleState;
+  setApproval: (request: RequestRecord, initiator?: HTMLElement | null) => void;
+  search: string;
+  setSearch: (value: string) => void;
+  metadataSearch: string;
+  setMetadataSearch: (value: string) => void;
+  stale: boolean;
+  onDecided: () => Promise<void>;
+}) {
+  const [decidingId, setDecidingId] = React.useState<string | null>(null);
+  const decidingRef = React.useRef(false);
+
+  // Each click posts for that one request ID; the daemon re-checks it is still pending before deciding.
+  async function decideRow(request: RequestRecord, approving: boolean) {
+    if (decidingRef.current) return;
+    decidingRef.current = true;
+    setDecidingId(request.id);
+    try {
+      if (approving) {
+        await approveRequest(request, { mode: "per-transaction", agentScope: "same-agent" });
+        toast.success("Request approved");
+      } else {
+        await denyRequest(request);
+        toast.success("Request denied");
+      }
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : String(err));
+    } finally {
+      decidingRef.current = false;
+      setDecidingId(null);
+    }
+    await onDecided().catch(() => undefined);
+    // The decided row leaves the pending set, so keep keyboard users in the queue.
+    const active = document.activeElement;
+    if (active && active !== document.body && active.isConnected && !(active as HTMLButtonElement).disabled) return;
+    const next = document.querySelector<HTMLElement>("[data-row-approve]:not(:disabled)") ?? searchInput.current;
+    next?.focus();
+  }
+
+  const searchInput = React.useRef<HTMLInputElement>(null);
+  const metadataDetails = React.useRef<HTMLDetailsElement>(null);
+  const metadataInput = useSearchInput(metadataSearch);
+  const metadataHelpId = React.useId();
+  const pendingIds = new Set(state.pendingRequests.map((request) => request.id));
+  const metadataMatches = filterText(state.requests, metadataSearch, (request) => `${request.id} ${request.agentName} ${request.reason} ${request.handle} ${requestTarget(request)}`);
+  const matches = filterText(metadataMatches, search, (request) => `${request.agentName || "Agent"} ${commandName(request)} ${request.state}`);
+  const rows = [
+    ...matches.filter((request) => pendingIds.has(request.id)),
+    ...matches.filter((request) => !pendingIds.has(request.id))
+  ];
   return (
-    <PageFrame title="Approvals" description="Review credential-backed actions before s-gw executes them locally.">
+    <PageFrame title="Approvals" description="Queue previews can omit command arguments and credential bindings. Target text comes from the request.">
+      <div className="flex flex-wrap items-start gap-2">
+        <details ref={metadataDetails} className="w-full sm:w-80">
+          <summary data-approval-metadata-toggle className="w-fit cursor-pointer rounded text-sm leading-8 text-primary">Search request metadata</summary>
+          <p id={metadataHelpId} className="mb-1 text-sm text-muted-foreground">Request ID, agent, reason, handle or target</p>
+          <Input ref={metadataInput} aria-label="Search request metadata" aria-describedby={metadataHelpId} autoComplete="off" spellCheck={false} onChange={(event) => setMetadataSearch(event.target.value)} />
+        </details>
+        {metadataSearch ? (
+          <Button data-clear-approval-metadata variant="outline" size="sm" onClick={() => {
+            setMetadataSearch("");
+            const destination = metadataDetails.current?.open ? metadataInput : searchInput;
+            destination.current?.focus();
+          }}>Clear metadata search</Button>
+        ) : null}
+      </div>
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <h2 className="text-base font-semibold">
+          <span data-approval-queue-status role="status">
+            {approvalQueueSummary(state, stale)}
+          </span>
+        </h2>
+        <div className="flex w-full items-center gap-2 sm:w-auto">
+          <Input ref={searchInput} data-approval-queue-search aria-label="Search approval requests" placeholder="Agent, command or status" value={search} onChange={(event) => setSearch(event.target.value)} />
+          {search ? (
+            <Button variant="outline" onClick={() => { setSearch(""); searchInput.current?.focus(); }}>Clear search</Button>
+          ) : null}
+        </div>
+      </div>
+      {rows.length === 0 ? (
+        <p className="text-sm text-muted-foreground">
+          {search.trim() || metadataSearch.trim() ? "No requests match this search." : stale ? "No requests in the last loaded queue." : "New requests will appear here for review."}
+        </p>
+      ) : null}
       <DataCard>
         <Table>
           <TableHeader>
@@ -1208,24 +1465,66 @@ function ApprovalsView({ state, setApproval, search }: { state: ConsoleState; se
               <TableHead>Target</TableHead>
               <TableHead>State</TableHead>
               <TableHead className="hidden text-right sm:table-cell">Requested</TableHead>
+              <TableHead className="sticky right-0 z-10 bg-card">Request</TableHead>
             </TableRow>
           </TableHeader>
           <TableBody>
-            {rows.map((request) => (
-              <TableRow key={request.id} className="cursor-pointer" onClick={() => setApproval(request)}>
-                <TableCell className="font-medium">
-                  <span className="flex items-center gap-2">
-                    <AgentIcon name={request.agentName} className="h-7 w-7" />
-                    <span>{request.agentName || "Agent"}</span>
-                    {request.demo ? <DemoBadge /> : null}
-                  </span>
-                </TableCell>
-                <TableCell>{commandName(request)}</TableCell>
-                <TableCell className="max-w-[340px] truncate">{requestTarget(request)}</TableCell>
-                <TableCell><RequestStateBadge state={request.state} /></TableCell>
-                <TableCell className="hidden text-right text-muted-foreground sm:table-cell">{relativeTime(request.updatedAt)}</TableCell>
-              </TableRow>
-            ))}
+            {rows.map((request, index) => {
+              const historical = !request.demo && request.state !== "pending";
+              const canDecideRow = !request.demo && request.state === "pending" && pendingIds.has(request.id);
+              return (
+                <TableRow key={request.id} className="cursor-pointer" onClick={(event) => setApproval(request, event.currentTarget.querySelector<HTMLElement>("[data-review-request]"))}>
+                  <TableCell className="font-medium">
+                    <span className="flex items-center gap-2">
+                      <AgentIcon name={request.agentName} className="h-7 w-7" />
+                      <span>{request.agentName || "Agent"}</span>
+                      {request.demo ? <DemoBadge /> : null}
+                    </span>
+                  </TableCell>
+                  <TableCell>{commandName(request)}</TableCell>
+                  <TableCell className="max-w-[340px] truncate">{requestTarget(request)}</TableCell>
+                  <TableCell><RequestStateBadge state={request.state} /></TableCell>
+                  <TableCell className="hidden text-right text-muted-foreground sm:table-cell">{relativeTime(request.updatedAt)}</TableCell>
+                  <TableCell className="sticky right-0 z-10 bg-card" data-pending-review-cell={pendingIds.has(request.id) ? "" : undefined} tabIndex={pendingIds.has(request.id) ? -1 : undefined}>
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      data-review-request=""
+                      aria-label={historical
+                        ? `View details for ${request.state} request, row ${index + 1}`
+                        : `Review ${request.demo ? "demo " : ""}${request.state} request, row ${index + 1}`}
+                      onClick={(event) => { event.stopPropagation(); setApproval(request, event.currentTarget); }}
+                    >
+                      {historical ? "View details" : "Review"}
+                    </Button>
+                    {canDecideRow ? (
+                      <span className="ml-2 inline-flex gap-2">
+                        <Button
+                          size="sm"
+                          data-row-approve=""
+                          disabled={decidingId !== null}
+                          aria-label={`Approve pending request once, row ${index + 1}`}
+                          onClick={(event) => { event.stopPropagation(); void decideRow(request, true); }}
+                        >
+                          {decidingId === request.id ? <Loader2 className="mr-1 h-3 w-3 animate-spin" /> : null}
+                          Approve once
+                        </Button>
+                        <Button
+                          size="sm"
+                          variant="destructive"
+                          data-row-deny=""
+                          disabled={decidingId !== null}
+                          aria-label={`Deny pending request, row ${index + 1}`}
+                          onClick={(event) => { event.stopPropagation(); void decideRow(request, false); }}
+                        >
+                          Deny
+                        </Button>
+                      </span>
+                    ) : null}
+                  </TableCell>
+                </TableRow>
+              );
+            })}
           </TableBody>
         </Table>
       </DataCard>
@@ -2912,6 +3211,7 @@ function MenubarSurface({ ctx }: { ctx: ConsoleContext }) {
   }, [ctx]);
 
   if (!state) {
+    if (ctx.error) return <p className="p-3 text-sm" role="alert">{approvalQueueSummary(state, true)}</p>;
     return <div className="grid h-screen place-items-center bg-background p-4"><Skeleton className="h-56 w-full" /></div>;
   }
   return (
@@ -2921,7 +3221,7 @@ function MenubarSurface({ ctx }: { ctx: ConsoleContext }) {
         <Badge variant={state.ready ? "outline" : "secondary"}>{state.ready ? "Ready" : "Needs setup"}</Badge>
       </div>
       <div className="grid grid-cols-3 gap-2">
-        <MiniMetric label="Pending" value={state.metrics.pendingApprovals} />
+        <div className="rounded-md border bg-card p-2 text-xs">{approvalQueueSummary(state, Boolean(ctx.error))}</div>
         <MiniMetric label="Handles" value={state.metrics.localSecrets} />
         <MiniMetric label="Agents" value={state.metrics.activeAgents} />
       </div>
@@ -2960,7 +3260,11 @@ function MenubarSurface({ ctx }: { ctx: ConsoleContext }) {
             </div>
           </div>
         ))}
-        {state.pendingRequests.length === 0 ? <div className="text-muted-foreground">No pending approvals.</div> : null}
+        {state.pendingRequests.length === 0 ? (
+          <div className="text-muted-foreground">
+            {ctx.error ? "No pending approvals in the last loaded queue." : "No pending approvals."}
+          </div>
+        ) : null}
       </div>
       <div className="mt-4 flex gap-2">
         <Button className="flex-1" onClick={() => window.location.assign("/approvals")}>Open app</Button>
@@ -2985,30 +3289,72 @@ function DemoBadge() {
   return <Badge variant="outline" className="h-4 px-1 text-[9px] font-medium uppercase tracking-wide">Demo</Badge>;
 }
 
+function revealFocusedApprovalChoice(panel: HTMLDivElement) {
+  const choice = panel.ownerDocument.activeElement;
+  if (!(choice instanceof HTMLButtonElement) || !panel.contains(choice)) return;
+
+  // Leave room for the focus ring inside the scrollport.
+  const top = panel.getBoundingClientRect().top + panel.clientTop;
+  const bottom = top + panel.clientHeight;
+  const bounds = choice.getBoundingClientRect();
+  const ringMargin = 4;
+  if (bounds.top < top + ringMargin) panel.scrollTop -= top + ringMargin - bounds.top;
+  else if (bounds.bottom > bottom - ringMargin) panel.scrollTop += bounds.bottom - bottom + ringMargin;
+}
+
+function observeApprovalChoicePanel(panel: HTMLDivElement | null) {
+  if (!panel) return;
+  const observer = new ResizeObserver(() => revealFocusedApprovalChoice(panel));
+  observer.observe(panel);
+  return () => observer.disconnect();
+}
+
 function ApprovalSheet({
   request,
+  historySource,
   state,
   onOpenChange,
+  onCloseAutoFocus,
   onDone
 }: {
   request: RequestRecord | null;
+  historySource?: "current" | "cached" | "captured";
   state: ConsoleState | null;
   onOpenChange: (open: boolean) => void;
+  onCloseAutoFocus: (event: Event) => void;
   onDone: () => void;
 }) {
   const [busy, setBusy] = React.useState(false);
   const busyRef = React.useRef(false);
+  const titleRef = React.useRef<HTMLHeadingElement>(null);
+  const allowForTrigger = React.useRef<HTMLButtonElement>(null);
   const handle = state?.handles.find((item) => item.handle === request?.handle);
+  const historical = historySource !== undefined;
+  const canDecide = !historical && request?.state === "pending" && !request.demo;
+  const historyDescription = historySource === "captured" ? "Status and times captured when opened."
+    : historySource === "cached" ? "Last loaded status and times." : "Recorded request and status.";
+
+  React.useEffect(() => {
+    if (!request) return;
+    const viewport = window.visualViewport ?? window;
+    function keepOpenChoicesInView() {
+      const trigger = allowForTrigger.current;
+      if (trigger?.getAttribute("aria-expanded") === "true") {
+        // Collision handling needs its anchor to remain inside the shrunken sheet.
+        trigger.scrollIntoView({ block: "nearest", inline: "nearest" });
+      }
+    }
+    viewport.addEventListener("resize", keepOpenChoicesInView);
+    return () => viewport.removeEventListener("resize", keepOpenChoicesInView);
+  }, [request]);
 
   const approve = async (choice: { mode?: ApprovalMode; durationMs?: number; agentScope?: ApprovalAgentScope }) => {
-    if (!request) return;
-    if (busyRef.current) return;
+    if (!request || !canDecide || busyRef.current) return;
     busyRef.current = true;
     setBusy(true);
     try {
       await approveRequest(request, choice);
       toast.success("Request approved");
-      onOpenChange(false);
       onDone();
     } catch (err) {
       toast.error(err instanceof Error ? err.message : String(err));
@@ -3019,13 +3365,12 @@ function ApprovalSheet({
   };
 
   const alwaysAllow = async () => {
-    if (!request || busyRef.current) return;
+    if (!request || !canDecide || busyRef.current) return;
     busyRef.current = true;
     setBusy(true);
     try {
       const result = await approveRequestWithScopedPolicy(request);
       toast.success(result.created ? "Created a scoped allow rule and approved this request" : "Approved this request with an existing allow rule");
-      onOpenChange(false);
       onDone();
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "Could not create a policy rule");
@@ -3036,14 +3381,12 @@ function ApprovalSheet({
   };
 
   const deny = async () => {
-    if (!request) return;
-    if (busyRef.current) return;
+    if (!request || !canDecide || busyRef.current) return;
     busyRef.current = true;
     setBusy(true);
     try {
       await denyRequest(request);
       toast.success("Request denied");
-      onOpenChange(false);
       onDone();
     } catch (err) {
       toast.error(err instanceof Error ? err.message : String(err));
@@ -3055,41 +3398,63 @@ function ApprovalSheet({
 
   return (
     <Sheet open={Boolean(request)} onOpenChange={onOpenChange}>
-      <SheetContent className="w-[min(520px,calc(100vw-24px))] sm:max-w-none">
-        <SheetHeader>
-          <SheetTitle className="flex items-center gap-2">
+      <SheetContent
+        onOpenAutoFocus={(event) => {
+          const title = titleRef.current;
+          const sheet = title?.closest('[data-slot="sheet-content"]');
+          if (!title || !sheet || sheet.scrollHeight <= sheet.clientHeight) return;
+          // Keep the request details at the top when the note is below the fold.
+          event.preventDefault();
+          title.focus({ preventScroll: true });
+        }}
+        onCloseAutoFocus={onCloseAutoFocus}
+        className="w-[min(520px,calc(100vw-24px))] overflow-y-auto overscroll-y-contain [overflow-wrap:anywhere] sm:max-w-none"
+      >
+        <SheetHeader className="pr-12">
+          <SheetTitle ref={titleRef} tabIndex={-1} className="flex items-center gap-2">
             <AgentIcon name={request?.agentName} className="h-9 w-9" />
-            Approval needed
+            {historical ? "Request details" : "Approval needed"}
             {request?.demo ? <DemoBadge /> : null}
           </SheetTitle>
-          <SheetDescription>{request?.agentName || "Agent"} wants to use a local credential handle.</SheetDescription>
+          <SheetDescription>
+            {historical ? historyDescription : `${request?.agentName || "Agent"} wants to use a local credential handle.`}
+          </SheetDescription>
         </SheetHeader>
         {request ? (
           <div className="space-y-5 px-4">
             <DetailGrid
+              rowClassName="max-sm:grid-cols-1 max-sm:gap-1"
               rows={[
                 ["Agent", (
                   <span className="flex items-center gap-2">
-                    <AgentIcon name={request.agentName} className="h-6 w-6" />
-                    <span>{request.agentName || "Agent"}</span>
+                    <AgentIcon name={request.agentName} className="h-6 w-6 shrink-0" />
+                    <span className="min-w-0">{request.agentName || "Agent"}</span>
                   </span>
                 )],
                 ["Action", commandName(request)],
-                ["Target", requestTarget(request)],
-                ["Executable", request.action.kind === "env_command"
-                  ? request.action.resolvedCommand || "Not pinned (legacy request)"
-                  : "-"],
-                ["Authentication", handle?.name || request.handle],
-                ["Handle", shortHandle(request.handle)],
-                ["Working dir", request.action.workingDir || "-"],
-                ["Risk", handle?.severity || "unknown"],
-                ["Policy", "User approval required"]
+                ["Target", historical
+                  ? <span className="block max-w-[340px] truncate">{requestTargetPreview(request)}</span>
+                  : requestTarget(request)],
+                ...((historical ? [
+                  ["Status", <RequestStateBadge state={request.state} />],
+                  ["Requested", relativeTime(request.createdAt)],
+                  ["Updated", relativeTime(request.updatedAt)]
+                ] : [
+                  ["Executable", request.action.kind === "env_command"
+                    ? request.action.resolvedCommand || "Not pinned (legacy request)"
+                    : "-"],
+                  ["Authentication", handle?.name || request.handle],
+                  ["Handle", shortHandle(request.handle)],
+                  ["Working dir", request.action.workingDir || "-"],
+                  ["Risk", handle?.severity || "unknown"],
+                  ["Policy", "User approval required"]
+                ]) satisfies Array<[string, React.ReactNode]>)
               ]}
             />
-            {request.action.owned && request.action.ssh ? (
+            {!historical && request.action.owned && request.action.ssh ? (
               <pre className="max-h-40 overflow-auto whitespace-pre-wrap break-all rounded border p-2">{JSON.stringify(request.action.args, null, 2)}</pre>
             ) : null}
-            {request.action.ssh?.transfer ? (
+            {!historical && request.action.ssh?.transfer ? (
               <div className="space-y-2 text-sm break-all">
                 <div>Upload source: {request.action.ssh.transfer.sourcePath}</div>
                 <div>Destination: {request.action.ssh.transfer.destinationPath}</div>
@@ -3097,7 +3462,7 @@ function ApprovalSheet({
                 <div>Timeout: {request.action.timeoutMs} ms</div>
               </div>
             ) : null}
-            {request.action.http ? (
+            {!historical && request.action.http ? (
               <div className="space-y-2 text-sm">
                 <div>Authentication: {request.action.http.auth.kind}{request.action.http.auth.username ? ` (${request.action.http.auth.username})` : ""}{request.action.http.auth.name ? ` (${request.action.http.auth.name})` : ""}</div>
                 <div>Timeout: {request.action.timeoutMs} ms</div>
@@ -3107,7 +3472,7 @@ function ApprovalSheet({
                 <pre className="max-h-60 overflow-auto whitespace-pre-wrap break-all rounded border p-2">{request.action.http.body ?? "(none)"}</pre>
               </div>
             ) : null}
-            <Textarea placeholder="Optional note for this decision..." />
+            {!historical ? <Textarea placeholder="Optional note for this decision..." /> : null}
           </div>
         ) : null}
         {request?.demo ? (
@@ -3115,19 +3480,30 @@ function ApprovalSheet({
             Demo requests are read-only and cannot be approved, denied, or executed.
           </div>
         ) : null}
-        {!request?.demo ? <SheetFooter>
+        {canDecide ? <SheetFooter>
           <Button disabled={busy} onClick={() => approve({ mode: "per-transaction", agentScope: "same-agent" })} data-approve={request?.id}>
             {busy ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : null}
             Approve once
           </Button>
           <Popover>
             <PopoverTrigger asChild>
-              <Button disabled={busy} variant="outline">
+              <Button ref={allowForTrigger} disabled={busy} variant="outline">
                 Allow for...
                 <ChevronDown className="ml-2 h-4 w-4" />
               </Button>
             </PopoverTrigger>
-            <PopoverContent className="grid w-64 gap-2">
+            <PopoverContent
+              aria-label="Allow for"
+              collisionPadding={8}
+              ref={observeApprovalChoicePanel}
+              onFocus={(event) => revealFocusedApprovalChoice(event.currentTarget)}
+              className={cn(
+                "grid max-h-[var(--radix-popover-content-available-height)] w-64 max-w-[var(--radix-popover-content-available-width)] grid-cols-1 gap-2 overflow-y-auto overscroll-y-contain",
+                "[&>button]:h-auto [&>button]:min-h-8 [&>button]:min-w-0 [&>button]:whitespace-normal [&>button]:wrap-anywhere [&>button]:py-1",
+                // Overlay scrollbars need room for both their hit area and the focus ring.
+                "pe-5"
+              )}
+            >
               <Button variant="ghost" onClick={() => approve({ mode: "timed-session", durationMs: 15 * 60 * 1000, agentScope: "same-agent" })}>15 minutes</Button>
               <Button variant="ghost" onClick={() => approve({ mode: "timed-session", durationMs: 60 * 60 * 1000, agentScope: "same-agent" })}>1 hour</Button>
               <Button variant="ghost" onClick={() => approve({ mode: "timed-session", durationMs: 24 * 60 * 60 * 1000, agentScope: "same-agent" })}>1 day</Button>
@@ -4065,20 +4441,24 @@ function summarizePolicyValues(values: string[], fallback: string): string {
 function CommandPalette({
   open,
   onOpenChange,
+  onCloseAutoFocus,
   setView,
-  state
+  state,
+  stale
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
+  onCloseAutoFocus: (event: Event) => void;
   setView: (view: ViewId) => void;
   state: ConsoleState | null;
+  stale: boolean;
 }) {
   const go = (view: ViewId) => {
     setView(view);
     onOpenChange(false);
   };
   return (
-    <CommandDialog open={open} onOpenChange={onOpenChange} title="Command Palette">
+    <CommandDialog open={open} onOpenChange={onOpenChange} onCloseAutoFocus={onCloseAutoFocus} title="Command Palette">
       <Command>
         <CommandInput placeholder="Search commands..." />
         <CommandList>
@@ -4096,7 +4476,7 @@ function CommandPalette({
             <CommandItem onSelect={() => go("approvals")}>
               <Bell className="h-4 w-4" />
               Review pending approvals
-              <CommandShortcut>{state?.metrics.pendingApprovals || 0}</CommandShortcut>
+              <CommandShortcut>{approvalQueueSummary(state, stale)}</CommandShortcut>
             </CommandItem>
             <CommandItem onSelect={() => window.open(auditCsvUrl(), "_blank")}>
               <Download className="h-4 w-4" />
@@ -4160,7 +4540,7 @@ function DataCard({ children }: { children: React.ReactNode }) {
 
 function StatusPill({ ok, label }: { ok?: boolean; label: string }) {
   return (
-    <div className="sgw-glass-panel hidden items-center gap-2 rounded-full border bg-card/70 px-3 py-2 text-sm lg:flex">
+    <div className="sgw-glass-panel flex shrink-0 items-center gap-2 rounded-full border bg-card/70 px-3 py-2 text-sm whitespace-nowrap">
       <span className={cn("h-2 w-2 rounded-full", ok ? "bg-emerald-400" : "bg-amber-400")} />
       {label}
     </div>
@@ -4192,11 +4572,11 @@ function ReadinessAlert({ state }: { state: ConsoleState }) {
   );
 }
 
-function DetailGrid({ rows }: { rows: Array<[string, React.ReactNode]> }) {
+function DetailGrid({ rows, rowClassName }: { rows: Array<[string, React.ReactNode]>; rowClassName?: string }) {
   return (
     <div className="grid gap-3 text-sm">
       {rows.map(([label, value]) => (
-        <div key={label} className="grid grid-cols-[130px_1fr] gap-3 border-b border-border/60 pb-2">
+        <div key={label} className={cn("grid grid-cols-[130px_1fr] gap-3 border-b border-border/60 pb-2", rowClassName)}>
           <div className="text-muted-foreground">{label}</div>
           <div className="min-w-0 break-words font-medium">{value}</div>
         </div>
