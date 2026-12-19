@@ -1887,9 +1887,18 @@ describeBrowser("React local console (real headless Chrome)", () => {
         const button = document.querySelector('${review}');
         const wrap = button.closest('[data-slot="table-container"]');
         const rect = button.getBoundingClientRect();
-        return innerWidth === ${width} && document.documentElement.scrollWidth === ${width}
+        const row = button.closest('tr');
+        const hits = (el) => {
+          if (!el) return false;
+          const box = el.getBoundingClientRect();
+          return el === document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2);
+        };
+        // CI Chrome draws classic scrollbars, so the page's vertical scrollbar eats into clientWidth
+        const page = document.documentElement;
+        return innerWidth === ${width} && page.scrollWidth === page.clientWidth
           && wrap.scrollWidth > wrap.clientWidth
-          && button === document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2);
+          && button === document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2)
+          && hits(row.querySelector('[data-row-approve]')) && hits(row.querySelector('[data-row-deny]'));
       })()`), `Review is reachable in an overflowing ${width}px table`);
       await clickElement(cdp, review);
       await waitFor(() => cdp!.eval<boolean>(`Boolean(document.querySelector('[role=dialog] [data-approve="${pendingIds[0]}"]'))`), `narrow Review opens at ${width}px`);
