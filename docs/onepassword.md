@@ -42,6 +42,17 @@ s-gw secret add-1password \
 
 Without `--verify`, s-gw stores the encrypted reference and resolves it later, when the approved command actually runs.
 
+## Import A Vault Or One Item
+
+```bash
+s-gw onepassword import --vault Dev --dry-run --include-companions
+s-gw onepassword import --vault Dev --item "GitHub" --include-companions
+```
+
+`--item` takes an item title (case-insensitive) or item id and can be repeated. It skips the per-item scan of the rest of the vault, so it is much faster than a full import. A dry run marks each candidate `new` or `existing` and writes nothing.
+
+A field that already has an s-gw handle keeps its policy on re-import: its injected env name, command allowlist, destinations and output limit stay as they are. Only the policy flags you pass (`--inject-env`, `--allow-command`, `--max-output-bytes`) replace the matching field. The output lists each handle as `new` or `existing`, with `newCount` and `existingCount`. New handles still get the suggested env name and an empty allowlist.
+
 ## Capture Text Into 1Password
 
 When a local agent or UI hands s-gw text that contains a credential, capture it through stdin so the value never appears in shell history:
