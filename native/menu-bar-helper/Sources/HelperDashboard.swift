@@ -20,7 +20,10 @@ struct HelperMenuDashboard: View {
       }
 
       ScrollView {
-        Group {
+        VStack(alignment: .leading, spacing: 12) {
+          if !model.state.isReady || !unlockSourceKnown || model.state.statusCheckFailed {
+            readinessAlert
+          }
           if let request = model.state.pending.first {
             pendingContent(request)
           } else {
@@ -132,10 +135,6 @@ struct HelperMenuDashboard: View {
 
   private var idleContent: some View {
     VStack(alignment: .leading, spacing: 12) {
-      if !model.state.isReady {
-        readinessAlert
-      }
-
       summaryStrip
       protectionSection
       recentActivitySection
@@ -195,8 +194,9 @@ struct HelperMenuDashboard: View {
 
         HealthBadge(
           title: "Credential store",
-          ready: model.state.credentialStoreReady,
-          detail: model.state.credentialStoreReady ? "Unlocked" : "Locked"
+          ready: unlockSourceConfigured && !model.state.statusCheckFailed,
+          detail: unlockSourceDetail,
+          neutral: unlockSourceConfigured && !model.state.statusCheckFailed
         ) { actions.openApp(.settings) }
 
         HealthBadge(
@@ -274,13 +274,22 @@ struct HelperMenuDashboard: View {
       Image(systemName: "exclamationmark.triangle.fill")
         .foregroundStyle(HelperTheme.orange)
       VStack(alignment: .leading, spacing: 1) {
-        Text(readinessTitle)
-          .font(.system(size: 12, weight: .semibold))
-        Text(readinessDetail)
-          .font(.system(size: 11))
-          .foregroundStyle(.secondary)
-          .lineLimit(1)
+        if !model.state.daemonRunning {
+          Text("Local daemon is offline")
+            .font(.system(size: 12, weight: .semibold))
+          Text("Open s-gw to check local services.")
+            .font(.system(size: 11))
+            .foregroundStyle(.secondary)
+        }
+        if model.state.statusCheckFailed || !unlockSourceConfigured {
+          Text(unlockSourceDetail)
+            .font(.system(size: 12, weight: .semibold))
+          Text("Refresh status or open Settings to check the unlock source.")
+            .font(.system(size: 11))
+            .foregroundStyle(.secondary)
+        }
       }
+      .fixedSize(horizontal: false, vertical: true)
       Spacer()
       Button("Review") { actions.openApp(.settings) }
         .controlSize(.small)
@@ -367,32 +376,41 @@ struct HelperMenuDashboard: View {
 
   private var headerDetail: String {
     if !model.state.daemonRunning { return "Local daemon offline" }
-    if !model.state.credentialStoreReady { return "Credential store locked" }
+    if model.state.statusCheckFailed || !unlockSourceConfigured { return unlockSourceDetail }
     if !model.state.pending.isEmpty { return "Approval needs review" }
-    return "Local credential control is ready"
+    return "Store readiness unknown"
   }
 
   private var statusText: String {
     if !model.state.daemonRunning { return "Offline" }
-    if !model.state.credentialStoreReady { return "Locked" }
+    if model.state.statusCheckFailed || !unlockSourceConfigured { return "Unavailable" }
     if !model.state.pending.isEmpty { return "Pending" }
-    return "Ready"
+    return "Unverified"
   }
 
   private var statusColor: Color {
-    if !model.state.daemonRunning || !model.state.credentialStoreReady { return HelperTheme.red }
+    if !model.state.daemonRunning { return HelperTheme.red }
+    if model.state.statusCheckFailed || !unlockSourceConfigured { return HelperTheme.orange }
     if !model.state.pending.isEmpty { return HelperTheme.orange }
-    return HelperTheme.green
+    return Color.secondary
   }
 
-  private var readinessTitle: String {
-    if !model.state.daemonRunning { return "Local daemon is offline" }
-    return "Credential store is locked"
+  private var unlockSourceConfigured: Bool {
+    switch model.state.unlockSource {
+    case "env", "macos-keychain", "linux-secret-service", "windows-credential-manager": return true
+    default: return false
+    }
   }
 
-  private var readinessDetail: String {
-    if !model.state.daemonRunning { return "Open s-gw to restart local services." }
-    return "Unlock the local store before approving requests."
+  private var unlockSourceKnown: Bool {
+    unlockSourceConfigured || model.state.unlockSource == "none"
+  }
+
+  private var unlockSourceDetail: String {
+    if model.state.statusCheckFailed { return "Status check failed" }
+    if model.state.unlockSource == "none" { return "No unlock source reported" }
+    if unlockSourceConfigured { return "Source reported; age unknown" }
+    return "Status unavailable"
   }
 
   private func activitySymbol(_ type: String) -> String {
@@ -463,15 +481,16 @@ private struct HealthBadge: View {
   let title: String
   let ready: Bool
   let detail: String
+  var neutral = false
   let action: () -> Void
 
   var body: some View {
     Button(action: action) {
       VStack(alignment: .leading, spacing: 3) {
         HStack(spacing: 5) {
-          Image(systemName: ready ? "checkmark.circle.fill" : "exclamationmark.circle.fill")
+          Image(systemName: neutral ? "info.circle" : (ready ? "checkmark.circle.fill" : "exclamationmark.circle.fill"))
             .font(.system(size: 10, weight: .semibold))
-            .foregroundStyle(ready ? HelperTheme.green : HelperTheme.orange)
+            .foregroundStyle(neutral ? Color.secondary : (ready ? HelperTheme.green : HelperTheme.orange))
           Text(title)
             .font(.system(size: 10, weight: .medium))
             .lineLimit(1)

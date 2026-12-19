@@ -73,14 +73,16 @@ struct HelperSnapshotLoader: Sendable {
   let consoleURL: URL
   let environment: [String: String]
 
-  func load(cachedStatus: StatusPayload?, refreshRuntimeStatus: Bool) -> HelperLoadResult {
-    let status = refreshRuntimeStatus ? (readStatus() ?? cachedStatus) : cachedStatus
+  func load(cachedStatus: StatusPayload?, cachedStatusCheckFailed: Bool, refreshRuntimeStatus: Bool) -> HelperLoadResult {
+    let freshStatus = refreshRuntimeStatus ? readStatus() : nil
+    let status = freshStatus ?? cachedStatus
     let store = readStore(path: status?.storePath)
     let requests = readRequests()
 
     var snapshot = HelperState()
     snapshot.daemonRunning = checkDaemon() || (status?.launchAgents?.console.loaded ?? false)
     snapshot.unlockSource = status?.unlock.activeSource ?? "unknown"
+    snapshot.statusCheckFailed = refreshRuntimeStatus ? freshStatus == nil : cachedStatusCheckFailed
     snapshot.pending = requests
       .filter { $0.state == "pending" }
       .sorted { ($0.updatedAt ?? $0.createdAt) > ($1.updatedAt ?? $1.createdAt) }

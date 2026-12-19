@@ -5,6 +5,13 @@ import path from "node:path";
 import { resolveCommandExecutable } from "./command-path.js";
 import type { SecretType } from "./types.js";
 
+const GATED_REAL_OP_SUFFIX = ".sgw-real";
+
+// "approved" may use the real CLI behind a local op gate. Use it only after an
+// approved request or for metadata-only listing; everything else keeps going
+// through the visible op so the gate still sees it.
+export type OnePasswordRoute = "gate" | "approved";
+
 export interface OnePasswordStatus {
   available: boolean;
   command: string;
@@ -94,7 +101,7 @@ export function onePasswordStatus(): OnePasswordStatus {
   let command: string;
   try {
     requested = requestedOpCommand();
-    command = resolveCommandExecutable(requested);
+    command = resolveOpCommand("approved");
   } catch (error) {
     return {
       available: false,
@@ -123,7 +130,7 @@ export function onePasswordStatus(): OnePasswordStatus {
 
 export async function listOnePasswordSecretReferences(vault = "Dev"): Promise<OnePasswordSecretReference[]> {
   const normalizedVault = normalizeVaultName(vault);
-  const items = await runOpJson<OnePasswordItemSummary[]>(["item", "list", "--vault", normalizedVault, "--format", "json"]);
+  const items = await runOpJson<OnePasswordItemSummary[]>(["item", "list", "--vault", normalizedVault, "--format", "json"], "approved");
   const refs: OnePasswordSecretReference[] = [];
 
   for (const item of items) {
@@ -131,7 +138,7 @@ export async function listOnePasswordSecretReferences(vault = "Dev"): Promise<On
       continue;
     }
 
-    const detail = await runOpJson<OnePasswordItemDetail>(["item", "get", item.id, "--vault", normalizedVault, "--format", "json"]);
+    const detail = await runOpJson<OnePasswordItemDetail>(["item", "get", item.id, "--vault", normalizedVault, "--format", "json"], "approved");
     const fields = detail.fields || [];
     const companionFields = fields
       .map((field) => companionForField(normalizedVault, detail, field))
@@ -182,7 +189,7 @@ export async function createOnePasswordSecretReference(
       templatePath,
       "--format",
       "json"
-    ]);
+    ], "gate");
     const field = (created.fields || []).find((item) => item.id === "credential" || item.label === "credential");
     if (!field) {
       throw new Error("1Password did not return the created credential field.");
@@ -206,9 +213,12 @@ export async function createOnePasswordSecretReference(
   }
 }
 
-export async function readOnePasswordReference(reference: string): Promise<string> {
+export async function readOnePasswordReference(
+  reference: string,
+  route: OnePasswordRoute = "gate"
+): Promise<string> {
   const normalized = normalizeOnePasswordReference(reference);
-  const command = resolveOpCommand();
+  const command = resolveOpCommand(route);
   const timeoutMs = timeoutFromEnv();
 
   const child = spawn(command, ["read", normalized], {
@@ -263,8 +273,8 @@ export async function readOnePasswordReference(reference: string): Promise<strin
   return stdout.replace(/\r?\n$/, "");
 }
 
-async function runOpJson<T>(args: string[], input?: string): Promise<T> {
-  const output = await runOp(args, input);
+async function runOpJson<T>(args: string[], route: OnePasswordRoute): Promise<T> {
+  const output = await runOp(args, route);
   try {
     return JSON.parse(output) as T;
   } catch (error) {
@@ -272,8 +282,8 @@ async function runOpJson<T>(args: string[], input?: string): Promise<T> {
   }
 }
 
-async function runOp(args: string[], input?: string): Promise<string> {
-  const command = resolveOpCommand();
+async function runOp(args: string[], route: OnePasswordRoute, input?: string): Promise<string> {
+  const command = resolveOpCommand(route);
   const timeoutMs = timeoutFromEnv();
   const child = spawn(command, args, {
     env: onePasswordEnvironment(),
@@ -327,8 +337,33 @@ async function runOp(args: string[], input?: string): Promise<string> {
   return stdout;
 }
 
-function resolveOpCommand(): string {
-  return resolveCommandExecutable(requestedOpCommand());
+function resolveOpCommand(route: OnePasswordRoute): string {
+  const resolved = resolveCommandExecutable(requestedOpCommand());
+  if (route !== "approved") return resolved;
+  return gatedRealOp(resolved) || resolved;
+}
+
+// A local op gate replaces the visible `op` with a wrapper that refuses agent
+// callers and keeps the real CLI beside it as `op.sgw-real`. Approved routes
+// talk to the real CLI instead of asking the wrapper to guess who launched it
+// from the process tree.
+function gatedRealOp(resolved: string): string | undefined {
+  const sibling = gatedRealOpSibling(resolved);
+  let real: string;
+  try {
+    real = resolveCommandExecutable(sibling);
+  } catch {
+    return undefined;
+  }
+  if (real === resolved) return undefined;
+  return real;
+}
+
+function gatedRealOpSibling(resolved: string): string {
+  if (process.platform !== "win32") return `${resolved}${GATED_REAL_OP_SUFFIX}`;
+  const ext = path.win32.extname(resolved);
+  const base = ext ? resolved.slice(0, -ext.length) : resolved;
+  return `${base}${GATED_REAL_OP_SUFFIX}${ext}`;
 }
 
 function requestedOpCommand(): string {
