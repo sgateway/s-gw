@@ -241,3 +241,47 @@ describeNative("menu-bar helper DecisionController (real Swift source)", () => {
     expect(run.status).toBe(0);
   }, 30_000);
 });
+
+const locatorSources = [
+  path.join(helperRoot, "Sources/HelperRuntimeLocator.swift"),
+  path.join(helperRoot, "Tests/RuntimeLocatorTests.swift")
+];
+const describeLocator = hasSwift() && locatorSources.every((p) => existsSync(p)) ? describe : describe.skip;
+
+describe("menu-bar helper runtime resolution contract", () => {
+  it("resolves the CLI through HelperRuntimeLocator instead of cwd and PATH guesses", () => {
+    const source = readFileSync(path.join(helperRoot, "Sources/AppDelegate.swift"), "utf8");
+
+    expect(source).toContain("HelperRuntimeLocator().resolve(");
+    expect(source).not.toContain('env["SGW_NODE_PATH"] ?? "/usr/bin/env"');
+  });
+});
+
+describeLocator("menu-bar helper runtime locator (real Swift source)", () => {
+  let locatorDir = "";
+  let locatorBinary = "";
+
+  beforeAll(async () => {
+    locatorDir = await mkdtemp(path.join(os.tmpdir(), "sgw-menubar-locator-"));
+    locatorBinary = path.join(locatorDir, "locator-tests");
+    const compile = spawnSync(
+      "swiftc",
+      ["-O", "-parse-as-library", "-swift-version", "6", ...locatorSources, "-o", locatorBinary],
+      { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }
+    );
+    if (compile.status !== 0) {
+      throw new Error(`swiftc runtime locator failed:\n${compile.stderr || compile.stdout}`);
+    }
+  }, 180_000);
+
+  afterAll(async () => {
+    if (locatorDir) await rm(locatorDir, { recursive: true, force: true });
+  });
+
+  it("finds the bundled CLI and node for login item, standalone, npm and dev layouts", () => {
+    const run = spawnSync(locatorBinary, [], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+    const output = `${run.stdout ?? ""}${run.stderr ?? ""}`;
+    expect(output, output).toContain("ALL_RUNTIME_LOCATOR_TESTS_OK");
+    expect(run.status).toBe(0);
+  }, 30_000);
+});
