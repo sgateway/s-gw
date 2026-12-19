@@ -657,10 +657,13 @@ struct ApprovalPromptCard: View {
         }
       }
 
-      Section("Policy") {
+      // The policy is always scoped to the requesting agent, whatever the picker says,
+      // so say so here instead of letting "All agents" imply otherwise.
+      Section("Policy: \(request.agentName) only") {
         Button("Always allow this request scope") {
           actions.approvePolicy(request.id)
         }
+        .help("Creates an allow policy for \(request.agentName) on this credential and command. Other agents still ask.")
       }
     }
   }
