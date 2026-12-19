@@ -216,6 +216,7 @@ struct OnePasswordStatus: Decodable, Sendable {
 struct HelperState: Sendable {
   var daemonRunning = false
   var unlockSource = "none"
+  var statusCheckFailed = false
   var pending: [RequestRecord] = []
   var recentAudit: [AuditEvent] = []
   var credentialCount = 0
