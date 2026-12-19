@@ -319,7 +319,7 @@ describe("React console source contracts", () => {
     expect(app).toContain('view === "overview"');
     expect(app).toContain("Reset layout</span>");
     expect(app).toContain("CommandIcon className=\"h-4 w-4\"");
-    expect(app).toContain("setCommandOpen(true)} className=\"sgw-native-action-button\"");
+    expect(app).toContain("setCommandOpen(true, event.currentTarget)} className=\"sgw-native-action-button\"");
     expect(app).toContain("ctx.loading ? <Loader2");
     expect(app).toContain("<AddCredentialDialog compact");
     expect(app).toContain('triggerClassName="sgw-native-action-button');

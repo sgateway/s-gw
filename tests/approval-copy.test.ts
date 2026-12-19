@@ -20,6 +20,21 @@ describe("approval surface copy", () => {
     }
   });
 
+  it("explains timed grant matching and preview limits beside the menu bar agent picker", async () => {
+    const text = await readFile(path.join(repoRoot, "native/menu-bar-helper/Sources/HelperDashboard.swift"), "utf8");
+    const picker = text.indexOf(`Picker("Agent scope", selection: $agentScope)`);
+    const choices = text.indexOf("if model.isDeciding(request.id)", picker);
+    const guidance = text.slice(picker, choices);
+    const copy = "Timed approval reuse requires matching command arguments and other grant details within the requester’s OS login session and the selected agent scope. The command preview may omit arguments or their boundaries.";
+    const hasVisibleCommandGuidance = guidance.includes(
+      `if request.action.kind == "env_command" {
+        Text("${copy}")`
+    );
+    expect(picker).toBeGreaterThan(-1);
+    expect(choices).toBeGreaterThan(picker);
+    expect(hasVisibleCommandGuidance).toBe(true);
+  });
+
   it("shows the pinned executable on native and web approval surfaces", async () => {
     const [nativeModel, nativeView, webView] = await Promise.all([
       readFile(path.join(repoRoot, "native/macos-app/Sources/SgwMac/Models/Models.swift"), "utf8"),
