@@ -5,6 +5,8 @@ import path from "node:path";
 import { resolveCommandExecutable } from "./command-path.js";
 import type { SecretType } from "./types.js";
 
+const GATED_REAL_OP_SUFFIX = ".sgw-real";
+
 export interface OnePasswordStatus {
   available: boolean;
   command: string;
@@ -94,7 +96,7 @@ export function onePasswordStatus(): OnePasswordStatus {
   let command: string;
   try {
     requested = requestedOpCommand();
-    command = resolveCommandExecutable(requested);
+    command = resolveOpCommand();
   } catch (error) {
     return {
       available: false,
@@ -328,7 +330,31 @@ async function runOp(args: string[], input?: string): Promise<string> {
 }
 
 function resolveOpCommand(): string {
-  return resolveCommandExecutable(requestedOpCommand());
+  const resolved = resolveCommandExecutable(requestedOpCommand());
+  return gatedRealOp(resolved) || resolved;
+}
+
+// A local op gate replaces the visible `op` with a wrapper that refuses agent
+// callers and keeps the real CLI beside it as `op.sgw-real`. s-gw only reaches
+// this code after its own approval checks, so it talks to the real CLI instead
+// of asking the wrapper to guess who launched it from the process tree.
+function gatedRealOp(resolved: string): string | undefined {
+  const sibling = gatedRealOpSibling(resolved);
+  let real: string;
+  try {
+    real = resolveCommandExecutable(sibling);
+  } catch {
+    return undefined;
+  }
+  if (real === resolved) return undefined;
+  return real;
+}
+
+function gatedRealOpSibling(resolved: string): string {
+  if (process.platform !== "win32") return `${resolved}${GATED_REAL_OP_SUFFIX}`;
+  const ext = path.win32.extname(resolved);
+  const base = ext ? resolved.slice(0, -ext.length) : resolved;
+  return `${base}${GATED_REAL_OP_SUFFIX}${ext}`;
 }
 
 function requestedOpCommand(): string {

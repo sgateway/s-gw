@@ -80,5 +80,6 @@ If the child process prints the secret, s-gw sanitizes it back to the handle tok
 - For reusable approvals, the raw value is read from 1Password once, then cached encrypted in the s-gw keystore until the approval TTL, login session, unlimited grant, revoke, clear, or credential deletion ends it.
 - For one-time approvals, s-gw does not keep a cached value after the execution.
 - `SGW_OP_CLI=/path/to/op` can point s-gw at a non-default CLI path.
+- If a local op gate replaces `op` with a wrapper that blocks agent callers, keep the real CLI beside it as `op.sgw-real` (for example `/opt/homebrew/Caskroom/1password-cli/2.32.0/op.sgw-real`). s-gw uses that file for approved reads and imports, so the gate can keep refusing every direct `op` call.
 - `SGW_ONEPASSWORD_TIMEOUT_MS=60000` can extend the approval/read timeout.
 - For service-account automation, provide `OP_SERVICE_ACCOUNT_TOKEN` to the local environment that runs the s-gw daemon or CLI.
