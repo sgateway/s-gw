@@ -51,8 +51,9 @@ afterEach(async () => {
   }
   Object.defineProperty(process, "platform", { value: originalPlatform });
   if (tmpHome) {
-    await rm(tmpHome, { recursive: true, force: true });
-    await rm(`${tmpHome}-recovery`, { recursive: true, force: true });
+    // A timed-out test body keeps running and can still be writing store lock files here.
+    await rm(tmpHome, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    await rm(`${tmpHome}-recovery`, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });
 
