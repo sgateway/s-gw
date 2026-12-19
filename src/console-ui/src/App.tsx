@@ -153,6 +153,7 @@ import {
   uninstallAgentIntegration
 } from "@/lib/api";
 import type { PolicyInput } from "@/lib/api";
+import { checkCredentialLabel, credentialCheckState, subscribeCredentialCheck } from "@/lib/credential-check";
 import {
   DASHBOARD_LAYOUT_KEY,
   defaultLayouts,
@@ -330,6 +331,7 @@ interface ConsoleContext {
 
 function ConsoleShell({ ctx, theme, setTheme }: { ctx: ConsoleContext; theme: string; setTheme: (value: string) => void }) {
   const [view, setViewState] = React.useState<ViewId>(() => viewFromLocation());
+  const navigationGeneration = React.useRef(0);
   const [commandOpen, setCommandOpen] = React.useState(false);
   const [search, setSearch] = React.useState("");
   const [approval, setApproval] = React.useState<RequestRecord | null>(null);
@@ -339,7 +341,11 @@ function ConsoleShell({ ctx, theme, setTheme }: { ctx: ConsoleContext; theme: st
   const nativeShell = isNativeShellRoute();
 
   React.useEffect(() => {
-    const onPop = () => setViewState(viewFromLocation());
+    const onPop = () => {
+      navigationGeneration.current += 1;
+      window.dispatchEvent(new Event("sgw-console-navigation"));
+      setViewState(viewFromLocation());
+    };
     window.addEventListener("popstate", onPop);
     return () => window.removeEventListener("popstate", onPop);
   }, []);
@@ -372,6 +378,8 @@ function ConsoleShell({ ctx, theme, setTheme }: { ctx: ConsoleContext; theme: st
   }, []);
 
   const setView = React.useCallback((next: ViewId) => {
+    navigationGeneration.current += 1;
+    window.dispatchEvent(new Event("sgw-console-navigation"));
     setViewState(next);
     const path = next === "overview" ? "/overview" : `/${next}`;
     const shellQuery = isNativeShellRoute() ? "?native-shell=1" : "";
@@ -413,6 +421,7 @@ function ConsoleShell({ ctx, theme, setTheme }: { ctx: ConsoleContext; theme: st
               setTheme={setTheme}
               setView={setView}
               view={view}
+              navigationGeneration={navigationGeneration}
               onResetLayout={resetOverviewLayout}
               setCommandOpen={setCommandOpen}
               demoEnabled={demoEnabled}
@@ -426,6 +435,8 @@ function ConsoleShell({ ctx, theme, setTheme }: { ctx: ConsoleContext; theme: st
             theme={theme}
             setTheme={setTheme}
             setView={setView}
+            view={view}
+            navigationGeneration={navigationGeneration}
             search={search}
             setSearch={setSearch}
             setCommandOpen={setCommandOpen}
@@ -484,6 +495,8 @@ function ConsoleTopbar({
   theme,
   setTheme,
   setView,
+  view,
+  navigationGeneration,
   search,
   setSearch,
   setCommandOpen
@@ -493,6 +506,8 @@ function ConsoleTopbar({
   theme: string;
   setTheme: (value: string) => void;
   setView: (view: ViewId) => void;
+  view: ViewId;
+  navigationGeneration: React.RefObject<number>;
   search: string;
   setSearch: (value: string) => void;
   setCommandOpen: (open: boolean) => void;
@@ -517,7 +532,7 @@ function ConsoleTopbar({
         <span className="sr-only sm:not-sr-only">Approve Queue</span>
         {state?.metrics.pendingApprovals ? <Badge>{state.metrics.pendingApprovals}</Badge> : null}
       </Button>
-      <AddCredentialDialog onDone={() => void ctx.refresh()} />
+      <AddCredentialDialog navigationKey={view} navigationGeneration={navigationGeneration} onDone={() => void ctx.refresh()} />
       <Button variant="outline" size="icon" onClick={() => void ctx.refresh()}>
         {ctx.loading ? <Loader2 className="h-4 w-4 animate-spin" /> : <RefreshCw className="h-4 w-4" />}
       </Button>
@@ -541,6 +556,7 @@ function NativeWindowActions({
   setTheme,
   setView,
   view,
+  navigationGeneration,
   onResetLayout,
   setCommandOpen,
   demoEnabled,
@@ -552,6 +568,7 @@ function NativeWindowActions({
   setTheme: (value: string) => void;
   setView: (view: ViewId) => void;
   view: ViewId;
+  navigationGeneration: React.RefObject<number>;
   onResetLayout: () => void;
   setCommandOpen: (open: boolean) => void;
   demoEnabled: boolean;
@@ -577,7 +594,7 @@ function NativeWindowActions({
           <span className="hidden md:inline">Reset layout</span>
         </Button>
       ) : null}
-      <AddCredentialDialog compact triggerClassName="sgw-native-action-button sgw-native-action-add" onDone={() => void ctx.refresh()} />
+      <AddCredentialDialog compact navigationKey={view} navigationGeneration={navigationGeneration} triggerClassName="sgw-native-action-button sgw-native-action-add" onDone={() => void ctx.refresh()} />
       <Button variant="outline" size="icon" onClick={() => void ctx.refresh()} className="sgw-native-action-button">
         {ctx.loading ? <Loader2 className="h-4 w-4 animate-spin" /> : <RefreshCw className="h-4 w-4" />}
         <span className="sr-only">Refresh</span>
@@ -3206,10 +3223,14 @@ function CredentialSheet({
 
 function AddCredentialDialog({
   onDone,
+  navigationKey,
+  navigationGeneration,
   compact = false,
   triggerClassName
 }: {
   onDone: () => void;
+  navigationKey: ViewId;
+  navigationGeneration: React.RefObject<number>;
   compact?: boolean;
   triggerClassName?: string;
 }) {
@@ -3221,70 +3242,320 @@ function AddCredentialDialog({
   const [value, setValue] = React.useState("");
   const [allowedCommand, setAllowedCommand] = React.useState("");
   const [busy, setBusy] = React.useState(false);
+  const [createError, setCreateError] = React.useState<string | null>(null);
+  const [errorSequence, setErrorSequence] = React.useState(0);
+  const [checkStatus, setCheckStatus] = React.useState<"checking" | "seen" | "not-seen" | "unresolved" | "busy" | "blocked" | null>(null);
+  const [checkBusy, setCheckBusy] = React.useState(false);
+  const sharedCheckState = React.useSyncExternalStore(subscribeCredentialCheck, credentialCheckState, credentialCheckState);
+  const [canCheck, setCanCheck] = React.useState(false);
+  const [keptAttempt, setKeptAttempt] = React.useState<number | null>(null);
+  const [pendingAttempt, setPendingAttempt] = React.useState<number | null>(null);
+  const [unconfirmed, setUnconfirmed] = React.useState<{ last: number; revision: number; count: number } | null>(null);
+  const [confirmDiscard, setConfirmDiscard] = React.useState(false);
+  const opening = React.useRef<symbol | null>(null);
+  const pending = React.useRef(false);
+  const draftRevision = React.useRef(0);
+  const checkGeneration = React.useRef(0);
+  const checking = React.useRef(false);
+  const mounted = React.useRef(true);
+  const attemptNumber = React.useRef(0);
+  const failedAttempt = React.useRef<{ opening: symbol; revision: number; name: string; location: string; navigation: number } | null>(null);
+  const previousNavigation = React.useRef(navigationKey);
+  const discarded = React.useRef(false);
+  const failureOpening = React.useRef<symbol | null>(null);
+  const deferredSuccess = React.useRef(false);
+  const dialogRef = React.useRef<HTMLDivElement>(null);
+  const createButtonRef = React.useRef<HTMLButtonElement>(null);
+  const discardButtonRef = React.useRef<HTMLButtonElement>(null);
+  const nameRef = React.useRef<HTMLInputElement>(null);
+  const valueRef = React.useRef<HTMLTextAreaElement>(null);
+  const keepDraftRef = React.useRef<HTMLButtonElement>(null);
+  const nameId = React.useId();
+  const typeId = React.useId();
+  const providerId = React.useId();
+  const envId = React.useId();
+  const commandId = React.useId();
+  const valueId = React.useId();
+  const nameHelpId = React.useId();
+  const valueHelpId = React.useId();
+  const warningId = React.useId();
+
+  function clearCheck() {
+    checkGeneration.current += 1;
+    failedAttempt.current = null;
+    setCanCheck(false);
+    setCheckStatus(null);
+  }
+
+  React.useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+      checkGeneration.current += 1;
+      failedAttempt.current = null;
+      opening.current = null;
+    };
+  }, []);
+
+  React.useEffect(() => {
+    const invalidate = () => clearCheck();
+    window.addEventListener("sgw-console-navigation", invalidate);
+    return () => window.removeEventListener("sgw-console-navigation", invalidate);
+  }, []);
+
+  React.useEffect(() => {
+    if (sharedCheckState === "ready" && checkStatus === "busy") setCheckStatus(null);
+  }, [sharedCheckState, checkStatus]);
+
+  React.useLayoutEffect(() => {
+    if (previousNavigation.current === navigationKey) return;
+    previousNavigation.current = navigationKey;
+    clearCheck();
+  }, [navigationKey]);
+
+  function changeOpen(nextOpen: boolean) {
+    opening.current = nextOpen ? (opening.current ?? Symbol()) : null;
+    setOpen(nextOpen);
+    if (nextOpen) {
+      if (unconfirmed) {
+        failureOpening.current = null;
+        setCreateError("Save unconfirmed");
+      }
+    }
+    if (!nextOpen) {
+      clearCheck();
+      setConfirmDiscard(false);
+      setCreateError(null);
+      setKeptAttempt(null);
+      if (deferredSuccess.current) {
+        deferredSuccess.current = false;
+        toast.success("Credential handle created");
+      }
+    }
+  }
+
+  function editDraft(setField: (nextValue: string) => void, nextValue: string) {
+    draftRevision.current += 1;
+    clearCheck();
+    setField(nextValue);
+  }
+
+  async function checkSavedCredential() {
+    const attempt = failedAttempt.current;
+    if (!attempt || checking.current) return;
+    const generation = ++checkGeneration.current;
+    checking.current = true;
+    setCheckBusy(true);
+    const current = () => checkGeneration.current === generation && failedAttempt.current === attempt &&
+      opening.current === attempt.opening && draftRevision.current === attempt.revision &&
+      window.location.href === attempt.location && navigationGeneration.current === attempt.navigation;
+    setCheckStatus("checking");
+    const result = await checkCredentialLabel(attempt.name, current);
+    checking.current = false;
+    if (!mounted.current) return;
+    setCheckBusy(false);
+    if (!current()) {
+      if (failedAttempt.current === attempt) clearCheck();
+      return;
+    }
+    setCheckStatus(result);
+  }
+
+  function discardDraft() {
+    discarded.current = true;
+    draftRevision.current += 1;
+    clearCheck();
+    setName("");
+    setType("api-token");
+    setProvider("");
+    setInjectEnv("");
+    setValue("");
+    setAllowedCommand("");
+    setCreateError(null);
+    setKeptAttempt(null);
+  }
+
+  async function submitCredential() {
+    const submittedOpening = opening.current;
+    if (!submittedOpening || pending.current || !name || !value) return;
+
+    const submittedRevision = draftRevision.current;
+    const submittedName = name;
+    const submittedLocation = window.location.href;
+    const submittedAttempt = ++attemptNumber.current;
+    clearCheck();
+    const submittedGeneration = checkGeneration.current;
+    const submittedNavigation = navigationGeneration.current;
+    pending.current = true;
+    setBusy(true);
+    setPendingAttempt(submittedAttempt);
+    setCreateError(null);
+    setKeptAttempt(null);
+    try {
+      await createSecret({
+        name,
+        type,
+        provider: provider || undefined,
+        injectEnv: injectEnv || undefined,
+        allowedCommands: allowedCommand ? [allowedCommand] : [],
+        value,
+        backend: "keychain"
+      });
+      if (opening.current === submittedOpening && draftRevision.current === submittedRevision &&
+          navigationGeneration.current === submittedNavigation && window.location.href === submittedLocation && dialogRef.current) {
+        changeOpen(false);
+        setName("");
+        setValue("");
+      } else if (opening.current && dialogRef.current) {
+        setKeptAttempt(submittedAttempt);
+      }
+      if (opening.current && opening.current !== submittedOpening && dialogRef.current) deferredSuccess.current = true;
+      else toast.success("Credential handle created");
+      onDone();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : String(err));
+      if (mounted.current) {
+        setUnconfirmed((previous) => ({ last: submittedAttempt, revision: submittedRevision, count: (previous?.count ?? 0) + 1 }));
+      }
+      if (opening.current && dialogRef.current) {
+        failureOpening.current = submittedOpening;
+        setErrorSequence((sequence) => sequence + 1);
+        setCreateError("Save unconfirmed");
+        if (opening.current === submittedOpening && draftRevision.current === submittedRevision && checkGeneration.current === submittedGeneration &&
+            navigationGeneration.current === submittedNavigation && window.location.href === submittedLocation) {
+          failedAttempt.current = { opening: submittedOpening, revision: submittedRevision, name: submittedName, location: submittedLocation, navigation: submittedNavigation };
+          setCanCheck(true);
+        }
+      }
+    } finally {
+      pending.current = false;
+      setBusy(false);
+      setPendingAttempt(null);
+    }
+  }
+
+  React.useLayoutEffect(() => {
+    const dialog = dialogRef.current;
+    if (createError === null || !dialog || failureOpening.current !== opening.current) return;
+    // Disabling Create can leave focus on the body until the dialog's focus trap runs.
+    const active = document.activeElement;
+    if (active === dialog || active === document.body) {
+      if (!createButtonRef.current?.disabled) createButtonRef.current?.focus();
+      else if (!name) nameRef.current?.focus();
+      else if (!value) valueRef.current?.focus();
+      else nameRef.current?.focus();
+    } else if (active instanceof HTMLElement && dialog.contains(active)) {
+      active.scrollIntoView({ block: "nearest" });
+    }
+  }, [createError, errorSequence]);
+
   return (
-    <Dialog open={open} onOpenChange={setOpen}>
+    <Dialog open={open} onOpenChange={changeOpen}>
       <DialogTrigger asChild>
         <Button size={compact ? "icon" : "default"} className={cn("gap-2", compact ? "" : "px-2 sm:px-3", triggerClassName)}>
           <Plus className="h-4 w-4" />
           <span className={compact ? "sr-only" : "sr-only sm:not-sr-only"}>Add credential</span>
         </Button>
       </DialogTrigger>
-      <DialogContent>
-        <DialogHeader>
+      <DialogContent
+        ref={dialogRef}
+        className="flex max-h-[calc(100%-2rem)] flex-col gap-0 overflow-hidden p-0"
+        // Radix can hand Escape to this dialog while the discard confirmation is open; close only the confirmation
+        onEscapeKeyDown={(event) => {
+          if (!confirmDiscard) return;
+          event.preventDefault();
+          setConfirmDiscard(false);
+        }}
+      >
+        <DialogHeader className="shrink-0 flex-row items-center px-4 pt-4 pr-12">
           <DialogTitle>Add credential</DialogTitle>
-          <DialogDescription>The value is sent only to the local s-gw daemon and stored using the configured local backend.</DialogDescription>
+          {createError !== null ? (
+            <span key={errorSequence} role="alert" className="ml-auto shrink-0 text-xs font-medium leading-4 text-destructive">
+              {createError}
+            </span>
+          ) : null}
         </DialogHeader>
-        <div className="grid gap-3">
-          <Input placeholder="Name" value={name} onChange={(event) => setName(event.target.value)} />
-          <div className="grid gap-3 md:grid-cols-2">
-            <Select value={type} onValueChange={setType}>
-              <SelectTrigger><SelectValue /></SelectTrigger>
-              <SelectContent>
-                <SelectItem value="api-token">API token</SelectItem>
-                <SelectItem value="private-key">Private key</SelectItem>
-                <SelectItem value="password">Password</SelectItem>
-                <SelectItem value="credential">Credential pair</SelectItem>
-                <SelectItem value="access-key">Access key</SelectItem>
-              </SelectContent>
-            </Select>
-            <Input placeholder="Provider, e.g. aws" value={provider} onChange={(event) => setProvider(event.target.value)} />
+        <div data-add-credential-scroll className="grid min-h-0 gap-4 overflow-y-auto px-4 pt-2 pb-4">
+          <DialogDescription>The value is sent only to the local s-gw daemon and stored using the configured local backend.</DialogDescription>
+          {busy ? <p role="status">Creating handle, attempt {pendingAttempt}. You can keep editing or close this dialog.</p> : null}
+          {sharedCheckState === "pending" ? <p role="status">A credential check is still running and may trigger recovery. Closing this dialog does not cancel it.</p> : null}
+          {sharedCheckState === "unsettled" ? <p role="status">Check did not return. The save or check may still complete. Checking again could overlap recovery. Checks are unavailable in this document. Reloading does not prove it finished.</p> : null}
+          {keptAttempt !== null ? <p role="status">Attempt {keptAttempt} completed. Your current draft was kept.</p> : null}
+          {unconfirmed !== null ? (
+            <div className="grid gap-2 text-sm">
+              <p id={warningId}>Attempt {unconfirmed.last} may still take effect or have changed the credential store. {unconfirmed.count > 1 ? `${unconfirmed.count} attempts are unconfirmed. ` : ""}{unconfirmed.revision !== draftRevision.current ? "Your current draft was edited after that attempt. " : ""}Retrying may repeat or change an earlier effect. Checking can trigger local or stale-execution recovery. A missing label cannot rule out a store change, and an earlier save may finish later.</p>
+              {canCheck ? <>
+                <Button data-add-credential-check type="button" variant="outline" aria-describedby={warningId} disabled={checkBusy || sharedCheckState !== "ready" || checkStatus === "blocked"} onClick={() => void checkSavedCredential()}>{checkBusy || sharedCheckState === "pending" ? "Checking credentials" : sharedCheckState === "unsettled" || checkStatus === "blocked" ? "Check unavailable" : checkStatus ? "Check again" : "Check credentials"}</Button>
+                {checkStatus === "seen" || checkStatus === "not-seen" ? <p role="status">{checkStatus === "seen" ? "Matching label seen in this check. It may predate this attempt or belong to another credential." : "Matching label not seen in this check."} This does not confirm whether the save took effect.</p> : null}
+                {checkStatus === "busy" ? <p role="status">Another check is still running. You can check again after it finishes.</p> : null}
+                {checkStatus === "unresolved" ? <p role="status">Could not verify the current list. The save may still take effect.</p> : null}
+              </> : null}
+            </div>
+          ) : null}
+          <div className="grid gap-3">
+            <div className="grid gap-1">
+              <label htmlFor={nameId}>Handle name (required)</label>
+              <Input id={nameId} ref={nameRef} aria-required="true" aria-describedby={nameHelpId} placeholder="Name" value={name} onChange={(event) => editDraft(setName, event.target.value)} />
+              <p id={nameHelpId} className="text-xs text-muted-foreground">Name for this handle, not your account username.</p>
+            </div>
+            <div className="grid gap-3 md:grid-cols-2">
+              <div className="grid gap-1">
+                <label htmlFor={typeId}>Type</label>
+                <Select value={type} onValueChange={(nextType) => editDraft(setType, nextType)}>
+                  <SelectTrigger id={typeId}><SelectValue /></SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="api-token">API token</SelectItem>
+                    <SelectItem value="private-key">Private key</SelectItem>
+                    <SelectItem value="password">Password</SelectItem>
+                    <SelectItem value="credential">Credential pair</SelectItem>
+                    <SelectItem value="access-key">Access key</SelectItem>
+                  </SelectContent>
+                </Select>
+              </div>
+              <div className="grid gap-1">
+                <label htmlFor={providerId}>Provider (optional)</label>
+                <Input id={providerId} placeholder="Provider, e.g. aws" value={provider} onChange={(event) => editDraft(setProvider, event.target.value)} />
+              </div>
+            </div>
+            <div className="grid gap-1"><label htmlFor={envId}>Inject environment variable (optional)</label><Input id={envId} placeholder="Inject env, e.g. AWS_ACCESS_KEY_ID" value={injectEnv} onChange={(event) => editDraft(setInjectEnv, event.target.value)} /></div>
+            <div className="grid gap-1"><label htmlFor={commandId}>Allowed command (optional)</label><Input id={commandId} placeholder="Allowed command, e.g. aws" value={allowedCommand} onChange={(event) => editDraft(setAllowedCommand, event.target.value)} /></div>
+            <div className="grid gap-1">
+              <label htmlFor={valueId}>Credential value (required)</label>
+              <Textarea id={valueId} ref={valueRef} aria-required="true" aria-describedby={type === "password" ? valueHelpId : undefined} className="max-h-40" placeholder="Credential value" value={value} onChange={(event) => editDraft(setValue, event.target.value)} />
+              {type === "password" ? <p id={valueHelpId} className="text-xs text-muted-foreground">For HTTPS Basic, enter the password here. Enter the username in the request; it appears in request and approval details.</p> : null}
+            </div>
           </div>
-          <Input placeholder="Inject env, e.g. AWS_ACCESS_KEY_ID" value={injectEnv} onChange={(event) => setInjectEnv(event.target.value)} />
-          <Input placeholder="Allowed command, e.g. aws" value={allowedCommand} onChange={(event) => setAllowedCommand(event.target.value)} />
-          <Textarea placeholder="Credential value" value={value} onChange={(event) => setValue(event.target.value)} />
+          {unconfirmed ? <p aria-hidden="true" className="text-sm">Retrying may repeat or change the earlier effect.</p> : null}
+          <DialogFooter>
+            <Button ref={createButtonRef} data-add-credential-create aria-describedby={unconfirmed ? warningId : undefined} disabled={busy || !name || !value} onClick={submitCredential}>
+              {busy ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : null}
+              {createError ? "Retry Create" : "Create handle"}
+            </Button>
+            {name || value || provider || injectEnv || allowedCommand || type !== "api-token" ? <Button ref={discardButtonRef} type="button" variant="outline" onClick={() => { discarded.current = false; setConfirmDiscard(true); }}>Discard draft</Button> : null}
+          </DialogFooter>
         </div>
-        <DialogFooter>
-          <Button
-            disabled={busy || !name || !value}
-            onClick={async () => {
-              setBusy(true);
-              try {
-                await createSecret({
-                  name,
-                  type,
-                  provider: provider || undefined,
-                  injectEnv: injectEnv || undefined,
-                  allowedCommands: allowedCommand ? [allowedCommand] : [],
-                  value,
-                  backend: "keychain"
-                });
-                toast.success("Credential handle created");
-                setOpen(false);
-                setName("");
-                setValue("");
-                onDone();
-              } catch (err) {
-                toast.error(err instanceof Error ? err.message : String(err));
-              } finally {
-                setBusy(false);
-              }
-            }}
-          >
-            {busy ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : null}
-            Create handle
-          </Button>
-        </DialogFooter>
       </DialogContent>
+      <AlertDialog open={confirmDiscard} onOpenChange={setConfirmDiscard}>
+        <AlertDialogContent
+          className="max-h-[calc(100%-2rem)] max-w-[calc(100%-2rem)] overflow-y-auto"
+          onOpenAutoFocus={(event) => { event.preventDefault(); keepDraftRef.current?.focus(); }}
+          onCloseAutoFocus={(event) => {
+            if (!opening.current) return;
+            event.preventDefault();
+            if (discarded.current) nameRef.current?.focus();
+            else discardButtonRef.current?.focus();
+          }}
+        >
+          <AlertDialogHeader>
+            <AlertDialogTitle>Discard this draft?</AlertDialogTitle>
+            <AlertDialogDescription>A request already sent may still complete. Discarding does not cancel or undo it.</AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel ref={keepDraftRef}>Keep draft</AlertDialogCancel>
+            <AlertDialogAction onClick={discardDraft}>Discard draft</AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
     </Dialog>
   );
 }
