@@ -290,11 +290,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     refreshIncludesRuntimeStatus = shouldRefreshRuntimeStatus
     let loader = snapshotLoader
     let previousStatus = cachedStatus
+    let previousStatusCheckFailed = model.state.statusCheckFailed
 
     Task { [weak self] in
       let result = await Task.detached(priority: .utility) {
         loader.load(
           cachedStatus: previousStatus,
+          cachedStatusCheckFailed: previousStatusCheckFailed,
           refreshRuntimeStatus: shouldRefreshRuntimeStatus
         )
       }.value
