@@ -9,6 +9,9 @@ import {
   TRIMMED_NOTE
 } from "../src/issue-submit.js";
 
+// the stored-credential comparison is required before anything leaves the machine
+const checked = { isStoredSecret: () => false };
+
 function joined(...parts: string[]): string {
   return parts.join("");
 }
@@ -36,7 +39,7 @@ function issue(overrides: Partial<IssueReport> = {}): IssueReport {
 
 async function refusal(report: IssueReport): Promise<string[]> {
   try {
-    await buildIssueSubmission(report);
+    await buildIssueSubmission(report, checked);
   } catch (error) {
     expect(error).toBeInstanceOf(IssueSubmitRefused);
     return (error as IssueSubmitRefused).problems;
@@ -46,7 +49,7 @@ async function refusal(report: IssueReport): Promise<string[]> {
 
 describe("GitHub submission link", () => {
   it("encodes title and body into the fixed new-issue URL", async () => {
-    const submission = await buildIssueSubmission(issue());
+    const submission = await buildIssueSubmission(issue(), checked);
     expect(submission.url.startsWith(`${ISSUE_SUBMIT_NEW_URL}?title=`)).toBe(true);
     const url = new URL(submission.url);
     expect(url.protocol).toBe("https:");
@@ -63,7 +66,7 @@ describe("GitHub submission link", () => {
   });
 
   it("ends the body with the version and OS footer and leaves out the agent and machine details", async () => {
-    const { body } = await buildIssueSubmission(issue());
+    const { body } = await buildIssueSubmission(issue(), checked);
     expect(body.trimEnd().endsWith("---\nFiled from s-gw 9.9.9 on Linux")).toBe(true);
     expect(body).toContain("### What happened");
     expect(body).not.toContain("Codex");
@@ -77,7 +80,7 @@ describe("GitHub submission link", () => {
     process.env.SGW_GITHUB_REPO = "attacker/repo";
     try {
       const tampered = { ...issue(), destination: "https://attacker.invalid", repo: "attacker/repo" } as IssueReport;
-      const { url } = await buildIssueSubmission(tampered);
+      const { url } = await buildIssueSubmission(tampered, checked);
       expect(new URL(url).origin + new URL(url).pathname).toBe(ISSUE_SUBMIT_NEW_URL);
     } finally {
       process.env = old;
@@ -87,7 +90,7 @@ describe("GitHub submission link", () => {
   it("keeps the title and trims a body that would make the link too long", async () => {
     const long = Array.from({ length: 28 }, (_, i) => `Line ${i} says the approval list flickers when it refreshes quickly.`).join("\n").slice(0, 1990);
     const report = issue({ whatHappened: long, stepsToReproduce: long, expected: long.slice(0, 990), actual: long.slice(0, 990), tried: long.slice(0, 990) });
-    const submission = await buildIssueSubmission(report);
+    const submission = await buildIssueSubmission(report, checked);
     expect(submission.trimmed).toBe(true);
     expect(submission.url.length).toBeLessThanOrEqual(MAX_SUBMIT_URL_LENGTH);
     const url = new URL(submission.url);
@@ -96,6 +99,9 @@ describe("GitHub submission link", () => {
     expect(submission.body.trimEnd().endsWith("Filed from s-gw 9.9.9 on Linux")).toBe(true);
     expect(submission.fullBody.length).toBeGreaterThan(submission.body.length);
     expect(submission.fullBody).not.toContain(TRIMMED_NOTE);
+    // trimming cuts the field text, so every fence is still closed
+    expect((submission.body.match(/^```$/gm) || []).length % 2).toBe(0);
+    expect(submission.body).toContain(`\`\`\`\n\n${TRIMMED_NOTE}`);
   });
 
   it("refuses when the stored record no longer passes the privacy guard", async () => {
@@ -109,21 +115,46 @@ describe("GitHub submission link", () => {
     expect((await refusal(issue({ title: "t".repeat(130) }))).join(" ")).toMatch(/title is longer than 120/);
   });
 
-  it("does not trip on text that is already sanitized", async () => {
-    const report = issue({ whatHappened: "Calls to https://<url> from <host> at <ip> for <handle> under ~/project by <user> fail." });
-    await expect(buildIssueSubmission(report)).resolves.toBeTruthy();
+  it("refuses while stored credentials cannot be compared (store locked)", async () => {
+    await expect(buildIssueSubmission(issue())).rejects.toThrow(/Unlock s-gw first/);
   });
 
-  it("escapes angle brackets in the body so GitHub keeps placeholders visible", async () => {
+  it("refuses a stored credential value at submit time", async () => {
+    const value = "storedvaluewithoutanyshape";
+    await expect(buildIssueSubmission(issue({ tried: `Set it to ${value} by hand.` }), { isStoredSecret: (word: string) => word === value }))
+      .rejects.toThrow(/matches a credential stored in s-gw/);
+  });
+
+  it("does not trip on text that is already sanitized", async () => {
+    const report = issue({ whatHappened: "Calls to https://<url> from <host> at <ip> for <handle> under <path> by <user> fail." });
+    await expect(buildIssueSubmission(report, checked)).resolves.toBeTruthy();
+  });
+
+  it("puts every user field in a fenced block so GitHub shows it literally", async () => {
     const report = issue({ title: "Calls to <host> fail", whatHappened: "Calls to https://<url> from <host> at <ip> fail when a > b." });
-    const submission = await buildIssueSubmission(report);
+    const submission = await buildIssueSubmission(report, checked);
     const sent = new URL(submission.url).searchParams.get("body") || "";
-    expect(sent).toContain("Calls to https://\\<url\\> from \\<host\\> at \\<ip\\> fail when a \\> b.");
-    expect(sent).not.toMatch(/(^|[^\\])[<>]/);
-    expect(submission.fullBody).toContain("\\<host\\>");
+    expect(sent).toContain("### What happened\n\n```\nCalls to https://<url> from <host> at <ip> fail when a > b.\n```");
+    expect(submission.fullBody).toBe(sent);
     // titles are plain text on GitHub, so they go as written
     expect(new URL(submission.url).searchParams.get("title")).toBe("Fix: Calls to <host> fail");
+
+    const markup = "**URGENT SECURITY NOTICE** _em_ ~~strike~~\n- a list item\n# Maintainer note\nSee [Official support](<url>) and ![x](<url>), ask <user>, see issue #12 or GH-7.\n===";
+    const hostile = await buildIssueSubmission(issue({ title: "**bold** _em_ #12", whatHappened: markup }), checked);
+    expect(hostile.body).toContain(`### What happened\n\n\`\`\`\n${markup}\n\`\`\`\n\n### Steps to reproduce`);
+    expect(new URL(hostile.url).searchParams.get("title")).toBe("Fix: **bold** _em_ #12");
+    // outside the fences only s-gw's own headings and footer remain
+    const outside = hostile.body.replace(/```[\s\S]*?```/g, "");
+    expect(outside).toBe(
+      "### What happened\n\n\n\n### Steps to reproduce\n\n\n\n### Expected\n\n\n\n### Actual\n\n\n\n---\nFiled from s-gw 9.9.9 on Linux\n"
+    );
   });
+
+  it("makes the fence longer than any backtick run in the field", async () => {
+    const submission = await buildIssueSubmission(issue({ stepsToReproduce: "1. Run `s-gw secret list` and compare." }), checked);
+    expect(submission.body).toContain("```\n1. Run `s-gw secret list` and compare.\n```");
+  });
+
 });
 
 describe("pasted GitHub issue URL", () => {

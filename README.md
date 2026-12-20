@@ -215,21 +215,46 @@ When an agent runs into a credential problem it cannot solve (a bug, a missing c
 
 Issues are stored in the local s-gw store. Each one holds a kind (`fix` or `feature`), a title, what happened or what is missing, steps to reproduce, expected and actual results, and optionally what was tried. s-gw adds only its version, the OS family, the agent name and the time.
 
-s-gw enforces the privacy rules itself. It refuses an issue that contains anything the secret scanner recognizes, a value matching a stored credential, private key material, long token-like strings, code blocks, multi-line code or stack traces, and says what to remove so the agent can rewrite it. It replaces email addresses, home directory paths and usernames, IP addresses, hostnames, URLs (only the scheme is kept) and handle IDs with placeholders, caps field lengths, and returns the exact saved text. A repeat of an open issue with the same title from the same agent within a day raises its repeat count instead of adding a new record.
+s-gw enforces privacy rules itself, as a best-effort guard; the person who reviews the exact text before it leaves the machine is the final check. Text is normalized (Unicode NFKC, invisible and bidi characters removed) before any check. s-gw refuses an issue, and says what to remove so the agent can rewrite it, when a field contains any of these (all fields read together get the checks that do not depend on letter case, so a secret split across fields is still caught):
+
+- anything the secret scanner recognizes
+- a value matching a stored credential
+- private key material
+- encoded or opaque strings: base64-alphabet runs of 16 or more characters that contain a digit, `+`, `/`, `=` or mixed case (a word with only its first letter capitalized counts as one case), single-case letter runs of 32 or more, hex runs of 16 or more, tokens of 20 or more mixed letters and digits, and key-like groups of 4 or more short segments joined by `-` or `_`
+- code blocks, any line that looks like code (plain `s-gw ...` commands in steps are fine), or stack traces
+
+It replaces these with placeholders:
+
+- email addresses, `user@host` accounts and mentions
+- absolute paths (Unix, Windows drive and UNC) and the local username
+- IP addresses
+- hostnames with any TLD, including anything after them
+- URLs (only the scheme is kept) and protocol-relative links
+- scoped packages other than `@s-gw/`
+- handle IDs
+
+File names with common source or config extensions stay readable (a file name that could also be a host, such as `printer.js`, is kept as a file name). `s-gw.com` and `github.com/sgateway/s-gw` stay readable as hosts only: any path, query or fragment after them becomes `/<path>`, except exact `https://github.com/sgateway/s-gw/issues/N` links. Field lengths are capped, and the exact saved text is returned. A repeat of an open issue with the same title or content from the same agent within a day raises its repeat count. Each agent can file 20 new issues a day. When the list is full (500), new issues are refused, never by dropping open ones, and the console shows how many were refused. The rules are pinned by `tests/fixtures/issue-guard-corpus.json`, shared with the s-gw.com intake.
 
 ### Submitting an issue
 
-Only a person can submit. In the console, open **Issues** and choose **Submit** on a row or in the detail panel. s-gw shows the exact title and body that will leave the machine, with a reminder that GitHub issues are public, and runs the privacy guard again on that text. **Open on GitHub** opens a prefilled new-issue page on `github.com/sgateway/s-gw` in your browser. You review it there and post it under your own account. s-gw holds no GitHub token, makes no network call, and the destination is fixed in code. A body too long for a GitHub link is trimmed with a note, and **Copy body** gives you the full text. The body ends with "Filed from s-gw VERSION on OS"; the agent name and machine details are not included. After you post it, paste the created issue URL to link it.
+Only a person can submit. In the console, open **Issues** and choose **Submit** on a row or in the detail panel.
 
-Agents cannot submit: the MCP tool only files issues. From a terminal:
+1. s-gw shows the exact title and body that will leave the machine, with a reminder that GitHub issues are public.
+2. It runs the privacy guard again on that text, including the stored-credential check. An issue filed while s-gw was locked is marked "not yet checked" and cannot be submitted until s-gw is unlocked.
+3. **Open on GitHub** opens a prefilled new-issue page on `github.com/sgateway/s-gw` in your browser and marks the issue **opened**. You review it there and post it under your own account.
+4. Confirm it with **Yes, I submitted it**, or paste the created issue URL, which s-gw checks only for format and shows as unverified. The issue moves to **submitted**.
+
+s-gw holds no GitHub token, makes no network call, and the destination is fixed in code. Each user field goes into its own fenced block under a heading written by s-gw, so GitHub shows it literally: no headings, emphasis, lists, links, images, HTML, mentions or issue references. The exported Markdown uses the same layout, and the issue title is sent as plain text. A body too long for a GitHub link is trimmed with a note, and **Copy body** gives you the full text. The body ends with "Filed from s-gw VERSION on OS"; the agent name and machine details are not included.
+
+Agents cannot submit: the MCP tool only files issues, and the CLI commands that open, link or mark an issue submitted need a person at an interactive terminal who types the issue id:
 
 ```bash
 s-gw issues list --status open
 s-gw issues show ISSUE_ID
 s-gw issues export ISSUE_ID          # Markdown to review by hand
-s-gw issues submit ISSUE_ID          # prints the prefilled GitHub link; opens it in an interactive terminal
-s-gw issues status ISSUE_ID done     # open, submitted, done or dismissed
-s-gw issues link ISSUE_ID https://github.com/sgateway/s-gw/issues/123
+s-gw issues status ISSUE_ID done     # open, opened, submitted, done or dismissed
+s-gw issues submit ISSUE_ID          # person only: opens the prefilled GitHub draft
+s-gw issues link ISSUE_ID https://github.com/sgateway/s-gw/issues/123   # person only
 ```
 
 ## Example Request Flow

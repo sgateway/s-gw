@@ -89,11 +89,11 @@ describe("s-gw issues CLI", () => {
     expect(JSON.parse(cli(["issues", "show", id]).stdout).title).toBe("Timed approval stops matching after a restart");
 
     const markdown = cli(["issues", "export", id]).stdout;
-    expect(markdown).toContain("## Fix request: Timed approval stops matching after a restart");
-    expect(markdown).toContain("- Agent: Codex");
+    expect(markdown).toContain("## Fix request\n\n### Title\n\n```\nTimed approval stops matching after a restart\n```");
+    expect(markdown).toContain("\nAgent: Codex\n");
     expect(markdown).toContain("Seen 2 times");
 
-    expect(JSON.parse(cli(["issues", "status", id, "submitted"]).stdout).status).toBe("submitted");
+    expect(JSON.parse(cli(["issues", "status", id, "done"]).stdout).status).toBe("done");
     expect(cli(["issues", "export"]).stdout).toBe("No issues.\n");
     expect(cli(["issues", "export", "--status", "all"]).stdout).toContain("Timed approval");
   }, 40_000);
@@ -130,22 +130,23 @@ describe("s-gw issues CLI", () => {
     expect(JSON.parse(cli(["issues", "list"]).stdout)).toHaveLength(1);
   }, 30_000);
 
-  it("prints the fixed GitHub link for submit without changing anything, and validates links", () => {
+  it("refuses submit, link and claiming submitted without a person at a terminal", () => {
     const id = JSON.parse(cli(["issues", "add", ...cleanArgs]).stdout).report.id as string;
-    const submit = cli(["issues", "submit", id]);
-    expect(submit.status, submit.stderr).toBe(0);
-    const url = new URL(submit.stdout.trim());
-    expect(url.origin + url.pathname).toBe("https://github.com/sgateway/s-gw/issues/new");
-    expect(url.searchParams.get("title")).toBe("Fix: Timed approval stops matching after a restart");
-    expect(url.searchParams.get("body")).toContain("Filed from s-gw");
-    expect(JSON.parse(cli(["issues", "show", id]).stdout).status).toBe("open");
-
-    const bad = cli(["issues", "link", id, "https://github.com/someone/else/issues/4"]);
-    expect(bad.status).toBe(1);
-    expect(bad.stderr).toMatch(/Only issue URLs on https:\/\/github.com\/sgateway\/s-gw\/issues\//);
-    const linked = JSON.parse(cli(["issues", "link", id, "https://github.com/sgateway/s-gw/issues/42"]).stdout);
-    expect(linked.issueUrl).toBe("https://github.com/sgateway/s-gw/issues/42");
-    expect(linked.status).toBe("submitted");
+    for (const args of [
+      ["issues", "submit", id],
+      ["issues", "link", id, "https://github.com/sgateway/s-gw/issues/42"],
+      ["issues", "status", id, "submitted"],
+      ["issues", "status", id, "opened"]
+    ]) {
+      const result = cli(args, "");
+      expect(result.status, args.join(" ")).toBe(1);
+      expect(result.stderr).toMatch(/Only a person can .*interactive terminal, or use the Issues tab in the s-gw console/);
+      expect(result.stdout).not.toContain("github.com/sgateway/s-gw/issues/new");
+    }
+    const after = JSON.parse(cli(["issues", "show", id]).stdout);
+    expect(after.status).toBe("open");
+    expect(after.issueUrl).toBeUndefined();
+    expect(JSON.parse(cli(["issues", "status", id, "dismissed"]).stdout).status).toBe("dismissed");
   }, 40_000);
 });
 
@@ -186,9 +187,9 @@ describe("sgw_report_issue MCP tool", () => {
       });
       const payload = JSON.parse((saved.content as Array<{ text: string }>)[0].text);
       expect(payload.ok).toBe(true);
-      expect(payload.saved.whatHappened).toBe("Uploading from ~/project to <host> was refused.");
+      expect(payload.saved.whatHappened).toBe("Uploading from <path> to <host> was refused.");
       expect(payload.saved.agentName).toBe("Codex");
-      expect(payload.replacedWithPlaceholders).toEqual(["home path", "hostname"]);
+      expect(payload.replacedWithPlaceholders).toEqual(["hostname", "path"]);
       expect(JSON.stringify(payload)).not.toContain("github.com/sgateway");
 
       const refused = await client.callTool({
@@ -251,7 +252,7 @@ describe("console issues API", () => {
 
     const exported = await call(`api/issues/export?id=${report.id}`);
     expect(exported.body.count).toBe(1);
-    expect(exported.body.markdown).toContain("## Feature request: Show which policy approved a request");
+    expect(exported.body.markdown).toContain("## Feature request\n\n### Title\n\n```\nShow which policy approved a request\n```");
 
     const updated = await call(`api/issues/${report.id}/status`, { method: "POST", body: { status: "done" } });
     expect(updated.body.status).toBe("done");
@@ -284,9 +285,17 @@ describe("console issues API", () => {
     expect(preview.body.body).not.toContain("Codex");
     expect((await store.getIssueReport(report.id)).status).toBe("open");
 
-    const submitted = await call(`api/issues/${report.id}/submit`, { method: "POST", body: {} });
-    expect(submitted.body.status).toBe("submitted");
-    expect(submitted.body.submittedAt).toEqual(expect.any(String));
+    const opened = await call(`api/issues/${report.id}/submit`, { method: "POST", body: {} });
+    expect(opened.body.status).toBe("opened");
+    expect(opened.body.openedAt).toEqual(expect.any(String));
+    expect(opened.body.submittedAt).toBeUndefined();
+
+    const confirmed = await call(`api/issues/${report.id}/status`, { method: "POST", body: { status: "submitted" } });
+    expect(confirmed.body.status).toBe("submitted");
+    expect(confirmed.body.submittedAt).toEqual(expect.any(String));
+
+    const summary = await call("api/issues/summary");
+    expect(summary.body).toMatchObject({ total: 1, limit: 500, perAgentPerDay: 20, overflow: { refused: 0 } });
 
     expect((await call(`api/issues/${report.id}/link`, { method: "POST", body: { url: "http://github.com/sgateway/s-gw/issues/7" } })).status).toBe(400);
     const linked = await call(`api/issues/${report.id}/link`, { method: "POST", body: { url: "https://github.com/sgateway/s-gw/issues/7#issuecomment-1" } });

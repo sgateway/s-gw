@@ -3710,7 +3710,7 @@ describeBrowser("React local console (real headless Chrome)", () => {
     );
   }, 45_000);
 
-  it("shows the Issues tab, previews a GitHub submission and marks it submitted", async () => {
+  it("shows the Issues tab, previews a GitHub submission, marks it opened and then submitted", async () => {
     process.env.SGW_MASTER_PASSPHRASE = "browser react passphrase";
     const store = new SecretStore(tmpHome);
     const filed = await store.fileIssueReport({
@@ -3754,7 +3754,7 @@ describeBrowser("React local console (real headless Chrome)", () => {
     expect((await store.getIssueReport(filed.report.id)).status).toBe("open");
 
     await clickElement(cdp, "[data-issue-confirm-submit]");
-    await waitFor(async () => (await rowCount()) === 1, "submitted issue leaves the open list");
+    await waitFor(async () => (await rowCount()) === 1, "opened issue leaves the open list");
     const opened = await cdp.eval<string[][]>("window.__opened");
     expect(opened).toHaveLength(1);
     const target = new URL(opened[0][0]);
@@ -3763,10 +3763,13 @@ describeBrowser("React local console (real headless Chrome)", () => {
     expect(opened[0][1]).toBe("_blank");
     expect(opened[0][2]).toBe("noopener,noreferrer");
     const stored = await store.getIssueReport(filed.report.id);
-    expect(stored.status).toBe("submitted");
-    expect(stored.submittedAt).toEqual(expect.any(String));
+    // opening the draft is not filing it
+    expect(stored.status).toBe("opened");
+    expect(stored.openedAt).toEqual(expect.any(String));
+    expect(stored.submittedAt).toBeUndefined();
 
-    await clickElement(cdp, '[data-issue-filter="submitted"]');
+    await clickElement(cdp, '[data-issue-filter="opened"]');
+    await waitFor(() => cdp!.eval<boolean>(`Boolean(document.querySelector('[data-issue-detail="${filed.report.id}"] [data-issue-opened-note]'))`), "opened note");
     await waitFor(() => cdp!.eval<boolean>(`Boolean(document.querySelector('[data-issue-detail="${filed.report.id}"] [data-issue-link-input]'))`), "issue link field");
     await cdp.eval(`(() => {
       const input = document.querySelector('[data-issue-link-input]');
@@ -3777,6 +3780,10 @@ describeBrowser("React local console (real headless Chrome)", () => {
     await clickElement(cdp, "[data-issue-link-save]");
     await waitFor(() => cdp!.eval<boolean>("document.querySelector('[data-issue-link]')?.getAttribute('href') === 'https://github.com/sgateway/s-gw/issues/321'"), "linked GitHub issue");
     expect(await cdp.eval<string>("document.querySelector('[data-issue-link]').getAttribute('rel')")).toBe("noopener noreferrer");
+    expect(await cdp.eval<string>("document.querySelector('[data-issue-link-unverified]').textContent")).toMatch(/not verified/);
+    const linked = await store.getIssueReport(filed.report.id);
+    expect(linked.status).toBe("submitted");
+    expect(linked.submittedAt).toEqual(expect.any(String));
 
     await clickElement(cdp, '[data-issue-set-status="done"]');
     await waitFor(async () => (await store.getIssueReport(filed.report.id)).status === "done", "status set to done");
@@ -3786,8 +3793,8 @@ describeBrowser("React local console (real headless Chrome)", () => {
     await clickElement(cdp, '[data-issue-export="list"]');
     await waitFor(() => cdp!.eval<boolean>("Boolean(document.querySelector('[data-issue-markdown]'))"), "markdown export");
     const markdown = await cdp.eval<string>("document.querySelector('[data-issue-markdown]').value");
-    expect(markdown).toContain("## Fix request: Approval sheet closes before the decision is saved");
-    expect(markdown).toContain("## Feature request: Filter activity by credential");
+    expect(markdown).toContain("## Fix request\n\n### Title\n\n```\nApproval sheet closes before the decision is saved\n```");
+    expect(markdown).toContain("## Feature request\n\n### Title\n\n```\nFilter activity by credential\n```");
     expect(markdown).not.toContain(running.token);
   }, 45_000);
 

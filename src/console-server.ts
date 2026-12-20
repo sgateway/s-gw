@@ -496,6 +496,11 @@ async function handleIssuesApi(req: IncomingMessage, res: ServerResponse, url: U
     return;
   }
 
+  if (req.method === "GET" && url.pathname === "/api/issues/summary") {
+    sendJson(res, 200, await store.issueSummary());
+    return;
+  }
+
   if (req.method === "GET" && url.pathname === "/api/issues/export") {
     const id = url.searchParams.get("id");
     if (id) {
@@ -517,7 +522,7 @@ async function handleIssuesApi(req: IncomingMessage, res: ServerResponse, url: U
         return;
       }
       if (req.method === "POST" && actionMatch[2] === "submit") {
-        sendJson(res, 200, await store.markIssueSubmitted(id));
+        sendJson(res, 200, await store.markIssueOpened(id));
         return;
       }
       if (req.method === "POST" && actionMatch[2] === "link") {

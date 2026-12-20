@@ -1,6 +1,6 @@
 import {
-  escapeMarkdownText,
   outgoingTextProblems,
+  plainTextBlock,
   sanitizeIssueReport,
   type IssueReport,
   type SanitizeOptions
@@ -39,20 +39,35 @@ export function submissionTitle(report: Pick<IssueReport, "kind" | "title">): st
   return `${report.kind === "fix" ? "Fix" : "Feature"}: ${report.title}`;
 }
 
-export function submissionBody(report: IssueReport, options: { escape?: boolean } = {}): string {
-  const shown = options.escape === false ? (text: string) => text : escapeMarkdownText;
-  const sections: Array<[string, string | undefined]> = [
+type Section = [string, string];
+
+function submissionSections(report: IssueReport): Section[] {
+  const all: Array<[string, string | undefined]> = [
     [report.kind === "fix" ? "What happened" : "What is missing", report.whatHappened],
     ["Steps to reproduce", report.stepsToReproduce],
     ["Expected", report.expected],
     ["Actual", report.actual],
     ["What was tried", report.tried]
   ];
+  const out: Section[] = [];
+  for (const [heading, text] of all) {
+    if (text) out.push([heading, text]);
+  }
+  return out;
+}
+
+// Headings come from s-gw; each user field sits in its own fenced block (rule 6).
+// plain: true gives the unfenced text the guard checks.
+export function submissionBody(report: IssueReport, options: { plain?: boolean } = {}): string {
+  return renderBody(report, submissionSections(report), { plain: options.plain });
+}
+
+function renderBody(report: IssueReport, sections: Section[], extra: { plain?: boolean; note?: string }): string {
   const parts: string[] = [];
   for (const [heading, text] of sections) {
-    if (!text) continue;
-    parts.push(`### ${heading}\n\n${shown(text)}`);
+    parts.push(`### ${heading}\n\n${extra.plain ? text : plainTextBlock(text)}`);
   }
+  if (extra.note) parts.push(extra.note);
   return `${parts.join("\n\n")}\n\n${submissionFooter(report)}\n`;
 }
 
@@ -65,22 +80,26 @@ export function newIssueUrl(title: string, body: string): string {
 }
 
 export async function buildIssueSubmission(report: IssueReport, options: SanitizeOptions = {}): Promise<IssueSubmission> {
+  // Rule 7: nothing leaves without the stored-credential comparison.
+  if (!options.isStoredSecret) {
+    throw new IssueSubmitRefused(["Unlock s-gw first so this issue can be checked against stored credentials before it leaves the machine."]);
+  }
   await assertStillClean(report, options);
 
-  // GitHub titles are plain text, so only the body needs escaping. The guard checks the
-  // unescaped text, which is what it was written for; escaping only adds backslashes.
+  // GitHub shows issue titles as plain text. The guard checks the unfenced body, which is
+  // what it was written for; the fences only wrap it.
   const title = submissionTitle(report);
   const problems = [
     ...await outgoingTextProblems(title, options),
-    ...await outgoingTextProblems(submissionBody(report, { escape: false }), options)
-  ];
+    ...await outgoingTextProblems(submissionBody(report, { plain: true }), options)
+  ].map((problem) => problem.message);
   if (problems.length) throw new IssueSubmitRefused(unique(problems));
   const fullBody = submissionBody(report);
 
   let body = fullBody;
   let trimmed = false;
   if (newIssueUrl(title, body).length > MAX_SUBMIT_URL_LENGTH) {
-    body = trimToFit(title, report, fullBody);
+    body = trimToFit(title, report);
     trimmed = true;
   }
   const url = newIssueUrl(title, body);
@@ -105,21 +124,41 @@ async function assertStillClean(report: IssueReport, options: SanitizeOptions): 
   }
 }
 
-function trimToFit(title: string, report: IssueReport, fullBody: string): string {
-  const tail = `\n\n${TRIMMED_NOTE}\n\n${submissionFooter(report)}\n`;
-  const content = fullBody.slice(0, fullBody.lastIndexOf("\n\n---\n"));
+// Trims the field text, not the rendered body, so every fence stays closed.
+function trimToFit(title: string, report: IssueReport): string {
+  const sections = submissionSections(report);
+  let total = 0;
+  for (const [, text] of sections) total += text.length;
+  const render = (budget: number) => renderBody(report, cutSections(sections, budget), { note: TRIMMED_NOTE });
   let low = 0;
-  let high = content.length;
-  // largest prefix whose encoded link still fits
+  let high = total;
+  // largest text budget whose encoded link still fits
   while (low < high) {
     const mid = Math.ceil((low + high) / 2);
-    if (newIssueUrl(title, `${content.slice(0, mid)}${tail}`).length <= MAX_SUBMIT_URL_LENGTH) low = mid;
+    if (newIssueUrl(title, render(mid)).length <= MAX_SUBMIT_URL_LENGTH) low = mid;
     else high = mid - 1;
   }
-  let cut = content.slice(0, low);
-  const lastBreak = cut.search(/\s\S*$/);
-  if (lastBreak > cut.length - 200 && lastBreak > 0) cut = cut.slice(0, lastBreak);
-  return `${cut.trimEnd()}${tail}`;
+  return render(low);
+}
+
+function cutSections(sections: Section[], budget: number): Section[] {
+  const out: Section[] = [];
+  let left = budget;
+  for (const [heading, text] of sections) {
+    if (left <= 0) break;
+    if (text.length <= left) {
+      out.push([heading, text]);
+      left -= text.length;
+      continue;
+    }
+    let cut = text.slice(0, left);
+    const lastBreak = cut.search(/\s\S*$/);
+    if (lastBreak > 0 && lastBreak > cut.length - 200) cut = cut.slice(0, lastBreak);
+    cut = cut.trimEnd();
+    if (cut) out.push([heading, cut]);
+    break;
+  }
+  return out;
 }
 
 // Accepts only an existing issue on the fixed repository and returns its canonical form.

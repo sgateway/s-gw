@@ -9,6 +9,7 @@ import type {
   IssueReportRecord,
   IssueReportStatus,
   IssueSubmissionPreview,
+  IssueSummary,
   RequestRecord,
   SecretSeverity
 } from "@/lib/types";
@@ -241,7 +242,11 @@ export function getIssueSubmission(id: string) {
   return apiJson<IssueSubmissionPreview>(`/api/issues/${encodeURIComponent(id)}/submission`);
 }
 
-export function markIssueSubmitted(id: string) {
+export function getIssueSummary() {
+  return apiJson<IssueSummary>("/api/issues/summary");
+}
+
+export function markIssueOpened(id: string) {
   return apiJson<IssueReportRecord>(`/api/issues/${encodeURIComponent(id)}/submit`, { method: "POST", body: {} });
 }
 

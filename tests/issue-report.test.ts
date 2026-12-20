@@ -99,7 +99,7 @@ describe("s-gw issue sanitizer", () => {
     expect((await rejection(clean({ actual: python }))).join(" ")).toMatch(/stack trace/);
   });
 
-  it("replaces emails, home paths, usernames, IPs, hostnames, URLs and handle IDs", async () => {
+  it("replaces emails, paths, usernames, IPs, hostnames, URLs and handle IDs", async () => {
     const result = await sanitizeIssueReport(clean({
       title: `Push fails for ${["s-gw", "api-" + "token", joined("AbCd", "Ef12", "3456")].join(":")}`,
       whatHappened: [
@@ -119,12 +119,12 @@ describe("s-gw issue sanitizer", () => {
     }
     expect(result.report.title).toBe("Push fails for <handle>");
     expect(result.report.whatHappened).toContain("Mail <email> or ping <user> about it.");
-    expect(result.report.whatHappened).toContain("~/.s-gw/store.json and ~\\AppData");
-    expect(result.report.whatHappened).toContain("~/work and the token <handle> showed up.");
+    expect(result.report.whatHappened).toContain("The store at <path> and <path> were touched.");
+    expect(result.report.whatHappened).toContain("Also <path> and the token <handle> showed up.");
     expect(result.report.whatHappened).toContain("connected to <host> and <host> at <ip> and <ip>.");
     expect(result.report.whatHappened).toContain("The page was https://<url>, then ssh://<url>.");
     expect(result.report.actual).toBe("<user> saw nothing.");
-    expect(result.replaced).toEqual(["email", "handle", "home path", "hostname", "ip address", "mention", "url", "username"]);
+    expect(result.replaced).toEqual(["email", "handle", "hostname", "ip address", "mention", "path", "url", "username"]);
   });
 
   it("leaves file names, versions and package names alone", async () => {
@@ -156,15 +156,15 @@ describe("s-gw issue sanitizer", () => {
       lastReportedAt: "2026-01-02T00:00:00.000Z",
       repeatCount: 3
     });
-    expect(markdown).toContain("## Feature request: Approval never arrives for an HTTPS request");
+    expect(markdown).toContain("## Feature request\n\n### Title\n\n```\nApproval never arrives for an HTTPS request\n```");
     expect(markdown).toContain("### What is missing");
-    expect(markdown).toContain("- s-gw version: 0.0.0\n- OS: Linux\n- Agent: Codex");
+    expect(markdown).toContain("### Environment\n\n```\ns-gw version: 0.0.0\nOS: Linux\nAgent: Codex");
     expect(markdown).toContain("Seen 3 times");
     expect(markdown).not.toContain("rpt_test");
-    const escaped = issueReportMarkdown({
+    const fenced = issueReportMarkdown({
       ...report,
-      title: "Calls to <host> fail",
-      actual: "It went to https://<url> instead.",
+      title: "**Calls** to <host> fail #12",
+      actual: "It went to https://<url> instead, ask @maintainer.",
       id: "rpt_test",
       status: "open",
       agentName: "Codex",
@@ -175,9 +175,12 @@ describe("s-gw issue sanitizer", () => {
       lastReportedAt: "2026-01-01T00:00:00.000Z",
       repeatCount: 1
     });
-    expect(escaped).toContain("## Feature request: Calls to \\<host\\> fail");
-    expect(escaped).toContain("It went to https://\\<url\\> instead.");
-    expect(escaped).not.toMatch(/(^|[^\\])</m);
+    expect(fenced).toContain("### Title\n\n```\n**Calls** to <host> fail #12\n```");
+    expect(fenced).toContain("### Actual\n\n```\nIt went to https://<url> instead, ask @maintainer.\n```");
+    // outside the fences there is only what s-gw wrote
+    expect(fenced.replace(/```[\s\S]*?```/g, "").match(/^.+$/gm)).toEqual([
+      "## Feature request", "### Title", "### What is missing", "### Steps to reproduce", "### Expected", "### Actual", "### Environment"
+    ]);
   });
 });
 
@@ -252,6 +255,60 @@ describe("s-gw issues in the store", () => {
     await expect(store.fileIssueReport(clean({ tried: `Exported SYNTH_VALUE=${value} myself.` }), { agentName: "Codex" }))
       .rejects.toThrow(/matches a credential stored in s-gw/);
     expect(await store.listIssueReports()).toHaveLength(0);
+  });
+
+  it("merges by content as well as title and caps repeat audit events", async () => {
+    const store = new SecretStore(home);
+    const first = await store.fileIssueReport(clean(), { agentName: "Codex" });
+    const sameContent = await store.fileIssueReport(clean({ title: "A different title for the same problem" }), { agentName: "Codex" });
+    expect(sameContent.merged).toBe(true);
+    expect(sameContent.report.id).toBe(first.report.id);
+    for (let i = 0; i < 5; i += 1) await store.fileIssueReport(clean(), { agentName: "Codex" });
+    expect((await store.getIssueReport(first.report.id)).repeatCount).toBe(7);
+    const raw = JSON.parse(await readFile(path.join(home, "store.json"), "utf8"));
+    expect(raw.audit.filter((event: { type: string }) => event.type === "issue_report.repeated")).toHaveLength(1);
+  });
+
+  it("limits each agent to 20 new issues a day", async () => {
+    const store = new SecretStore(home);
+    for (let i = 0; i < 20; i += 1) {
+      await store.fileIssueReport(clean({ title: `Problem number ${i}`, whatHappened: `Distinct problem ${i} with approvals.` }), { agentName: "Codex" });
+    }
+    await expect(store.fileIssueReport(clean({ title: "One more", whatHappened: "Yet another distinct problem." }), { agentName: "Codex" }))
+      .rejects.toThrow(/already filed 20 new issues in the last day/);
+    expect((await store.fileIssueReport(clean({ title: "One more", whatHappened: "Yet another distinct problem." }), { agentName: "Claude Code" })).merged).toBe(false);
+  }, 60_000);
+
+  it("refuses new issues when the list is full instead of dropping open ones, and counts the overflow", async () => {
+    const store = new SecretStore(home);
+    const agents = Array.from({ length: 26 }, (_, i) => `Agent${String.fromCharCode(65 + i)}`);
+    let filed = 0;
+    for (const agentName of agents) {
+      for (let i = 0; i < 20 && filed < 500; i += 1, filed += 1) {
+        await store.fileIssueReport(clean({ title: `Problem ${filed}`, whatHappened: `Distinct problem ${filed} with approvals.` }), { agentName });
+      }
+    }
+    const oldest = (await store.listIssueReports()).at(-1)!;
+    await expect(store.fileIssueReport(clean({ title: "Overflow", whatHappened: "This one does not fit." }), { agentName: "Late agent" }))
+      .rejects.toThrow(/issue list is full \(500\)/);
+    expect((await store.listIssueReports()).length).toBe(500);
+    expect((await store.getIssueReport(oldest.id)).status).toBe("open");
+    expect((await store.issueSummary()).overflow.refused).toBe(1);
+
+    // closed issues make room; open ones never do
+    await store.setIssueReportStatus(oldest.id, "dismissed");
+    const fits = await store.fileIssueReport(clean({ title: "Overflow", whatHappened: "This one does not fit." }), { agentName: "Late agent" });
+    expect(fits.merged).toBe(false);
+    await expect(store.getIssueReport(oldest.id)).rejects.toThrow(/Unknown issue/);
+  }, 240_000);
+
+  it("marks an issue filed while the store is locked as not yet checked", async () => {
+    delete process.env.SGW_MASTER_PASSPHRASE;
+    const store = new SecretStore(home);
+    const { report } = await store.fileIssueReport(clean(), { agentName: "Codex" });
+    expect(report.credentialCheck).toBe("pending");
+    await expect(store.prepareIssueSubmission(report.id)).rejects.toThrow(/Unlock s-gw first/);
+    await expect(store.markIssueOpened(report.id)).rejects.toThrow(/Unlock s-gw first/);
   });
 
   it("validates the status and the id", async () => {

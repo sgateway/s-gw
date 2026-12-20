@@ -400,7 +400,7 @@ export interface CredentialUsageReport {
 }
 
 export type IssueReportKind = "fix" | "feature";
-export type IssueReportStatus = "open" | "submitted" | "done" | "dismissed";
+export type IssueReportStatus = "open" | "opened" | "submitted" | "done" | "dismissed";
 
 export interface IssueReportRecord {
   id: string;
@@ -419,8 +419,17 @@ export interface IssueReportRecord {
   updatedAt: string;
   lastReportedAt: string;
   repeatCount: number;
+  credentialCheck?: "pending";
+  openedAt?: string;
   submittedAt?: string;
   issueUrl?: string;
+}
+
+export interface IssueSummary {
+  total: number;
+  limit: number;
+  perAgentPerDay: number;
+  overflow: { refused: number; lastRefusedAt?: string };
 }
 
 export interface IssueSubmissionPreview {

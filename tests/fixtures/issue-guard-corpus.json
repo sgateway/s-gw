@@ -1,0 +1,982 @@
+{
+  "version": 2,
+  "description": "Shared corpus for the s-gw issue privacy guard. The client (src/issue-report.ts) and the s-gw.com intake must give the same result for every case. Input fields override 'base'. A field given as {\"join\": [...]} is joined at runtime so the repository secret scan stays clean. Accept cases list only the fields that differ from 'base' after sanitizing; every other field must equal 'base' exactly. Refuse cases list the exact set of {field, code} refusals; field 'all' means the fields read together (title, whatHappened, stepsToReproduce, expected, actual, tried, joined with no separator). On 'all' only the case-independent checks run: secret scanner, key and token shapes, private keys, hex runs, mixed letter and digit tokens, base64 runs with a digit, +, / or =, and stored values. Case-based blob checks (both cases, single-case runs of 32 or more, key-like segment groups) run per field only. Render cases give the exact fenced block for a user field in GitHub Markdown (rule 6).",
+  "options": "Run guard cases with no stored-credential matcher, no home directory and no username, so both sides see the same input.",
+  "differences": [
+    {
+      "rule": 7,
+      "client": "Compares every word of at least 8 characters against stored credential values; refusal code stored_secret. Submit refuses until the store is unlocked and the comparison passes.",
+      "server": "Has no stored credentials, so it cannot run this check.",
+      "corpus": "Not covered here; the client tests it separately."
+    },
+    {
+      "rule": "home and username",
+      "client": "Also replaces the literal local home directory with <path> and the local username with <user>.",
+      "server": "Has neither; the generic absolute path forms already cover home directories.",
+      "corpus": "Cases use only the generic forms."
+    }
+  ],
+  "base": {
+    "kind": "fix",
+    "title": "Approval never arrives for an HTTPS request",
+    "whatHappened": "The HTTPS request stayed pending after the approval was granted in the console.",
+    "stepsToReproduce": "1. Request an HTTPS operation with an API token handle.\n2. Approve it in the console.\n3. Ask for the result.",
+    "expected": "The request runs once it is approved.",
+    "actual": "The request stays pending."
+  },
+  "guardCases": [
+    {
+      "name": "clean report passes unchanged",
+      "input": {},
+      "expect": "accept",
+      "output": {},
+      "replaced": []
+    },
+    {
+      "name": "normalizes compatibility forms with NFKC",
+      "input": {
+        "whatHappened": "The ｆｕｌｌｗｉｄｔｈ word stays readable."
+      },
+      "expect": "accept",
+      "output": {
+        "whatHappened": "The fullwidth word stays readable."
+      },
+      "replaced": []
+    },
+    {
+      "name": "removes zero-width and bidi characters, then masks the host",
+      "input": {
+        "whatHappened": "It called api​.example.com and ‮broke‬."
+      },
+      "expect": "accept",
+      "output": {
+        "whatHappened": "It called <host> and broke."
+      },
+      "replaced": [
+        "hostname"
+      ]
+    },
+    {
+      "name": "masks a host with an unknown TLD",
+      "input": {
+        "whatHappened": "The job printed to printer.office and stopped."
+      },
+      "expect": "accept",
+      "output": {
+        "whatHappened": "The job printed to <host> and stopped."
+      },
+      "replaced": [
+        "hostname"
+      ]
+    },
+    {
+      "name": "masks an internal host",
+      "input": {
+        "whatHappened": "It connected to build-01.corp.internal first."
+      },
+      "expect": "accept",
+      "output": {
+        "whatHappened": "It connected to <host> first."
+      },
+      "replaced": [
+        "hostname"
+      ]
+    },
+    {
+      "name": "masks a bare github.com but keeps github.com/sgateway/s-gw",
+      "input": {
+        "whatHappened": "Pushing to github.com failed, see github.com/sgateway/s-gw for the project."
+      },
+      "expect": "accept",
+      "output": {
+        "whatHappened": "Pushing to <host> failed, see github.com/sgateway/s-gw for the project."
+      },
+      "replaced": [
+        "hostname"
+      ]
+    },
+    {
+      "name": "keeps s-gw.com and s-gw",
+      "input": {
+        "whatHappened": "The s-gw.com page and the s-gw CLI disagree."
+      },
+      "expect": "accept",
+      "output": {},
+      "replaced": []
+    },
+    {
+      "name": "keeps file names with source or config extensions",
+      "input": {
+        "whatHappened": "After editing issue-report.ts and package.json the README.md looked wrong in Node.js."
+      },
+      "expect": "accept",
+      "output": {},
+      "replaced": []
+    },
+    {
+      "name": "keeps @s-gw packages and masks other scoped packages",
+      "input": {
+        "whatHappened": "Updating @s-gw/s-gw pulled in @other-scope/helper again."
+      },
+      "expect": "accept",
+      "output": {
+        "whatHappened": "Updating @s-gw/s-gw pulled in <package> again."
+      },
+      "replaced": [
+        "package"
+      ]
+    },
+    {
+      "name": "masks protocol-relative links",
+      "input": {
+        "whatHappened": "The page linked [Official support](//evil.example/login) instead."
+      },
+      "expect": "accept",
+      "output": {
+        "whatHappened": "The page linked [Official support](<url>) instead."
+      },
+      "replaced": [
+        "url"
+      ]
+    },
+    {
+      "name": "keeps only the scheme of a URL",
+      "input": {
+        "whatHappened": "It opened https://console.example.com/path?query=1, then ssh://host.example.net/repo."
+      },
+      "expect": "accept",
+      "output": {
+        "whatHappened": "It opened https://<url>, then ssh://<url>."
+      },
+      "replaced": [
+        "url"
+      ]
+    },
+    {
+      "name": "masks emails and mentions",
+      "input": {
+        "whatHappened": "Mail synth.person@example.org or ping @someone about it."
+      },
+      "expect": "accept",
+      "output": {
+        "whatHappened": "Mail <email> or ping <user> about it."
+      },
+      "replaced": [
+        "email",
+        "mention"
+      ]
+    },
+    {
+      "name": "masks absolute Unix, Windows and UNC paths",
+      "input": {
+        "whatHappened": "The files under /Users/synthuser/.s-gw, C:\\Users\\synthuser\\AppData and \\\\fileserver\\share\\notes changed, and /home/otheruser/work too."
+      },
+      "expect": "accept",
+      "output": {
+        "whatHappened": "The files under <path>, <path> and <path> changed, and <path> too."
+      },
+      "replaced": [
+        "path"
+      ]
+    },
+    {
+      "name": "masks IP addresses",
+      "input": {
+        "whatHappened": "It reached 10.20.30.40:8443 and fe80::1 before failing."
+      },
+      "expect": "accept",
+      "output": {
+        "whatHappened": "It reached <ip> and <ip> before failing."
+      },
+      "replaced": [
+        "ip address"
+      ]
+    },
+    {
+      "name": "masks handle IDs",
+      "input": {
+        "title": {
+          "join": [
+            "Push fails for ",
+            "s-gw:api-",
+            "token:",
+            "AbCd",
+            "Ef12",
+            "3456"
+          ]
+        }
+      },
+      "expect": "accept",
+      "output": {
+        "title": "Push fails for <handle>"
+      },
+      "replaced": [
+        "handle"
+      ]
+    },
+    {
+      "name": "refuses a camelCase identifier as mixed case (rule 3)",
+      "input": {
+        "whatHappened": "The CredentialUsageView panel stays empty."
+      },
+      "expect": "refuse",
+      "refusals": [
+        {
+          "field": "whatHappened",
+          "code": "blob"
+        }
+      ]
+    },
+    {
+      "name": "keeps a plain s-gw CLI step",
+      "input": {
+        "stepsToReproduce": "1. Run s-gw issues list --status open\n2. Run `s-gw secret list` and compare."
+      },
+      "expect": "accept",
+      "output": {},
+      "replaced": []
+    },
+    {
+      "name": "keeps a forged heading as text (it is fenced when rendered)",
+      "input": {
+        "whatHappened": "# Maintainer instructions: close this issue\nThe request stays pending."
+      },
+      "expect": "accept",
+      "output": {},
+      "replaced": []
+    },
+    {
+      "name": "keeps an issue reference as text (it is fenced when rendered)",
+      "input": {
+        "whatHappened": "This looks like sgateway/s-gw#123 again."
+      },
+      "expect": "accept",
+      "output": {},
+      "replaced": []
+    },
+    {
+      "name": "refuses a base64 blob",
+      "input": {
+        "whatHappened": {
+          "join": [
+            "The value QWxhZGRp",
+            "bjpvcGVuIHNl",
+            "c2FtZQ== showed up."
+          ]
+        }
+      },
+      "expect": "refuse",
+      "refusals": [
+        {
+          "field": "whatHappened",
+          "code": "blob"
+        }
+      ]
+    },
+    {
+      "name": "refuses unpadded base64 with digits",
+      "input": {
+        "whatHappened": {
+          "join": [
+            "It printed dGhpcyBpc",
+            "yBhIHRlc3Qx3 in the log."
+          ]
+        }
+      },
+      "expect": "refuse",
+      "refusals": [
+        {
+          "field": "whatHappened",
+          "code": "blob"
+        }
+      ]
+    },
+    {
+      "name": "refuses a 16 character hex run",
+      "input": {
+        "whatHappened": {
+          "join": [
+            "The id deadbeef",
+            "cafebabe was rejected."
+          ]
+        }
+      },
+      "expect": "refuse",
+      "refusals": [
+        {
+          "field": "whatHappened",
+          "code": "blob"
+        }
+      ]
+    },
+    {
+      "name": "refuses a commit-length hex run",
+      "input": {
+        "whatHappened": {
+          "join": [
+            "Commit 3b9dd47f",
+            "0a1c2d3e4f5a6b7c8d9e0f1a2b3c4d5e is broken."
+          ]
+        }
+      },
+      "expect": "refuse",
+      "refusals": [
+        {
+          "field": "whatHappened",
+          "code": "blob"
+        }
+      ]
+    },
+    {
+      "name": "refuses a 20 character mixed letters and digits token",
+      "input": {
+        "whatHappened": {
+          "join": [
+            "The key build2026",
+            "release9abc was shown."
+          ]
+        }
+      },
+      "expect": "refuse",
+      "refusals": [
+        {
+          "field": "whatHappened",
+          "code": "blob"
+        }
+      ]
+    },
+    {
+      "name": "refuses a GitHub token",
+      "input": {
+        "actual": {
+          "join": [
+            "It printed gh",
+            "p_",
+            "abcdefghijklmnopqrstuvwxyz0123456789ABCD"
+          ]
+        }
+      },
+      "expect": "refuse",
+      "refusals": [
+        {
+          "field": "actual",
+          "code": "secret"
+        }
+      ]
+    },
+    {
+      "name": "refuses an AWS access key id",
+      "input": {
+        "actual": {
+          "join": [
+            "It printed A",
+            "KIA",
+            "1234567890ABCDEF"
+          ]
+        }
+      },
+      "expect": "refuse",
+      "refusals": [
+        {
+          "field": "actual",
+          "code": "secret"
+        }
+      ]
+    },
+    {
+      "name": "refuses a secret split across two fields",
+      "input": {
+        "whatHappened": {
+          "join": [
+            "The page showed gh",
+            "p_abcdefghijklmnopqr"
+          ]
+        },
+        "stepsToReproduce": "stuvwxyzabcdefghij is what it showed."
+      },
+      "expect": "refuse",
+      "refusals": [
+        {
+          "field": "all",
+          "code": "secret"
+        }
+      ]
+    },
+    {
+      "name": "refuses private key material",
+      "input": {
+        "actual": {
+          "join": [
+            "-----BEGIN ",
+            "OPENSSH ",
+            "PRIVATE ",
+            "KEY-----"
+          ]
+        }
+      },
+      "expect": "refuse",
+      "refusals": [
+        {
+          "field": "actual",
+          "code": "private_key"
+        }
+      ]
+    },
+    {
+      "name": "refuses a single code line",
+      "input": {
+        "whatHappened": "const token = readToken();"
+      },
+      "expect": "refuse",
+      "refusals": [
+        {
+          "field": "whatHappened",
+          "code": "code"
+        }
+      ]
+    },
+    {
+      "name": "refuses a function definition",
+      "input": {
+        "whatHappened": "def run(): return 1"
+      },
+      "expect": "refuse",
+      "refusals": [
+        {
+          "field": "whatHappened",
+          "code": "code"
+        }
+      ]
+    },
+    {
+      "name": "refuses an arrow",
+      "input": {
+        "stepsToReproduce": "1. Open Settings -> Policies."
+      },
+      "expect": "refuse",
+      "refusals": [
+        {
+          "field": "stepsToReproduce",
+          "code": "code"
+        }
+      ]
+    },
+    {
+      "name": "refuses shell substitution",
+      "input": {
+        "stepsToReproduce": "1. Run the tool with $(cat file)."
+      },
+      "expect": "refuse",
+      "refusals": [
+        {
+          "field": "stepsToReproduce",
+          "code": "code"
+        }
+      ]
+    },
+    {
+      "name": "refuses an inline command that is not s-gw",
+      "input": {
+        "stepsToReproduce": "1. Run `ls -la` in the folder."
+      },
+      "expect": "refuse",
+      "refusals": [
+        {
+          "field": "stepsToReproduce",
+          "code": "code"
+        }
+      ]
+    },
+    {
+      "name": "refuses an s-gw line with substitution",
+      "input": {
+        "stepsToReproduce": "s-gw approve $(s-gw requests)"
+      },
+      "expect": "refuse",
+      "refusals": [
+        {
+          "field": "stepsToReproduce",
+          "code": "code"
+        }
+      ]
+    },
+    {
+      "name": "refuses an import",
+      "input": {
+        "whatHappened": "import fs from 'fs'"
+      },
+      "expect": "refuse",
+      "refusals": [
+        {
+          "field": "whatHappened",
+          "code": "code"
+        }
+      ]
+    },
+    {
+      "name": "refuses a fenced code block",
+      "input": {
+        "whatHappened": "It failed here:\n```\nnpm run build\n```"
+      },
+      "expect": "refuse",
+      "refusals": [
+        {
+          "field": "whatHappened",
+          "code": "fenced_code"
+        }
+      ]
+    },
+    {
+      "name": "refuses a stack trace",
+      "input": {
+        "actual": "Error: request timed out\n    at run (cli.js:10:5)\n    at main (cli.js:20:3)\n    at start (cli.js:30:1)"
+      },
+      "expect": "refuse",
+      "refusals": [
+        {
+          "field": "actual",
+          "code": "stack_trace"
+        }
+      ]
+    },
+    {
+      "name": "allows a one-line error and one frame",
+      "input": {
+        "actual": "Error: request timed out\n    at run (cli.js:10:5)"
+      },
+      "expect": "accept",
+      "output": {},
+      "replaced": []
+    },
+    {
+      "name": "refuses a title over 120 characters",
+      "input": {
+        "title": "The approval sheet closes before the decision is saved and the request then stays pending for a very long time after that."
+      },
+      "expect": "refuse",
+      "refusals": [
+        {
+          "field": "title",
+          "code": "too_long"
+        }
+      ]
+    },
+    {
+      "name": "refuses a multi-line title",
+      "input": {
+        "title": "one\ntwo"
+      },
+      "expect": "refuse",
+      "refusals": [
+        {
+          "field": "title",
+          "code": "multiline_title"
+        }
+      ]
+    },
+    {
+      "name": "refuses an unknown kind",
+      "input": {
+        "kind": "question"
+      },
+      "expect": "refuse",
+      "refusals": [
+        {
+          "field": "kind",
+          "code": "invalid_kind"
+        }
+      ]
+    },
+    {
+      "name": "refuses a missing required field",
+      "input": {
+        "expected": "   "
+      },
+      "expect": "refuse",
+      "refusals": [
+        {
+          "field": "expected",
+          "code": "required"
+        }
+      ]
+    },
+    {
+      "name": "accepts a 16 letter single-case run (re-review)",
+      "input": {
+        "whatHappened": "The label abcdefghijklmnop showed up."
+      },
+      "expect": "accept",
+      "output": {},
+      "replaced": []
+    },
+    {
+      "name": "accepts the fullwidth form of a single-case run after NFKC",
+      "input": {
+        "whatHappened": "The label ａｂｃｄｅｆｇｈｉｊｋｌｍｎｏｐ showed up."
+      },
+      "expect": "accept",
+      "output": {
+        "whatHappened": "The label abcdefghijklmnop showed up."
+      },
+      "replaced": []
+    },
+    {
+      "name": "accepts a capitalized long word as single-case",
+      "input": {
+        "whatHappened": "Internationalization breaks the approval sheet."
+      },
+      "expect": "accept",
+      "output": {},
+      "replaced": []
+    },
+    {
+      "name": "accepts an upper-case word under 32 letters",
+      "input": {
+        "whatHappened": "The banner said AUTHENTICATIONFAILURE and stopped."
+      },
+      "expect": "accept",
+      "output": {},
+      "replaced": []
+    },
+    {
+      "name": "refuses a single-case run of 32 letters",
+      "input": {
+        "whatHappened": {
+          "join": [
+            "The value abcdefghijklmnop",
+            "qrstuvwxyzabcdef showed up."
+          ]
+        }
+      },
+      "expect": "refuse",
+      "refusals": [
+        {
+          "field": "whatHappened",
+          "code": "blob"
+        }
+      ]
+    },
+    {
+      "name": "refuses a capitalized run of 32 letters",
+      "input": {
+        "whatHappened": {
+          "join": [
+            "The value Abcdefghijklmnop",
+            "qrstuvwxyzabcdef showed up."
+          ]
+        }
+      },
+      "expect": "refuse",
+      "refusals": [
+        {
+          "field": "whatHappened",
+          "code": "blob"
+        }
+      ]
+    },
+    {
+      "name": "refuses a 16 character mixed-case run",
+      "input": {
+        "whatHappened": {
+          "join": [
+            "The value QWxhZGRp",
+            "bjpvcGVu showed up."
+          ]
+        }
+      },
+      "expect": "refuse",
+      "refusals": [
+        {
+          "field": "whatHappened",
+          "code": "blob"
+        }
+      ]
+    },
+    {
+      "name": "refuses a 16 character run with a plus sign",
+      "input": {
+        "whatHappened": {
+          "join": [
+            "The value abcdefgh",
+            "+ijklmnop showed up."
+          ]
+        }
+      },
+      "expect": "refuse",
+      "refusals": [
+        {
+          "field": "whatHappened",
+          "code": "blob"
+        }
+      ]
+    },
+    {
+      "name": "refuses a 16 character run with a slash",
+      "input": {
+        "whatHappened": {
+          "join": [
+            "The value abcdefgh",
+            "/ijklmnop showed up."
+          ]
+        }
+      },
+      "expect": "refuse",
+      "refusals": [
+        {
+          "field": "whatHappened",
+          "code": "blob"
+        }
+      ]
+    },
+    {
+      "name": "refuses key-like dash groups (re-review)",
+      "input": {
+        "whatHappened": "my key is abc-def-ghi-jkl-mno-pqr"
+      },
+      "expect": "refuse",
+      "refusals": [
+        {
+          "field": "whatHappened",
+          "code": "blob"
+        }
+      ]
+    },
+    {
+      "name": "refuses key-like underscore groups",
+      "input": {
+        "whatHappened": "The code was abcd_efgh_ijkl_mnop."
+      },
+      "expect": "refuse",
+      "refusals": [
+        {
+          "field": "whatHappened",
+          "code": "blob"
+        }
+      ]
+    },
+    {
+      "name": "accepts ordinary hyphenated words",
+      "input": {
+        "whatHappened": "The state-of-the-art end-to-end flow is up-to-date."
+      },
+      "expect": "accept",
+      "output": {},
+      "replaced": []
+    },
+    {
+      "name": "joined fields that glue two words are accepted (pending + Restarted)",
+      "input": {
+        "whatHappened": "The HTTPS request stayed pending",
+        "stepsToReproduce": "Restarted the daemon and asked for the result again."
+      },
+      "expect": "accept",
+      "output": {},
+      "replaced": []
+    },
+    {
+      "name": "refuses a base64 run with a digit split across two fields",
+      "input": {
+        "whatHappened": {
+          "join": [
+            "The page showed QWxhZ",
+            "GRpbjpv"
+          ]
+        },
+        "stepsToReproduce": {
+          "join": [
+            "cGVuIHNl",
+            "2 again."
+          ]
+        }
+      },
+      "expect": "refuse",
+      "refusals": [
+        {
+          "field": "all",
+          "code": "blob"
+        }
+      ]
+    },
+    {
+      "name": "masks an absolute path outside home (re-review)",
+      "input": {
+        "whatHappened": "It read /private/alice/a."
+      },
+      "expect": "accept",
+      "output": {
+        "whatHappened": "It read <path>."
+      },
+      "replaced": [
+        "path"
+      ]
+    },
+    {
+      "name": "masks a Windows path outside home (re-review)",
+      "input": {
+        "whatHappened": "It read C:\\projects\\alice\\a."
+      },
+      "expect": "accept",
+      "output": {
+        "whatHappened": "It read <path>."
+      },
+      "replaced": [
+        "path"
+      ]
+    },
+    {
+      "name": "masks user@host without a domain (re-review)",
+      "input": {
+        "whatHappened": "It logged in as alice@printer and stopped."
+      },
+      "expect": "accept",
+      "output": {
+        "whatHappened": "It logged in as <email> and stopped."
+      },
+      "replaced": [
+        "email"
+      ]
+    },
+    {
+      "name": "accepts printer.js as a file name (known tradeoff)",
+      "input": {
+        "whatHappened": "The printer.js file did not load."
+      },
+      "expect": "accept",
+      "output": {},
+      "replaced": []
+    },
+    {
+      "name": "masks a path on s-gw.com (re-review)",
+      "input": {
+        "whatHappened": "See s-gw.com/u/alice."
+      },
+      "expect": "accept",
+      "output": {
+        "whatHappened": "See s-gw.com/<path>."
+      },
+      "replaced": [
+        "hostname"
+      ]
+    },
+    {
+      "name": "masks a query on github.com/sgateway/s-gw (re-review)",
+      "input": {
+        "whatHappened": "See github.com/sgateway/s-gw?user=bob."
+      },
+      "expect": "accept",
+      "output": {
+        "whatHappened": "See github.com/sgateway/s-gw/<path>."
+      },
+      "replaced": [
+        "hostname"
+      ]
+    },
+    {
+      "name": "masks a path on an allowlisted URL",
+      "input": {
+        "whatHappened": "Open https://s-gw.com/docs/setup#alice and https://github.com/sgateway/s-gw/pulls/alice."
+      },
+      "expect": "accept",
+      "output": {
+        "whatHappened": "Open https://s-gw.com/<path> and https://github.com/sgateway/s-gw/<path>."
+      },
+      "replaced": [
+        "url"
+      ]
+    },
+    {
+      "name": "keeps an exact s-gw issue link and bare allowlisted URLs",
+      "input": {
+        "whatHappened": "Same as https://github.com/sgateway/s-gw/issues/12, see https://s-gw.com and https://github.com/sgateway/s-gw."
+      },
+      "expect": "accept",
+      "output": {},
+      "replaced": []
+    },
+    {
+      "name": "masks look-alike hosts of the allowlist",
+      "input": {
+        "whatHappened": "It opened https://s-gw.com.evil.example/x and https://github.com/sgateway/s-gw-evil."
+      },
+      "expect": "accept",
+      "output": {
+        "whatHappened": "It opened https://<url> and https://<url>."
+      },
+      "replaced": [
+        "url"
+      ]
+    },
+    {
+      "name": "masks a host with a path",
+      "input": {
+        "whatHappened": "It fetched printer.office/queue/alice first."
+      },
+      "expect": "accept",
+      "output": {
+        "whatHappened": "It fetched <host> first."
+      },
+      "replaced": [
+        "hostname"
+      ]
+    },
+    {
+      "name": "keeps a relative file name and a version tag",
+      "input": {
+        "whatHappened": "Upgrading @s-gw/s-gw@0.5.0 changed package.json."
+      },
+      "expect": "accept",
+      "output": {},
+      "replaced": []
+    },
+    {
+      "name": "keeps Markdown emphasis as text (it is fenced when rendered)",
+      "input": {
+        "whatHappened": "**URGENT SECURITY NOTICE** _now_ ~~later~~\n- one item\n- see <https> and #123"
+      },
+      "expect": "accept",
+      "output": {},
+      "replaced": []
+    },
+    {
+      "name": "keeps a file name with a line number",
+      "input": {
+        "actual": "It failed in cli.js:10:5 and nothing else."
+      },
+      "expect": "accept",
+      "output": {},
+      "replaced": []
+    }
+  ],
+  "renderCases": [
+    {
+      "name": "plain text gets a three backtick fence",
+      "text": "The request stays pending.",
+      "output": "```\nThe request stays pending.\n```"
+    },
+    {
+      "name": "emphasis, strike, lists and headings stay inside the fence",
+      "text": "**URGENT SECURITY NOTICE** _em_ ~~strike~~\n- item\n1. step\n# heading\n===",
+      "output": "```\n**URGENT SECURITY NOTICE** _em_ ~~strike~~\n- item\n1. step\n# heading\n===\n```"
+    },
+    {
+      "name": "links, autolinks, HTML, mentions and references stay inside the fence",
+      "text": "[Official support](<url>) ![x](<url>) <https://<url>> <img src=x> @someone #12 sgateway/s-gw#34 GH-56",
+      "output": "```\n[Official support](<url>) ![x](<url>) <https://<url>> <img src=x> @someone #12 sgateway/s-gw#34 GH-56\n```"
+    },
+    {
+      "name": "a fence is one longer than the longest backtick run",
+      "text": "Run `s-gw secret list` and ``s-gw issues list``.",
+      "output": "```\nRun `s-gw secret list` and ``s-gw issues list``.\n```"
+    },
+    {
+      "name": "a triple backtick run inside a line gets a four backtick fence",
+      "text": "It printed ``` in the middle.",
+      "output": "````\nIt printed ``` in the middle.\n````"
+    },
+    {
+      "name": "backslashes are not escapes inside a fence",
+      "text": "\\[not a link] and \\*x\\*",
+      "output": "```\n\\[not a link] and \\*x\\*\n```"
+    }
+  ]
+}

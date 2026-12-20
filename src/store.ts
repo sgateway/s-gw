@@ -27,6 +27,9 @@ import { CURRENT_VERSION } from "./version.js";
 import {
   defaultSanitizeOptions,
   isValidStoredIssueReport,
+  issueContentKey,
+  IssueReportRejected,
+  type GuardProblem,
   ISSUE_REPORT_STATUSES,
   osFamily,
   sameReportTitle,
@@ -151,6 +154,13 @@ const emptyStore = (): StoreFile => ({
   approvalPolicyRules: []
 });
 
+export interface IssueSummary {
+  total: number;
+  limit: number;
+  perAgentPerDay: number;
+  overflow: { refused: number; lastRefusedAt?: string };
+}
+
 export interface FileIssueReportResult {
   merged: boolean;
   report: IssueReport;
@@ -159,6 +169,8 @@ export interface FileIssueReportResult {
 
 const ISSUE_REPORT_REPEAT_WINDOW_MS = 24 * 60 * 60 * 1000;
 const MAX_ISSUE_REPORTS = 500;
+const ISSUE_REPORTS_PER_AGENT_PER_DAY = 20;
+const ISSUE_REPEAT_AUDIT_INTERVAL_MS = 60 * 60 * 1000;
 
 export interface AddSecretInput {
   name: string;
@@ -1556,24 +1568,53 @@ export class SecretStore {
     input: IssueReportInput,
     agentContext: AgentIdentityContext = {}
   ): Promise<FileIssueReportResult> {
-    const sanitized = await sanitizeIssueReport(input, await this.issueGuardOptions());
+    const guard = await this.issueGuardOptions();
+    const sanitized = await sanitizeIssueReport(input, guard);
     const agent = requestAgentIdentity("", agentContext);
+    const contentKey = issueContentKey(sanitized.report);
 
-    return this.mutate((store) => {
+    const outcome = await this.mutate((store): FileIssueReportResult | { refused: GuardProblem } => {
       const now = new Date();
+      const nowMs = now.getTime();
       const nowIso = now.toISOString();
       const reports = store.issueReports || [];
-      const repeat = reports.find((item) => item.status === "open"
+      const recent = (item: IssueReport) => nowMs - Date.parse(item.lastReportedAt) < ISSUE_REPORT_REPEAT_WINDOW_MS;
+      const repeat = reports.find((item) => (item.status === "open" || item.status === "opened")
         && item.agentName === agent.name
-        && sameReportTitle(item.title, sanitized.report.title)
-        && now.getTime() - Date.parse(item.lastReportedAt) < ISSUE_REPORT_REPEAT_WINDOW_MS);
+        && recent(item)
+        && (sameReportTitle(item.title, sanitized.report.title) || issueContentKey(item) === contentKey));
 
       if (repeat) {
         repeat.repeatCount += 1;
         repeat.lastReportedAt = nowIso;
         repeat.updatedAt = nowIso;
-        store.audit.push(audit("issue_report.repeated", `Issue ${repeat.id} (${repeat.kind}) repeated by ${agent.name}.`));
+        // a flood of repeats should not flood the audit log too
+        if (!repeat.lastRepeatAuditAt || nowMs - Date.parse(repeat.lastRepeatAuditAt) >= ISSUE_REPEAT_AUDIT_INTERVAL_MS) {
+          repeat.lastRepeatAuditAt = nowIso;
+          store.audit.push(audit("issue_report.repeated", `Issue ${repeat.id} (${repeat.kind}) repeated by ${agent.name}.`));
+        }
         return { merged: true, report: structuredClone(repeat), replaced: sanitized.replaced };
+      }
+
+      const filedToday = reports.filter((item) => item.agentName === agent.name
+        && nowMs - Date.parse(item.createdAt) < ISSUE_REPORT_REPEAT_WINDOW_MS).length;
+      if (filedToday >= ISSUE_REPORTS_PER_AGENT_PER_DAY) {
+        return { refused: {
+          field: "issue",
+          code: "quota",
+          message: `${agent.name} already filed ${ISSUE_REPORTS_PER_AGENT_PER_DAY} new issues in the last day. Add detail to an existing issue instead, or wait.`
+        } };
+      }
+
+      const kept = dropClosedIssuesToFit(reports);
+      if (kept.length >= MAX_ISSUE_REPORTS) {
+        // never evict open work to make room; refuse and let the console show it
+        store.issueOverflow = { refused: (store.issueOverflow?.refused || 0) + 1, lastRefusedAt: nowIso };
+        return { refused: {
+          field: "issue",
+          code: "store_full",
+          message: `The s-gw issue list is full (${MAX_ISSUE_REPORTS}). Ask the user to dismiss or close some issues in the console before filing more.`
+        } };
       }
 
       const report: IssueReport = {
@@ -1588,11 +1629,25 @@ export class SecretStore {
         lastReportedAt: nowIso,
         repeatCount: 1
       };
-      reports.push(report);
-      store.issueReports = pruneIssueReports(reports);
+      if (!guard.isStoredSecret) report.credentialCheck = "pending";
+      kept.push(report);
+      store.issueReports = kept;
       store.audit.push(audit("issue_report.filed", `Issue ${report.id} (${report.kind}) filed by ${agent.name}.`));
       return { merged: false, report: structuredClone(report), replaced: sanitized.replaced };
     });
+
+    if ("refused" in outcome) throw new IssueReportRejected([outcome.refused]);
+    return outcome;
+  }
+
+  async issueSummary(): Promise<IssueSummary> {
+    const store = await this.read();
+    return {
+      total: (store.issueReports || []).length,
+      limit: MAX_ISSUE_REPORTS,
+      perAgentPerDay: ISSUE_REPORTS_PER_AGENT_PER_DAY,
+      overflow: store.issueOverflow ? { ...store.issueOverflow } : { refused: 0 }
+    };
   }
 
   private async issueGuardOptions() {
@@ -1615,17 +1670,19 @@ export class SecretStore {
     return buildIssueSubmission(report, await this.issueGuardOptions());
   }
 
-  async markIssueSubmitted(id: string): Promise<IssueReport> {
+  // Opening the GitHub draft is not filing it. The person confirms or links it afterwards.
+  async markIssueOpened(id: string): Promise<IssueReport> {
     // refuse here too, so a direct API call cannot mark something the guard would stop
     await this.prepareIssueSubmission(id);
     return this.mutate((store) => {
       const found = (store.issueReports || []).find((item) => item.id === id);
       if (!found) throw new Error(`Unknown issue: ${id}`);
       const nowIso = new Date().toISOString();
-      found.status = "submitted";
-      found.submittedAt = nowIso;
+      if (found.status === "open") found.status = "opened";
+      found.openedAt = nowIso;
       found.updatedAt = nowIso;
-      store.audit.push(audit("issue_report.submitted", `Issue ${found.id} opened on GitHub for submission.`));
+      delete found.credentialCheck;
+      store.audit.push(audit("issue_report.opened", `Issue ${found.id} opened as a GitHub draft.`));
       return structuredClone(found);
     });
   }
@@ -1637,7 +1694,7 @@ export class SecretStore {
       if (!found) throw new Error(`Unknown issue: ${id}`);
       const nowIso = new Date().toISOString();
       found.issueUrl = canonical;
-      if (found.status === "open") found.status = "submitted";
+      if (found.status === "open" || found.status === "opened") found.status = "submitted";
       if (!found.submittedAt) found.submittedAt = nowIso;
       found.updatedAt = nowIso;
       store.audit.push(audit("issue_report.linked", `Issue ${found.id} linked to ${canonical}.`));
@@ -1660,7 +1717,7 @@ export class SecretStore {
 
   async setIssueReportStatus(id: string, status: IssueReportStatus): Promise<IssueReport> {
     if (!ISSUE_REPORT_STATUSES.includes(status)) {
-      throw new Error(`Report status must be one of: ${ISSUE_REPORT_STATUSES.join(", ")}.`);
+      throw new Error(`Issue status must be one of: ${ISSUE_REPORT_STATUSES.join(", ")}.`);
     }
     return this.mutate((store) => {
       const found = (store.issueReports || []).find((item) => item.id === id);
@@ -3065,22 +3122,24 @@ function normalizeStoreFile(parsed: Partial<StoreFile>): StoreFile {
   };
 }
 
-function storedIssueReports(parsed: Partial<StoreFile>): Pick<StoreFile, "issueReports"> {
+function storedIssueReports(parsed: Partial<StoreFile>): Pick<StoreFile, "issueReports" | "issueOverflow"> {
+  const out: Pick<StoreFile, "issueReports" | "issueOverflow"> = {};
   const reports = Array.isArray(parsed.issueReports) ? parsed.issueReports.filter(isValidStoredIssueReport) : [];
-  return reports.length ? { issueReports: reports } : {};
+  if (reports.length) out.issueReports = reports;
+  const overflow = parsed.issueOverflow;
+  if (overflow && typeof overflow.refused === "number" && overflow.refused > 0) out.issueOverflow = overflow;
+  return out;
 }
 
-// Closed reports go first when the list is full. Open ones are what the user still has to read.
-function pruneIssueReports(reports: IssueReport[]): IssueReport[] {
-  if (reports.length <= MAX_ISSUE_REPORTS) return reports;
-  const byAge = [...reports].sort((a, b) => a.updatedAt.localeCompare(b.updatedAt));
+// Done and dismissed issues make room first. Open ones are never dropped.
+function dropClosedIssuesToFit(reports: IssueReport[]): IssueReport[] {
+  if (reports.length < MAX_ISSUE_REPORTS) return reports;
+  const closed = reports
+    .filter((item) => item.status === "done" || item.status === "dismissed")
+    .sort((a, b) => a.updatedAt.localeCompare(b.updatedAt));
   const drop = new Set<string>();
-  for (const item of byAge) {
-    if (reports.length - drop.size <= MAX_ISSUE_REPORTS) break;
-    if (item.status !== "open") drop.add(item.id);
-  }
-  for (const item of byAge) {
-    if (reports.length - drop.size <= MAX_ISSUE_REPORTS) break;
+  for (const item of closed) {
+    if (reports.length - drop.size < MAX_ISSUE_REPORTS) break;
     drop.add(item.id);
   }
   return reports.filter((item) => !drop.has(item.id));

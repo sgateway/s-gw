@@ -11,16 +11,18 @@ import { Textarea } from "@/components/ui/textarea";
 import {
   exportIssues,
   getIssueSubmission,
+  getIssueSummary,
   isLiveConsole,
   linkIssueUrl,
   listIssues,
-  markIssueSubmitted,
+  markIssueOpened,
   setIssueStatus
 } from "@/lib/api";
 import { relativeTime } from "@/lib/format";
-import type { IssueReportRecord, IssueReportStatus, IssueSubmissionPreview } from "@/lib/types";
+import type { IssueReportRecord, IssueReportStatus, IssueSubmissionPreview, IssueSummary } from "@/lib/types";
 
-const STATUSES: IssueReportStatus[] = ["open", "submitted", "done", "dismissed"];
+// "opened" is set by the Submit button; a person picks it or "submitted" by confirming
+const STATUSES: IssueReportStatus[] = ["open", "opened", "submitted", "done", "dismissed"];
 
 type Filter = IssueReportStatus | "all";
 
@@ -36,11 +38,14 @@ export function IssuesView({ search }: { search: string }) {
   const [exported, setExported] = useState<{ label: string; markdown: string } | null>(null);
   const [preview, setPreview] = useState<Preview | null>(null);
   const [busy, setBusy] = useState(false);
+  const [summary, setSummary] = useState<IssueSummary | null>(null);
 
   const load = useCallback(async () => {
     if (!live) return;
     try {
-      setIssues(await listIssues());
+      const [list, counts] = await Promise.all([listIssues(), getIssueSummary()]);
+      setIssues(list);
+      setSummary(counts);
       setError("");
     } catch (err) {
       setError(errorText(err));
@@ -107,7 +112,7 @@ export function IssuesView({ search }: { search: string }) {
     const issue = preview.issue;
     setPreview(null);
     try {
-      replace(await markIssueSubmitted(issue.id));
+      replace(await markIssueOpened(issue.id));
       setSelectedId(issue.id);
       setError("");
     } catch (err) {
@@ -134,7 +139,7 @@ export function IssuesView({ search }: { search: string }) {
       </p>
 
       <div className="flex flex-wrap items-center gap-2">
-        {(["open", "submitted", "done", "dismissed", "all"] as Filter[]).map((value) => (
+        {([...STATUSES, "all"] as Filter[]).map((value) => (
           <Button
             key={value}
             size="sm"
@@ -165,6 +170,14 @@ export function IssuesView({ search }: { search: string }) {
 
       {error ? <p className="text-sm text-destructive" role="alert" data-issue-error>{error}</p> : null}
 
+      {summary && summary.overflow.refused > 0 ? (
+        <p className="rounded-md border border-amber-500/40 px-3 py-2 text-sm" role="status" data-issue-overflow>
+          The issue list is full ({summary.total} of {summary.limit}). {summary.overflow.refused} new{" "}
+          {summary.overflow.refused === 1 ? "issue was" : "issues were"} refused
+          {summary.overflow.lastRefusedAt ? `, the last ${relativeTime(summary.overflow.lastRefusedAt)}` : ""}. Mark some done or dismissed to make room.
+        </p>
+      ) : null}
+
       <Card>
         <CardContent className="p-0">
           <Table>
@@ -189,7 +202,10 @@ export function IssuesView({ search }: { search: string }) {
                   onClick={() => setSelectedId(item.id === selectedId ? null : item.id)}
                 >
                   <TableCell><Badge variant={item.kind === "fix" ? "secondary" : "outline"}>{item.kind === "fix" ? "Fix" : "Feature"}</Badge></TableCell>
-                  <TableCell className="max-w-[28rem] truncate font-medium" title={item.title}>{item.title}</TableCell>
+                  <TableCell className="max-w-[28rem] truncate font-medium" title={item.title}>
+                    {item.title}
+                    {item.credentialCheck === "pending" ? <Badge variant="outline" className="ml-2" data-issue-unchecked>Not yet checked</Badge> : null}
+                  </TableCell>
                   <TableCell>{item.agentName}</TableCell>
                   <TableCell className="text-right tabular-nums">{item.repeatCount}</TableCell>
                   <TableCell title={item.lastReportedAt}>{relativeTime(item.lastReportedAt)}</TableCell>
@@ -271,8 +287,14 @@ function IssueDetail({
         <p className="text-xs text-muted-foreground">
           {issue.kind === "fix" ? "Fix request" : "Feature request"} from {issue.agentName}. s-gw {issue.sgwVersion} on {issue.osFamily}.
           First reported {relativeTime(issue.createdAt)}{issue.repeatCount > 1 ? `, seen ${issue.repeatCount} times` : ""}.
+          {issue.openedAt ? ` Opened on GitHub ${relativeTime(issue.openedAt)}.` : ""}
           {issue.submittedAt ? ` Submitted ${relativeTime(issue.submittedAt)}.` : ""}
         </p>
+        {issue.credentialCheck === "pending" ? (
+          <p className="text-xs text-amber-500" data-issue-unchecked-note>
+            Not yet checked against stored credentials because s-gw was locked when it was filed. Submit stays blocked until s-gw is unlocked.
+          </p>
+        ) : null}
       </CardHeader>
       <CardContent className="space-y-4">
         {sections.filter(([, body]) => Boolean(body)).map(([heading, body]) => (
@@ -305,15 +327,25 @@ function IssueDetail({
             </Button>
           </div>
         </div>
+        {issue.status === "opened" ? (
+          <div className="flex flex-wrap items-center gap-2 rounded-md border px-3 py-2 text-sm" data-issue-opened-note>
+            <span>The GitHub draft was opened. Did you submit it there?</span>
+            <Button size="sm" variant="outline" data-issue-confirm-submitted disabled={busy} onClick={() => onStatus("submitted")}>
+              Yes, I submitted it
+            </Button>
+            <span className="text-muted-foreground">Or paste the created issue link below.</span>
+          </div>
+        ) : null}
         {issue.issueUrl ? (
           <p className="text-sm">
             GitHub issue:{" "}
             <a href={issue.issueUrl} target="_blank" rel="noopener noreferrer" className="inline-flex items-center gap-1 underline" data-issue-link>
               {issue.issueUrl.replace("https://github.com/", "")} <ExternalLink className="h-3.5 w-3.5" />
-            </a>
+            </a>{" "}
+            <span className="text-xs text-muted-foreground" data-issue-link-unverified>(link not verified: s-gw only checks its format)</span>
           </p>
         ) : null}
-        {issue.status === "submitted" || issue.issueUrl ? (
+        {issue.status === "opened" || issue.status === "submitted" || issue.issueUrl ? (
           <form
             className="flex flex-wrap items-center gap-2"
             onSubmit={(event) => {

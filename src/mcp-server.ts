@@ -326,7 +326,7 @@ server.registerTool(
       });
     } catch (error) {
       if (error instanceof IssueReportRejected) {
-        return asText({ ok: false, error: "report_rejected", problems: error.problems, message: error.message });
+        return asText({ ok: false, error: "report_rejected", problems: error.problems, refusals: error.issues, message: error.message });
       }
       throw error;
     }

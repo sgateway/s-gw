@@ -252,6 +252,8 @@ export interface StoreFile {
   browserEnrollmentRules?: BrowserEnrollmentRule[];
   // Local fix and feature requests filed by agents. Absent until the first one.
   issueReports?: IssueReport[];
+  // issues refused because the list was full, shown in the console
+  issueOverflow?: { refused: number; lastRefusedAt?: string };
 }
 
 export interface ScanCandidate {
