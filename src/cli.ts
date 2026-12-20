@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
+import { fstatSync, readSync } from "node:fs";
 import { stdin } from "node:process";
 import {
   agentIntegrationStatus,
@@ -779,12 +780,56 @@ async function readStdinValue(
     throw new Error(`Use --${flagName} so the ${label} never appears in shell history or chat.`);
   }
 
+  const raw = isMacNamedPipe(0) ? readFdUntilEof(0) : await readStreamUntilEnd();
+  return raw.toString("utf8").replace(/\r?\n$/, "");
+}
+
+async function readStreamUntilEnd(): Promise<Buffer> {
   const chunks: Buffer[] = [];
   for await (const chunk of stdin) {
     chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
   }
+  return Buffer.concat(chunks);
+}
 
-  return Buffer.concat(chunks).toString("utf8").replace(/\r?\n$/, "");
+// On macOS a Node stream on a FIFO never emits end after the writer closes, so
+// `--value-stdin < fifo` hung forever. Plain reads see the real EOF.
+function isMacNamedPipe(fd: number): boolean {
+  if (process.platform !== "darwin") {
+    return false;
+  }
+  try {
+    return fstatSync(fd).isFIFO();
+  } catch {
+    return false;
+  }
+}
+
+function readFdUntilEof(fd: number): Buffer {
+  const chunks: Buffer[] = [];
+  const buf = Buffer.alloc(65_536);
+  const pause = new Int32Array(new SharedArrayBuffer(4));
+  for (;;) {
+    let n = 0;
+    try {
+      n = readSync(fd, buf, 0, buf.length, null);
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code === "EAGAIN") {
+        Atomics.wait(pause, 0, 0, 10);
+        continue;
+      }
+      if (code === "EOF") {
+        break;
+      }
+      throw error;
+    }
+    if (n === 0) {
+      break;
+    }
+    chunks.push(Buffer.from(buf.subarray(0, n)));
+  }
+  return Buffer.concat(chunks);
 }
 
 function getFlag(flags: Record<string, string | boolean | string[]>, key: string): string | undefined {
