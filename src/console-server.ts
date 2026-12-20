@@ -14,6 +14,8 @@ import {
   type AgentIntegrationOptions
 } from "./agent-install.js";
 import { executeApprovedRequest } from "./executor.js";
+import { importOnePasswordItems, previewOnePasswordImport } from "./onepassword-import.js";
+import { normalizeSecretDetails } from "./secret-details.js";
 import { requestAgentName } from "./agent-context.js";
 import { buildCredentialUsage } from "./credential-usage.js";
 import {
@@ -42,6 +44,7 @@ import type {
   HandleSummary,
   RequestRecord,
   RequestState,
+  SecretDetails,
   SecretSeverity,
   SecretType
 } from "./types.js";
@@ -366,7 +369,8 @@ async function handleApi(
         injectEnv: optionalString(body.injectEnv),
         allowedCommands: stringList(body.allowedCommands),
         maxOutputBytes: numberValue(body.maxOutputBytes, 16_384)
-      }
+      },
+      details: secretDetailsValue(body.details)
     }, localBackendValue(body.backend));
 
     sendJson(res, 201, {
@@ -375,8 +379,33 @@ async function handleApi(
       type: record.type,
       provider: record.provider,
       backend: record.backend,
-      policy: record.policy
+      policy: record.policy,
+      ...(record.details ? { details: record.details } : {})
     });
+    return;
+  }
+
+  // Single-item 1Password linking for the Add credential dialog. Only op:// references
+  // are stored; no value is read here.
+  if (req.method === "POST" && url.pathname === "/api/onepassword/preview") {
+    const body = await readJson(req);
+    const vault = optionalString(body.vault)?.trim() || "Dev";
+    const item = stringValue(typeof body.item === "string" ? body.item.trim() : body.item, "item");
+    sendJson(res, 200, await previewOnePasswordImport(store, vault, [item]));
+    return;
+  }
+
+  if (req.method === "POST" && url.pathname === "/api/onepassword/import") {
+    const body = await readJson(req);
+    const vault = optionalString(body.vault)?.trim() || "Dev";
+    const item = stringValue(typeof body.item === "string" ? body.item.trim() : body.item, "item");
+    sendJson(res, 200, await importOnePasswordItems(store, {
+      vault,
+      items: [item],
+      includeCompanions: body.includeCompanions !== false,
+      allowCommands: stringList(body.allowedCommands),
+      maxOutputBytes: 16_384
+    }));
     return;
   }
 
@@ -1114,6 +1143,14 @@ function stringValue(value: unknown, name: string): string {
   }
 
   return value;
+}
+
+function secretDetailsValue(value: unknown): SecretDetails | undefined {
+  try {
+    return normalizeSecretDetails(value);
+  } catch (error) {
+    throw new HttpError(400, error instanceof Error ? error.message : "Invalid details.");
+  }
 }
 
 function optionalString(value: unknown): string | undefined {

@@ -114,6 +114,28 @@ export interface SecretRecord {
   encrypted: EncryptedBox;
   cache?: SecretValueCache;
   policy: SecretPolicy;
+  details?: SecretDetails;
+}
+
+export type SecretDetailKind = "text" | "username" | "url" | "email" | "date";
+
+// Non-secret metadata saved next to a handle. Agents can read it, so it never
+// holds a credential value; secret fields become their own linked handles.
+export interface SecretDetailField {
+  label: string;
+  kind: SecretDetailKind;
+  value: string;
+  env?: string;
+}
+
+export interface SecretDetails {
+  item?: string;
+  field?: string;
+  linkedTo?: string;
+  fields?: SecretDetailField[];
+  expiresAt?: string;
+  notes?: string;
+  tags?: string[];
 }
 
 export interface HandleSummary {
@@ -130,6 +152,7 @@ export interface HandleSummary {
   source?: string;
   fingerprint: string;
   policy: SecretPolicy;
+  details?: SecretDetails;
 }
 
 export interface SshSessionSpec {

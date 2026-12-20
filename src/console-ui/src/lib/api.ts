@@ -5,6 +5,7 @@ import type {
   ApprovalPolicyDecision,
   AgentIntegrationMutation,
   ConsoleState,
+  HandleDetails,
   RequestRecord,
   SecretSeverity
 } from "@/lib/types";
@@ -85,6 +86,16 @@ export function deleteSecret(handle: string) {
   return apiJson(`/api/secrets/${encodeURIComponent(handle)}`, { method: "DELETE" });
 }
 
+export interface CreatedSecret {
+  handle: string;
+  name: string;
+  type: string;
+  provider?: string;
+  backend?: string;
+  policy?: { injectEnv?: string; allowedCommands: string[] };
+  details?: HandleDetails;
+}
+
 export function createSecret(body: {
   name: string;
   type: string;
@@ -93,8 +104,43 @@ export function createSecret(body: {
   injectEnv?: string;
   allowedCommands?: string[];
   backend?: "keychain" | "local";
+  details?: HandleDetails;
 }) {
-  return apiJson("/api/secrets", { method: "POST", body });
+  return apiJson<CreatedSecret>("/api/secrets", { method: "POST", body });
+}
+
+export interface OnePasswordField {
+  status: string;
+  existingHandle?: string;
+  name: string;
+  type: string;
+  itemTitle: string;
+  fieldLabel: string;
+  suggestedEnv?: string;
+  companionFields?: OnePasswordField[];
+}
+
+export interface OnePasswordPreview {
+  vault: string;
+  newCount?: number;
+  existingCount?: number;
+  candidates: OnePasswordField[];
+}
+
+export interface OnePasswordImportResult {
+  vault: string;
+  importedCount: number;
+  newCount: number;
+  existingCount: number;
+  imported: Array<{ status: string; handle: string; name: string; type: string; fieldLabel: string; suggestedEnv?: string; policy: { injectEnv?: string; allowedCommands: string[] } }>;
+}
+
+export function previewOnePasswordItem(body: { vault: string; item: string }) {
+  return apiJson<OnePasswordPreview>("/api/onepassword/preview", { method: "POST", body });
+}
+
+export function importOnePasswordItem(body: { vault: string; item: string; allowedCommands: string[] }) {
+  return apiJson<OnePasswordImportResult>("/api/onepassword/import", { method: "POST", body: { ...body, includeCompanions: true } });
 }
 
 export function saveApprovalSettings(body: { mode: ApprovalMode; durationMs: number }) {

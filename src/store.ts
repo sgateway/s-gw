@@ -71,6 +71,7 @@ import type {
   HandleSummary,
   RequestRecord,
   RequestState,
+  SecretDetails,
   SecretPolicy,
   SecretRecord,
   SecretSeverity,
@@ -148,6 +149,7 @@ export interface AddSecretInput {
   value: string;
   source?: string;
   policy?: Partial<SecretPolicy>;
+  details?: SecretDetails;
 }
 
 export interface AddOnePasswordReferenceInput {
@@ -387,6 +389,7 @@ export class SecretStore {
         existing.confidence = input.confidence ?? existing.confidence;
         existing.source = input.source || existing.source;
         existing.policy = normalizePolicy(input.policy, existing.policy);
+        if (input.details) existing.details = input.details;
         store.audit.push(audit("secret.matched", `Existing handle reused for ${existing.name}.`, existing.handle));
         return existing;
       }
@@ -405,7 +408,8 @@ export class SecretStore {
         source: input.source,
         fingerprint,
         encrypted: encryptSecret(input.value),
-        policy: normalizePolicy(input.policy)
+        policy: normalizePolicy(input.policy),
+        ...(input.details ? { details: input.details } : {})
       };
 
       store.secrets.push(record);
@@ -445,6 +449,7 @@ export class SecretStore {
         existing.source = input.source || existing.source || credentialStoreProvider();
         existing.encrypted = encryptedRef;
         existing.policy = normalizePolicy(input.policy, existing.policy);
+        if (input.details) existing.details = input.details;
         delete existing.cache;
         store.audit.push(audit("secret.matched", `Existing handle moved to OS credential store for ${existing.name}.`, existing.handle));
         return existing;
@@ -464,7 +469,8 @@ export class SecretStore {
         source: input.source || credentialStoreProvider(),
         fingerprint,
         encrypted: encryptedRef,
-        policy: normalizePolicy(input.policy)
+        policy: normalizePolicy(input.policy),
+        ...(input.details ? { details: input.details } : {})
       };
 
       store.secrets.push(record);
@@ -5087,7 +5093,8 @@ function summarizeSecret(secret: SecretRecord): HandleSummary {
     updatedAt: secret.updatedAt,
     source: secret.source,
     fingerprint: secret.fingerprint,
-    policy: secret.policy
+    policy: secret.policy,
+    ...(secret.details ? { details: secret.details } : {})
   };
 }
 

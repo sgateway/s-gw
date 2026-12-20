@@ -53,6 +53,22 @@ import { EventFlowDiagram, describeEventFlow, isAgentActivityEvent } from "@/com
 import { UsageFlowSankey } from "@/components/UsageFlowSankey";
 import { CredentialUsageView } from "@/components/CredentialUsageView";
 import { MultiSelectField, type MultiSelectOption } from "@/components/MultiSelectField";
+import { OnePasswordLink, SavedSummary, TemplateForm, TemplatePicker, type SavedCredential } from "@/components/AddCredentialSteps";
+import {
+  addField,
+  agentHint,
+  buildSavePlan,
+  draftFromPaste,
+  draftFromTemplate,
+  draftProblems,
+  isSecretKind,
+  moveField,
+  removeField,
+  updateField,
+  withLink,
+  type CredentialDraft,
+  type TemplateId
+} from "@/lib/credential-templates";
 import { useElementSize } from "@/hooks/use-element-size";
 import { useReducedMotion } from "@/hooks/use-reduced-motion";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
@@ -693,7 +709,7 @@ function ConsoleTopbar({
           <span className="sr-only sm:not-sr-only">Approve Queue</span>
           <ApprovalQueueBadge state={state} stale={Boolean(ctx.error)} />
         </Button>
-        <AddCredentialDialog navigationKey={view} navigationGeneration={navigationGeneration} onDone={() => void ctx.refresh()} />
+        <AddCredentialDialog state={state} navigationKey={view} navigationGeneration={navigationGeneration} onDone={() => void ctx.refresh()} />
         <Button variant="outline" size="icon" onClick={() => void ctx.refresh()}>
           {ctx.loading ? <Loader2 className="h-4 w-4 animate-spin" /> : <RefreshCw className="h-4 w-4" />}
         </Button>
@@ -755,7 +771,7 @@ function NativeWindowActions({
           <span className="hidden md:inline">Reset layout</span>
         </Button>
       ) : null}
-      <AddCredentialDialog compact navigationKey={view} navigationGeneration={navigationGeneration} triggerClassName="sgw-native-action-button sgw-native-action-add" onDone={() => void ctx.refresh()} />
+      <AddCredentialDialog compact navigationKey={view} navigationGeneration={navigationGeneration} triggerClassName="sgw-native-action-button sgw-native-action-add" onDone={() => void ctx.refresh()} state={state} />
       <Button variant="outline" size="icon" onClick={() => void ctx.refresh()} className="sgw-native-action-button">
         {ctx.loading ? <Loader2 className="h-4 w-4 animate-spin" /> : <RefreshCw className="h-4 w-4" />}
         <span className="sr-only">Refresh</span>
@@ -3963,20 +3979,30 @@ function CredentialSheet({
   );
 }
 
+type AddCredentialStep = "pick" | "template" | "advanced" | "onepassword" | "saved";
+
 function AddCredentialDialog({
   onDone,
   navigationKey,
   navigationGeneration,
   compact = false,
-  triggerClassName
+  triggerClassName,
+  state
 }: {
   onDone: () => void;
   navigationKey: ViewId;
   navigationGeneration: React.RefObject<number>;
   compact?: boolean;
   triggerClassName?: string;
+  state?: ConsoleState | null;
 }) {
   const [open, setOpen] = React.useState(false);
+  const [step, setStep] = React.useState<AddCredentialStep>("pick");
+  const [draft, setDraft] = React.useState<CredentialDraft>(() => draftFromTemplate("custom"));
+  const [saved, setSaved] = React.useState<SavedCredential | null>(null);
+  const [ruleFor, setRuleFor] = React.useState<SavedCredential | null>(null);
+  const pendingFocus = React.useRef<string | null>(null);
+  const templateTitleRef = React.useRef<HTMLInputElement>(null);
   const [name, setName] = React.useState("");
   const [type, setType] = React.useState("api-token");
   const [provider, setProvider] = React.useState("");
@@ -4008,6 +4034,7 @@ function AddCredentialDialog({
   const deferredSuccess = React.useRef(false);
   const dialogRef = React.useRef<HTMLDivElement>(null);
   const createButtonRef = React.useRef<HTMLButtonElement>(null);
+  const saveButtonRef = React.useRef<HTMLButtonElement>(null);
   const discardButtonRef = React.useRef<HTMLButtonElement>(null);
   const nameRef = React.useRef<HTMLInputElement>(null);
   const valueRef = React.useRef<HTMLTextAreaElement>(null);
@@ -4069,6 +4096,10 @@ function AddCredentialDialog({
       setConfirmDiscard(false);
       setCreateError(null);
       setKeptAttempt(null);
+      if (step === "saved" || step === "onepassword") {
+        setStep("pick");
+        setSaved(null);
+      }
       if (deferredSuccess.current) {
         deferredSuccess.current = false;
         toast.success("Credential handle created");
@@ -4081,6 +4112,64 @@ function AddCredentialDialog({
     clearCheck();
     setField(nextValue);
   }
+
+  function changeDraft(update: (current: CredentialDraft) => CredentialDraft) {
+    draftRevision.current += 1;
+    clearCheck();
+    setDraft(update);
+  }
+
+  function goTo(nextStep: AddCredentialStep, focus: string | null) {
+    pendingFocus.current = focus;
+    setStep(nextStep);
+  }
+
+  function pickTemplate(id: TemplateId) {
+    const next = draftFromTemplate(id);
+    changeDraft(() => next);
+    const firstEmpty = next.fields.find((field) => !field.optional && !field.value);
+    goTo("template", id === "custom" || !firstEmpty ? "title" : `field:${firstEmpty.id}`);
+  }
+
+  function pasteCredential(text: string) {
+    const { draft: next } = draftFromPaste(text);
+    changeDraft(() => next);
+    goTo("template", "title");
+  }
+
+  // Carries the template draft into the single-value form, which keeps one secret and one command.
+  function openClassic() {
+    if (step === "template") {
+      const first = draft.fields.find((field) => isSecretKind(field.kind) && field.value) ?? draft.fields.find((field) => isSecretKind(field.kind));
+      draftRevision.current += 1;
+      clearCheck();
+      setName(draft.title);
+      setProvider(draft.provider);
+      setValue(first?.value ?? "");
+      setInjectEnv(first?.env ?? "");
+      setAllowedCommand(draft.commands[0] ?? "");
+      const classicTypes = ["api-token", "private-key", "password", "credential", "access-key"];
+      const nextType = first?.handleType === "ssh-key" ? "private-key" : first?.handleType;
+      setType(nextType && classicTypes.includes(nextType) ? nextType : "api-token");
+    }
+    goTo("advanced", "name");
+  }
+
+  React.useEffect(() => {
+    if (!open) return;
+    const target = pendingFocus.current;
+    if (!target) return;
+    pendingFocus.current = null;
+    const dialog = dialogRef.current;
+    if (!dialog) return;
+    let element: HTMLElement | null = null;
+    if (target === "name") element = nameRef.current;
+    else if (target === "title") element = templateTitleRef.current;
+    else if (target === "paste") element = dialog.querySelector<HTMLElement>("[data-add-credential-paste]");
+    else if (target.startsWith("field:")) element = dialog.querySelector<HTMLElement>(`[data-field-value="${target.slice(6)}"]`);
+    else element = dialog.querySelector<HTMLElement>(`[data-focus-target="${target}"]`);
+    element?.focus();
+  }, [step, open, draft.fields.length]);
 
   async function checkSavedCredential() {
     const attempt = failedAttempt.current;
@@ -4107,6 +4196,13 @@ function AddCredentialDialog({
     discarded.current = true;
     draftRevision.current += 1;
     clearCheck();
+    if (step === "template") {
+      setDraft(draftFromTemplate("custom"));
+      setCreateError(null);
+      setKeptAttempt(null);
+      setStep("pick");
+      return;
+    }
     setName("");
     setType("api-token");
     setProvider("");
@@ -4118,11 +4214,63 @@ function AddCredentialDialog({
   }
 
   async function submitCredential() {
+    if (!name || !value) return;
+    await attemptSave(name, async () => {
+      await createSecret({
+        name,
+        type,
+        provider: provider || undefined,
+        injectEnv: injectEnv || undefined,
+        allowedCommands: allowedCommand ? [allowedCommand] : [],
+        value,
+        backend: "keychain"
+      });
+    }, () => {
+      changeOpen(false);
+      setName("");
+      setValue("");
+    });
+  }
+
+  async function submitTemplate() {
+    const plan = buildSavePlan(draft);
+    if (!plan.length || draftProblems(draft).length) return;
+    const submitted = draft;
+    const out: { result: SavedCredential | null } = { result: null };
+    await attemptSave(plan[0]!.payload.name, async () => {
+      const handles: SavedCredential["handles"] = [];
+      let primary: string | undefined;
+      let backend: string | undefined;
+      // Sequential on purpose: later fields link back to the first handle, and a retry
+      // reuses handles already saved because the store matches on the value.
+      for (const item of plan) {
+        const created = await createSecret(withLink(item.payload, primary));
+        primary ??= created.handle;
+        backend ??= created.backend;
+        handles.push({ handle: created.handle, name: created.name, label: item.label, env: item.payload.injectEnv });
+      }
+      out.result = {
+        title: submitted.title.trim(),
+        templateId: submitted.templateId,
+        backendLabel: credentialBackendLabel(backend || "keychain"),
+        handles,
+        commands: plan[0]!.payload.allowedCommands,
+        expiresAt: submitted.expiresAt || undefined
+      };
+    }, () => {
+      if (!out.result) return;
+      setSaved(out.result);
+      setDraft(draftFromTemplate("custom"));
+      setStep("saved");
+    });
+  }
+
+  async function attemptSave(checkName: string, save: () => Promise<void>, onCurrentSuccess: () => void) {
     const submittedOpening = opening.current;
-    if (!submittedOpening || pending.current || !name || !value) return;
+    if (!submittedOpening || pending.current) return;
 
     const submittedRevision = draftRevision.current;
-    const submittedName = name;
+    const submittedName = checkName;
     const submittedLocation = window.location.href;
     const submittedAttempt = ++attemptNumber.current;
     clearCheck();
@@ -4134,20 +4282,10 @@ function AddCredentialDialog({
     setCreateError(null);
     setKeptAttempt(null);
     try {
-      await createSecret({
-        name,
-        type,
-        provider: provider || undefined,
-        injectEnv: injectEnv || undefined,
-        allowedCommands: allowedCommand ? [allowedCommand] : [],
-        value,
-        backend: "keychain"
-      });
+      await save();
       if (opening.current === submittedOpening && draftRevision.current === submittedRevision &&
           navigationGeneration.current === submittedNavigation && window.location.href === submittedLocation && dialogRef.current) {
-        changeOpen(false);
-        setName("");
-        setValue("");
+        onCurrentSuccess();
       } else if (opening.current && dialogRef.current) {
         setKeptAttempt(submittedAttempt);
       }
@@ -4182,6 +4320,11 @@ function AddCredentialDialog({
     // Disabling Create can leave focus on the body until the dialog's focus trap runs.
     const active = document.activeElement;
     if (active === dialog || active === document.body) {
+      if (step === "template") {
+        if (!saveButtonRef.current?.disabled) saveButtonRef.current?.focus();
+        else templateTitleRef.current?.focus();
+        return;
+      }
       if (!createButtonRef.current?.disabled) createButtonRef.current?.focus();
       else if (!name) nameRef.current?.focus();
       else if (!value) valueRef.current?.focus();
@@ -4201,7 +4344,7 @@ function AddCredentialDialog({
       </DialogTrigger>
       <DialogContent
         ref={dialogRef}
-        className="flex max-h-[calc(100%-2rem)] flex-col gap-0 overflow-hidden p-0"
+        className={cn("flex max-h-[calc(100%-2rem)] flex-col gap-0 overflow-hidden p-0", step !== "advanced" && "sm:max-w-md")}
         // Radix can hand Escape to this dialog while the discard confirmation is open; close only the confirmation
         onEscapeKeyDown={(event) => {
           if (!confirmDiscard) return;
@@ -4234,6 +4377,80 @@ function AddCredentialDialog({
               </> : null}
             </div>
           ) : null}
+          {step === "pick" ? (
+            <TemplatePicker
+              onPick={pickTemplate}
+              onPaste={pasteCredential}
+              onLinkOnePassword={() => goTo("onepassword", "onepassword-item")}
+              onClassic={openClassic}
+            />
+          ) : null}
+          {step === "onepassword" ? (
+            <OnePasswordLink
+              allowedCommands={[]}
+              onBack={() => goTo("pick", "paste")}
+              onLinked={(result, item) => {
+                onDone();
+                if (!result.imported.length) {
+                  toast.error("No secret fields were linked from that item.");
+                  return;
+                }
+                setSaved({
+                  title: item,
+                  templateId: "onepassword",
+                  backendLabel: "1Password",
+                  handles: result.imported.map((entry) => ({ handle: entry.handle, name: entry.name, label: entry.fieldLabel, env: entry.policy.injectEnv })),
+                  commands: result.imported[0]?.policy.allowedCommands ?? []
+                });
+                setStep("saved");
+              }}
+            />
+          ) : null}
+          {step === "saved" && saved ? (
+            <SavedSummary
+              saved={saved}
+              approval={approvalBehaviour(state)}
+              hint={agentHint(saved.title, saved.commands)}
+              onAddAnother={() => {
+                setSaved(null);
+                goTo("pick", "paste");
+              }}
+              onSetRule={state ? () => {
+                setRuleFor(saved);
+                changeOpen(false);
+              } : undefined}
+            />
+          ) : null}
+          {step === "template" ? (
+            <>
+              <TemplateForm
+                draft={draft}
+                problems={draftProblems(draft)}
+                titleRef={templateTitleRef}
+                onDraft={(patch) => changeDraft((current) => ({ ...current, ...patch }))}
+                onAddField={(kind) => {
+                  const next = addField(draft, kind);
+                  changeDraft(() => next);
+                  pendingFocus.current = `field:${next.fields[next.fields.length - 1]!.id}`;
+                }}
+                onRemoveField={(id) => changeDraft((current) => removeField(current, id))}
+                onMoveField={(id, delta) => changeDraft((current) => moveField(current, id, delta))}
+                onFieldChange={(id, patch) => changeDraft((current) => updateField(current, id, patch))}
+                onClassic={openClassic}
+              />
+              {unconfirmed ? <p aria-hidden="true" className="text-sm">Retrying may repeat or change the earlier effect.</p> : null}
+              <DialogFooter>
+                <Button ref={saveButtonRef} data-add-credential-save aria-describedby={unconfirmed ? warningId : undefined} disabled={busy || draftProblems(draft).length > 0} onClick={() => void submitTemplate()}>
+                  {busy ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : null}
+                  {createError ? "Retry save" : "Save credential"}
+                </Button>
+                <Button ref={discardButtonRef} type="button" variant="outline" data-add-credential-discard onClick={() => { discarded.current = false; setConfirmDiscard(true); }}>Discard draft</Button>
+                <Button type="button" variant="outline" data-add-credential-back onClick={() => goTo("pick", "paste")}>Back</Button>
+              </DialogFooter>
+            </>
+          ) : null}
+          {step === "advanced" ? (
+            <>
           <div className="grid gap-3">
             <div className="grid gap-1">
               <label htmlFor={nameId}>Handle name (required)</label>
@@ -4273,8 +4490,11 @@ function AddCredentialDialog({
               {busy ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : null}
               {createError ? "Retry Create" : "Create handle"}
             </Button>
-            {name || value || provider || injectEnv || allowedCommand || type !== "api-token" ? <Button ref={discardButtonRef} type="button" variant="outline" onClick={() => { discarded.current = false; setConfirmDiscard(true); }}>Discard draft</Button> : null}
+            {name || value || provider || injectEnv || allowedCommand || type !== "api-token" ? <Button ref={discardButtonRef} type="button" variant="outline" data-add-credential-discard onClick={() => { discarded.current = false; setConfirmDiscard(true); }}>Discard draft</Button> : null}
+            <Button type="button" variant="outline" data-add-credential-back onClick={() => goTo("pick", "paste")}>Back</Button>
           </DialogFooter>
+            </>
+          ) : null}
         </div>
       </DialogContent>
       <AlertDialog open={confirmDiscard} onOpenChange={setConfirmDiscard}>
@@ -4284,8 +4504,9 @@ function AddCredentialDialog({
           onCloseAutoFocus={(event) => {
             if (!opening.current) return;
             event.preventDefault();
-            if (discarded.current) nameRef.current?.focus();
-            else discardButtonRef.current?.focus();
+            if (!discarded.current) discardButtonRef.current?.focus();
+            else if (step === "advanced") nameRef.current?.focus();
+            else (dialogRef.current?.querySelector<HTMLElement>("[data-add-credential-paste]"))?.focus();
           }}
         >
           <AlertDialogHeader>
@@ -4298,8 +4519,28 @@ function AddCredentialDialog({
           </AlertDialogFooter>
         </AlertDialogContent>
       </AlertDialog>
+      {state && ruleFor ? (
+        <PolicyEditorDialog
+          open
+          state={state}
+          initial={{
+            name: `${ruleFor.title} approval`,
+            decision: "ask",
+            handles: ruleFor.handles.map((item) => item.handle),
+            commands: ruleFor.commands
+          }}
+          onOpenChange={(nextOpen) => { if (!nextOpen) setRuleFor(null); }}
+          onDone={onDone}
+        />
+      ) : null}
     </Dialog>
   );
+}
+
+function approvalBehaviour(state?: ConsoleState | null): string {
+  const mode = state?.approvalSettings?.mode;
+  if (!mode || mode === "per-transaction") return "Ask each time";
+  return `Ask first, then ${approvalModePresentation[mode].label.toLowerCase()}`;
 }
 
 const policySecretTypeOptions: MultiSelectOption[] = [
@@ -4470,13 +4711,15 @@ function PolicyEditorDialog({
   onOpenChange,
   onDone,
   state,
-  rule
+  rule,
+  initial
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   onDone: () => void;
   state: ConsoleState;
   rule?: ApprovalPolicyRuleRecord | null;
+  initial?: Partial<PolicyFormState>;
 }) {
   const [form, setForm] = React.useState<PolicyFormState>(emptyPolicyForm);
   const [advanced, setAdvanced] = React.useState(false);
@@ -4496,7 +4739,7 @@ function PolicyEditorDialog({
 
   React.useEffect(() => {
     if (!open) return;
-    setForm(rule ? policyFormFromRule(rule) : emptyPolicyForm());
+    setForm(rule ? policyFormFromRule(rule) : { ...emptyPolicyForm(), ...initial });
     setAdvanced(Boolean(rule));
     setConfirmAnyCommandConversion(false);
   }, [open, rule]);
