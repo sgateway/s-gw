@@ -32,7 +32,6 @@ import {
   type GuardProblem,
   ISSUE_REPORT_STATUSES,
   osFamily,
-  sameReportTitle,
   sanitizeIssueReport,
   type IssueReport,
   type IssueReportInput,
@@ -1582,7 +1581,8 @@ export class SecretStore {
       const repeat = reports.find((item) => (item.status === "open" || item.status === "opened")
         && item.agentName === agent.name
         && recent(item)
-        && (sameReportTitle(item.title, sanitized.report.title) || issueContentKey(item) === contentKey));
+        // same content only: a different report under the same title keeps its own body
+        && issueContentKey(item) === contentKey);
 
       if (repeat) {
         repeat.repeatCount += 1;

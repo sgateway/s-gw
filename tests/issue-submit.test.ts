@@ -104,6 +104,19 @@ describe("GitHub submission link", () => {
     expect(submission.body).toContain(`\`\`\`\n\n${TRIMMED_NOTE}`);
   });
 
+  it.each([
+    ["650 emoji", "\u{1F431}".repeat(650)],
+    ["mixed languages", "Die Freigabe kam nie an. \u627f\u8a8d\u304c\u5c4a\u304d\u307e\u305b\u3093\u3002 \u{1F431}\u{1F431} ".repeat(30)]
+  ])("trims %s on code point boundaries near the limit", async (_name, text) => {
+    const field = text.slice(0, 1990).replace(/[\ud800-\udbff]$/, "");
+    const report = issue({ whatHappened: field, stepsToReproduce: field, expected: field.slice(0, 990).replace(/[\ud800-\udbff]$/, ""), actual: "Nothing happens." });
+    const submission = await buildIssueSubmission(report, checked);
+    expect(submission.url.length).toBeLessThanOrEqual(MAX_SUBMIT_URL_LENGTH);
+    expect(new URL(submission.url).searchParams.get("body")).toBe(submission.body);
+    expect(submission.body).not.toMatch(/[\ud800-\udbff](?![\udc00-\udfff])/);
+    expect(submission.trimmed).toBe(true);
+  });
+
   it("refuses when the stored record no longer passes the privacy guard", async () => {
     const token = joined("gh", "p_", "abcdefghijklmnopqrstuvwxyz0123456789ABCD");
     const problems = await refusal(issue({ actual: `It printed ${token}` }));
@@ -119,10 +132,15 @@ describe("GitHub submission link", () => {
     await expect(buildIssueSubmission(issue())).rejects.toThrow(/Unlock s-gw first/);
   });
 
+  it("refuses a stored credential inside a longer word at submit time", async () => {
+    await expect(buildIssueSubmission(issue({ tried: "Used build-qzx7kpw-final by hand." }), { isStoredSecret: (word: string) => word === "qzx7kpw" }))
+      .rejects.toThrow(/placeholders \(stored credential\)/);
+  });
+
   it("refuses a stored credential value at submit time", async () => {
     const value = "storedvaluewithoutanyshape";
     await expect(buildIssueSubmission(issue({ tried: `Set it to ${value} by hand.` }), { isStoredSecret: (word: string) => word === value }))
-      .rejects.toThrow(/matches a credential stored in s-gw/);
+      .rejects.toThrow(/placeholders \(stored credential\)/);
   });
 
   it("does not trip on text that is already sanitized", async () => {

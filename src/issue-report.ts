@@ -140,6 +140,13 @@ export async function sanitizeIssueReport(input: IssueReportInput, options: Sani
     if (raw[field]) raw[field] = replaceHandles(raw[field]!, replaced);
   }
 
+  // Stored credential values are masked wherever they appear, before any other check sees them.
+  if (options.isStoredSecret) {
+    for (const field of TEXT_FIELDS) {
+      if (raw[field]) raw[field] = maskStoredSecrets(raw[field]!, options.isStoredSecret, replaced);
+    }
+  }
+
   for (const field of TEXT_FIELDS) {
     if (raw[field]) problems.push(...await fieldProblems(field, raw[field]!, options, { lengthCap: FIELD_LIMITS[field] }));
   }
@@ -149,6 +156,10 @@ export async function sanitizeIssueReport(input: IssueReportInput, options: Sani
   const together = TEXT_FIELDS.map((field) => raw[field] || "").join("");
   for (const problem of await valueProblems("all", together, options, { caseChecks: false })) {
     if (!problems.some((item) => item.code === problem.code)) problems.push(problem);
+  }
+  // anything still matching here is split across fields, so it cannot be masked in place
+  if (options.isStoredSecret && storedSecretSpans(together, options.isStoredSecret).length) {
+    problems.push(storedProblem("all"));
   }
 
   if (problems.length) throw new IssueReportRejected(problems);
@@ -186,6 +197,8 @@ export function normalizeText(value: string): string {
   return value
     .normalize("NFKC")
     .replace(INVISIBLE, "")
+    // a lone surrogate cannot be encoded into a link later
+    .replace(/[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/g, "")
     .replace(/\r\n?/g, "\n")
     // control characters make a report hard to review; keep tabs and newlines
     .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, "")
@@ -234,10 +247,6 @@ async function valueProblems(field: string, text: string, options: SanitizeOptio
     }
   }
 
-  if (options.isStoredSecret && containsStoredSecret(text, options.isStoredSecret)) {
-    problems.push({ field, code: "stored_secret", message: `${fieldLabel(field)} contains a value that matches a credential stored in s-gw. Remove it.` });
-  }
-
   if (!secretKinds.length) {
     const blob = opaqueBlobKind(text, blobOptions.caseChecks);
     if (blob) {
@@ -260,19 +269,59 @@ async function secretShapes(text: string): Promise<string[]> {
   return labels;
 }
 
-function containsStoredSecret(text: string, isStoredSecret: (value: string) => boolean): boolean {
-  const words = text.split(/[\s"'`<>()[\]{},;]+/);
-  for (const word of words) {
-    if (word.length < 8) continue;
-    if (isStoredSecret(word)) return true;
-    // a value glued to a label, as in KEY=value or token:value
-    const tail = word.replace(/^[^=:]*[=:]/, "");
-    if (tail !== word && tail.length >= 8 && isStoredSecret(tail)) return true;
-    // a value with trailing punctuation from the sentence
-    const trimmed = word.replace(/[.,!?:]+$/, "");
-    if (trimmed !== word && trimmed.length >= 8 && isStoredSecret(trimmed)) return true;
+function storedProblem(field: string): GuardProblem {
+  return { field, code: "stored_secret", message: `${fieldLabel(field)} contains a value that matches a credential stored in s-gw. Remove it.` };
+}
+
+// Rule 7. Stored values are only known by fingerprint, so every piece of every word is tried:
+// substrings from 6 to 256 characters anywhere in a word (longest first), and whole words of
+// 3 to 5 characters once surrounding punctuation is trimmed. Values with spaces are not found.
+// A false positive only masks text, so the bounds lean toward masking.
+const STORED_MIN_SUBSTRING = 6;
+const STORED_MIN_WORD = 3;
+const STORED_MAX_LENGTH = 256;
+
+function storedSecretSpans(text: string, isStoredSecret: (value: string) => boolean): Array<[number, number]> {
+  const spans: Array<[number, number]> = [];
+  for (const match of text.matchAll(/\S+/g)) {
+    const word = match[0];
+    const at = match.index ?? 0;
+    const lead = word.match(/^[("'`[<{]*/)![0].length;
+    const core = word.slice(lead).replace(/[)"'`\]>}.,;:!?]+$/, "");
+    if (core.length >= STORED_MIN_WORD && core.length < STORED_MIN_SUBSTRING && isStoredSecret(core)) {
+      spans.push([at + lead, at + lead + core.length]);
+      continue;
+    }
+    let i = 0;
+    while (i + STORED_MIN_SUBSTRING <= word.length) {
+      let hit = 0;
+      for (let len = Math.min(STORED_MAX_LENGTH, word.length - i); len >= STORED_MIN_SUBSTRING; len -= 1) {
+        if (isStoredSecret(word.slice(i, i + len))) {
+          hit = len;
+          break;
+        }
+      }
+      if (hit) {
+        spans.push([at + i, at + i + hit]);
+        i += hit;
+      } else {
+        i += 1;
+      }
+    }
   }
-  return false;
+  return spans;
+}
+
+function maskStoredSecrets(text: string, isStoredSecret: (value: string) => boolean, replaced: Set<string>): string {
+  const spans = storedSecretSpans(text, isStoredSecret);
+  if (!spans.length) return text;
+  replaced.add("stored credential");
+  let out = text;
+  for (let k = spans.length - 1; k >= 0; k -= 1) {
+    const [start, end] = spans[k];
+    out = `${out.slice(0, start)}<credential>${out.slice(end)}`;
+  }
+  return out;
 }
 
 // Rule 3. URLs, emails, accounts and absolute paths are masked whole later, so what they carry
@@ -375,7 +424,8 @@ function replaceHandles(text: string, replaced: Set<string>): string {
 
 // Rule 4 shapes. Each one is masked whole, trailing sentence punctuation excluded.
 const PATH_TAIL = String.raw`(?:[^\s<>"'${"`"})\]]*[^\s<>"'${"`"})\].,;:!?])?`;
-const UNIX_PATH = new RegExp(String.raw`(?<![\w.:/\\~<>@-])\/(?=[\w.~-])` + PATH_TAIL, "g");
+// a slash at the start or after a space, quote, bracket or similar opens a path, whatever follows
+const UNIX_PATH = new RegExp(String.raw`(?<=^|[\s"'${"`"}([{<=,;*|])\/(?=[^\s/<>"'${"`"})\]])` + PATH_TAIL, "g");
 const WINDOWS_PATH = new RegExp(String.raw`(?<![\w])[A-Za-z]:[\\/](?![\\/])` + PATH_TAIL, "g");
 const UNC_PATH = new RegExp(String.raw`(?<![\w\\])\\\\[^\s\\<>"'${"`"})\]]+\\` + PATH_TAIL, "g");
 // user@host with or without a domain; the host must start with a letter so pkg@1.2.3 stays
@@ -393,8 +443,8 @@ function replacePrivateDetails(text: string, replaced: Set<string>, options: San
 
   out = out.replace(/\b([a-z][a-z0-9+.-]{1,15}):\/\/(?!<url>)((?:[^\s<>"'`)\]]*[^\s<>"'`)\].,;:!?])?)/gi, (match: string, scheme: string, body: string) => {
     const kept = allowedUrl(scheme, body);
-    if (kept === match) return match;
-    replaced.add("url");
+    // lowercasing an allowlisted link is not a placeholder
+    if (kept.includes("<")) replaced.add("url");
     return kept;
   });
   swap(/(^|[^\w:/\\])\/\/[^\s/<>"'`)\]]+(?:\/[^\s<>"'`)\]]*[^\s<>"'`)\].,;:!?])?/g, "url", (_match, lead) => `${lead}<url>`);
@@ -417,8 +467,7 @@ function replacePrivateDetails(text: string, replaced: Set<string>, options: San
     /(?<![\w.@/-])((?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+([a-z]{2,63}))(:\d{1,5})?((?:[/?#](?:[^\s<>"'`)\]]*[^\s<>"'`)\].,;:!?])?)?)(?![\w-]|\.[a-z0-9])/gi,
     (match: string, host: string, tld: string, port: string | undefined, tail: string) => {
       const kept = allowedDottedName(host, tld, port || "", tail || "");
-      if (kept === match) return match;
-      replaced.add("hostname");
+      if (kept === undefined || kept.includes("<")) replaced.add("hostname");
       return kept ?? "<host>";
     }
   );
@@ -435,13 +484,14 @@ function keepEntry(entry: string, rest: string): string {
   return rest === "" || rest === "/" ? `${entry}${rest}` : `${entry}/<path>`;
 }
 
+// Allowlisted links come out lowercase and on https, so the s-gw.com intake accepts them as is.
 function allowedUrl(scheme: string, body: string): string {
   const lower = scheme.toLowerCase();
-  if (lower === "https" && /^github\.com\/sgateway\/s-gw\/issues\/[1-9]\d{0,9}$/i.test(body)) return `https://${body}`;
-  if (lower === "https" || lower === "http") {
-    const entry = body.match(/^(?:s-gw\.com|github\.com\/sgateway\/s-gw)(?![\w.:@-])/i);
-    if (entry) return `${lower}://${keepEntry(entry[0], body.slice(entry[0].length))}`;
-  }
+  if (lower !== "https" && lower !== "http") return `${lower}://<url>`;
+  const issue = body.match(/^github\.com\/sgateway\/s-gw\/issues\/([1-9]\d{0,9})$/i);
+  if (issue) return `https://github.com/sgateway/s-gw/issues/${issue[1]}`;
+  const entry = body.match(/^(?:s-gw\.com|github\.com\/sgateway\/s-gw)(?![\w.:@-])/i);
+  if (entry) return `https://${keepEntry(entry[0].toLowerCase(), body.slice(entry[0].length))}`;
   return `${lower}://<url>`;
 }
 
@@ -451,11 +501,11 @@ function allowedDottedName(host: string, tld: string, port: string, tail: string
   // printer.js could be a host too; it reads as a file name, a known tradeoff (cli.js:10 is a line)
   if (FILE_EXTENSIONS.has(tld.toLowerCase())) return tail ? undefined : `${host}${port}`;
   if (port) return undefined;
-  if (lower === "s-gw.com") return keepEntry(host, tail);
+  if (lower === "s-gw.com") return keepEntry(lower, tail);
   if (lower !== "github.com") return undefined;
   const repo = tail.match(/^\/sgateway\/s-gw(?![\w.-])/i);
   if (!repo) return undefined;
-  return keepEntry(`${host}${repo[0]}`, tail.slice(repo[0].length));
+  return keepEntry(`${lower}${repo[0].toLowerCase()}`, tail.slice(repo[0].length));
 }
 
 function escapeRegExp(value: string): string {
@@ -466,6 +516,7 @@ function escapeRegExp(value: string): string {
 // without the per-field length caps, plus a check that sanitizing again changes nothing.
 export async function outgoingTextProblems(text: string, options: SanitizeOptions = {}): Promise<GuardProblem[]> {
   const problems = await fieldProblems("text", text, options, {});
+  if (options.isStoredSecret && storedSecretSpans(text, options.isStoredSecret).length) problems.push(storedProblem("text"));
   const again = replacePrivateDetails(replaceHandles(text, new Set()), new Set(), options);
   if (again !== text) {
     problems.push({ field: "text", code: "not_clean", message: "The text still contains details that would be replaced with placeholders." });
@@ -505,11 +556,6 @@ export function defaultSanitizeOptions(): Pick<SanitizeOptions, "homeDir" | "use
     username = undefined;
   }
   return { homeDir: os.homedir(), username };
-}
-
-export function sameReportTitle(left: string, right: string): boolean {
-  const norm = (value: string) => value.trim().toLowerCase().replace(/\s+/g, " ");
-  return norm(left) === norm(right);
 }
 
 export function isValidStoredIssueReport(value: unknown): value is IssueReport {

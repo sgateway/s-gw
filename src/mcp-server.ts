@@ -301,7 +301,7 @@ server.registerTool(
   "sgw_report_issue",
   {
     title: "File an s-gw Issue",
-    description: `${ISSUE_REPORT_GUIDANCE} The issue is saved in the local s-gw store and nothing is sent anywhere. Only the user can submit it to the s-gw maintainers, from the s-gw console. Returns the exact sanitized text that was saved, or the reasons it was refused so you can rewrite it.`,
+    description: `${ISSUE_REPORT_GUIDANCE} The issue is saved in the local s-gw store and nothing is sent anywhere. This tool cannot submit it; submitting to the s-gw maintainers is the user's step, from the s-gw console. Returns the exact sanitized text that was saved, or the reasons it was refused so you can rewrite it.`,
     inputSchema: {
       kind: z.enum(["fix", "feature"]).describe("fix for a bug or blocking behaviour, feature for a missing capability"),
       title: z.string().min(1).max(4000).describe("One line summary"),

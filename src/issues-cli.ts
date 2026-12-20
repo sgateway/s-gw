@@ -23,10 +23,10 @@ export const ISSUES_HELP = `  s-gw issues add --kind fix|feature --title TEXT --
   s-gw issues add --input-stdin                      (JSON with kind, title, whatHappened, stepsToReproduce, expected, actual, tried)
   s-gw issues list [--status open|opened|submitted|done|dismissed]
   s-gw issues show ISSUE_ID
-  s-gw issues status ISSUE_ID open|opened|submitted|done|dismissed   (opened and submitted need a person at a terminal)
-  s-gw issues link ISSUE_ID https://github.com/sgateway/s-gw/issues/NUMBER   (needs a person at a terminal)
+  s-gw issues status ISSUE_ID open|opened|submitted|done|dismissed   (opened and submitted ask for a typed confirmation at a terminal)
+  s-gw issues link ISSUE_ID https://github.com/sgateway/s-gw/issues/NUMBER   (asks for a typed confirmation at a terminal)
   s-gw issues export [ISSUE_ID] [--status open|opened|submitted|done|dismissed|all]   (Markdown to review by hand)
-  s-gw issues submit ISSUE_ID                       (needs a person at a terminal; opens the prefilled GitHub draft)
+  s-gw issues submit ISSUE_ID                       (asks for a typed confirmation at a terminal; opens the prefilled GitHub draft)
 `;
 
 export async function handleIssuesCommand(store: SecretStore, args: string[], flags: Flags, deps: IssuesCliDeps): Promise<void> {
@@ -66,15 +66,15 @@ export async function handleIssuesCommand(store: SecretStore, args: string[], fl
     const status = extra || deps.getFlag(flags, "status");
     if (!target || !status) throw new Error(`issues status requires an issue id and one of: ${ISSUE_REPORT_STATUSES.join(", ")}.`);
     const next = parseStatus(status);
-    // claiming it went out is a person's call; done and dismissed are plain housekeeping
-    if (next === "submitted" || next === "opened") await confirmByPerson(target, `mark it ${next}`);
+    // claiming it went out deserves a confirmation; done and dismissed are plain housekeeping
+    if (next === "submitted" || next === "opened") await confirmAtTerminal(target, `mark it ${next}`);
     deps.printJson(await store.setIssueReportStatus(target, next));
     return;
   }
 
   if (sub === "link") {
     if (!target || !extra) throw new Error("issues link requires an issue id and the GitHub issue URL.");
-    await confirmByPerson(target, "link it to a GitHub issue");
+    await confirmAtTerminal(target, "link it to a GitHub issue");
     // only the format is checked; s-gw does not ask GitHub whether the issue exists
     deps.printJson({ ...await store.linkIssueUrl(target, extra), linkVerified: false });
     return;
@@ -82,7 +82,7 @@ export async function handleIssuesCommand(store: SecretStore, args: string[], fl
 
   if (sub === "submit") {
     if (!target) throw new Error("issues submit requires an issue id.");
-    await confirmByPerson(target, "open it as a GitHub draft");
+    await confirmAtTerminal(target, "open it as a GitHub draft");
     await openSubmission(store, target);
     return;
   }
@@ -101,11 +101,12 @@ export async function handleIssuesCommand(store: SecretStore, args: string[], fl
   throw new Error(`Unknown issues command: ${sub}. Run \`s-gw issues help\`.`);
 }
 
-// Status, link and submit change what s-gw claims about an issue, so an agent with shell
-// access must not be able to run them. A person types the issue id at a real terminal.
-async function confirmByPerson(id: string, action: string): Promise<void> {
+// Status, link and submit change what s-gw claims about an issue, so they ask for the issue id
+// at an interactive terminal. This stops accidental runs from scripts and pipes. It is not a
+// boundary against an agent, which can drive a pseudo-terminal.
+async function confirmAtTerminal(id: string, action: string): Promise<void> {
   if (!process.stdin.isTTY || !process.stdout.isTTY) {
-    throw new Error(`Only a person can ${action}. Run this in an interactive terminal, or use the Issues tab in the s-gw console.`);
+    throw new Error(`To ${action}, run this in an interactive terminal and confirm it, or use the Issues tab in the s-gw console. Non-interactive runs are refused so a script cannot do it by accident.`);
   }
   const prompt = createInterface({ input: process.stdin, output: process.stderr });
   try {

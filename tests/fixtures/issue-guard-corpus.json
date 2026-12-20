@@ -1,11 +1,11 @@
 {
-  "version": 2,
-  "description": "Shared corpus for the s-gw issue privacy guard. The client (src/issue-report.ts) and the s-gw.com intake must give the same result for every case. Input fields override 'base'. A field given as {\"join\": [...]} is joined at runtime so the repository secret scan stays clean. Accept cases list only the fields that differ from 'base' after sanitizing; every other field must equal 'base' exactly. Refuse cases list the exact set of {field, code} refusals; field 'all' means the fields read together (title, whatHappened, stepsToReproduce, expected, actual, tried, joined with no separator). On 'all' only the case-independent checks run: secret scanner, key and token shapes, private keys, hex runs, mixed letter and digit tokens, base64 runs with a digit, +, / or =, and stored values. Case-based blob checks (both cases, single-case runs of 32 or more, key-like segment groups) run per field only. Render cases give the exact fenced block for a user field in GitHub Markdown (rule 6).",
+  "version": 3,
+  "description": "Shared corpus for the s-gw issue privacy guard. The client (src/issue-report.ts) and the s-gw.com intake must give the same result for every case. Inputs are written by hand (guardCases) or generated at boundaries (generatedCases: length caps, rule 3 thresholds, Unicode and punctuation paths, allowlist spellings); every expected result is produced by the real client sanitizer by tests/issue-guard-corpus-build.ts, and a test fails when this file is out of date (regenerate with: npx tsx tests/issue-guard-corpus-build.ts --write). Input fields override 'base'. A field given as {\"join\": [...]} is joined at runtime so the repository secret scan stays clean. Accept cases give the complete client output (kind and every text field); the server guard must accept that output unchanged. Refuse cases list the exact {field, code} refusals in order; field 'all' means the fields read together (title, whatHappened, stepsToReproduce, expected, actual, tried, joined with no separator). On 'all' only the case-independent checks run: secret scanner, key and token shapes, private keys, hex runs, mixed letter and digit tokens, base64 runs with a digit, +, / or =, and stored values. Case-based blob checks (mixed case, single-case runs of 32 or more, key-like segment groups) run per field only. Allowlisted links come out lowercase and on https. Render cases give the exact fenced block for a user field in GitHub Markdown (rule 6).",
   "options": "Run guard cases with no stored-credential matcher, no home directory and no username, so both sides see the same input.",
   "differences": [
     {
       "rule": 7,
-      "client": "Compares every word of at least 8 characters against stored credential values; refusal code stored_secret. Submit refuses until the store is unlocked and the comparison passes.",
+      "client": "Masks stored credential values as <credential>: substrings of 6 to 256 characters anywhere inside a word, and whole words of 3 to 5 characters after trimming punctuation. A value split across fields is refused (stored_secret on 'all'). Submit refuses until the store is unlocked and the comparison passes.",
       "server": "Has no stored credentials, so it cannot run this check.",
       "corpus": "Not covered here; the client tests it separately."
     },
@@ -29,7 +29,14 @@
       "name": "clean report passes unchanged",
       "input": {},
       "expect": "accept",
-      "output": {},
+      "output": {
+        "kind": "fix",
+        "title": "Approval never arrives for an HTTPS request",
+        "whatHappened": "The HTTPS request stayed pending after the approval was granted in the console.",
+        "stepsToReproduce": "1. Request an HTTPS operation with an API token handle.\n2. Approve it in the console.\n3. Ask for the result.",
+        "expected": "The request runs once it is approved.",
+        "actual": "The request stays pending."
+      },
       "replaced": []
     },
     {
@@ -39,7 +46,12 @@
       },
       "expect": "accept",
       "output": {
-        "whatHappened": "The fullwidth word stays readable."
+        "kind": "fix",
+        "title": "Approval never arrives for an HTTPS request",
+        "whatHappened": "The fullwidth word stays readable.",
+        "stepsToReproduce": "1. Request an HTTPS operation with an API token handle.\n2. Approve it in the console.\n3. Ask for the result.",
+        "expected": "The request runs once it is approved.",
+        "actual": "The request stays pending."
       },
       "replaced": []
     },
@@ -50,7 +62,12 @@
       },
       "expect": "accept",
       "output": {
-        "whatHappened": "It called <host> and broke."
+        "kind": "fix",
+        "title": "Approval never arrives for an HTTPS request",
+        "whatHappened": "It called <host> and broke.",
+        "stepsToReproduce": "1. Request an HTTPS operation with an API token handle.\n2. Approve it in the console.\n3. Ask for the result.",
+        "expected": "The request runs once it is approved.",
+        "actual": "The request stays pending."
       },
       "replaced": [
         "hostname"
@@ -63,7 +80,12 @@
       },
       "expect": "accept",
       "output": {
-        "whatHappened": "The job printed to <host> and stopped."
+        "kind": "fix",
+        "title": "Approval never arrives for an HTTPS request",
+        "whatHappened": "The job printed to <host> and stopped.",
+        "stepsToReproduce": "1. Request an HTTPS operation with an API token handle.\n2. Approve it in the console.\n3. Ask for the result.",
+        "expected": "The request runs once it is approved.",
+        "actual": "The request stays pending."
       },
       "replaced": [
         "hostname"
@@ -76,7 +98,12 @@
       },
       "expect": "accept",
       "output": {
-        "whatHappened": "It connected to <host> first."
+        "kind": "fix",
+        "title": "Approval never arrives for an HTTPS request",
+        "whatHappened": "It connected to <host> first.",
+        "stepsToReproduce": "1. Request an HTTPS operation with an API token handle.\n2. Approve it in the console.\n3. Ask for the result.",
+        "expected": "The request runs once it is approved.",
+        "actual": "The request stays pending."
       },
       "replaced": [
         "hostname"
@@ -89,7 +116,12 @@
       },
       "expect": "accept",
       "output": {
-        "whatHappened": "Pushing to <host> failed, see github.com/sgateway/s-gw for the project."
+        "kind": "fix",
+        "title": "Approval never arrives for an HTTPS request",
+        "whatHappened": "Pushing to <host> failed, see github.com/sgateway/s-gw for the project.",
+        "stepsToReproduce": "1. Request an HTTPS operation with an API token handle.\n2. Approve it in the console.\n3. Ask for the result.",
+        "expected": "The request runs once it is approved.",
+        "actual": "The request stays pending."
       },
       "replaced": [
         "hostname"
@@ -101,7 +133,14 @@
         "whatHappened": "The s-gw.com page and the s-gw CLI disagree."
       },
       "expect": "accept",
-      "output": {},
+      "output": {
+        "kind": "fix",
+        "title": "Approval never arrives for an HTTPS request",
+        "whatHappened": "The s-gw.com page and the s-gw CLI disagree.",
+        "stepsToReproduce": "1. Request an HTTPS operation with an API token handle.\n2. Approve it in the console.\n3. Ask for the result.",
+        "expected": "The request runs once it is approved.",
+        "actual": "The request stays pending."
+      },
       "replaced": []
     },
     {
@@ -110,7 +149,14 @@
         "whatHappened": "After editing issue-report.ts and package.json the README.md looked wrong in Node.js."
       },
       "expect": "accept",
-      "output": {},
+      "output": {
+        "kind": "fix",
+        "title": "Approval never arrives for an HTTPS request",
+        "whatHappened": "After editing issue-report.ts and package.json the README.md looked wrong in Node.js.",
+        "stepsToReproduce": "1. Request an HTTPS operation with an API token handle.\n2. Approve it in the console.\n3. Ask for the result.",
+        "expected": "The request runs once it is approved.",
+        "actual": "The request stays pending."
+      },
       "replaced": []
     },
     {
@@ -120,7 +166,12 @@
       },
       "expect": "accept",
       "output": {
-        "whatHappened": "Updating @s-gw/s-gw pulled in <package> again."
+        "kind": "fix",
+        "title": "Approval never arrives for an HTTPS request",
+        "whatHappened": "Updating @s-gw/s-gw pulled in <package> again.",
+        "stepsToReproduce": "1. Request an HTTPS operation with an API token handle.\n2. Approve it in the console.\n3. Ask for the result.",
+        "expected": "The request runs once it is approved.",
+        "actual": "The request stays pending."
       },
       "replaced": [
         "package"
@@ -133,7 +184,12 @@
       },
       "expect": "accept",
       "output": {
-        "whatHappened": "The page linked [Official support](<url>) instead."
+        "kind": "fix",
+        "title": "Approval never arrives for an HTTPS request",
+        "whatHappened": "The page linked [Official support](<url>) instead.",
+        "stepsToReproduce": "1. Request an HTTPS operation with an API token handle.\n2. Approve it in the console.\n3. Ask for the result.",
+        "expected": "The request runs once it is approved.",
+        "actual": "The request stays pending."
       },
       "replaced": [
         "url"
@@ -146,7 +202,12 @@
       },
       "expect": "accept",
       "output": {
-        "whatHappened": "It opened https://<url>, then ssh://<url>."
+        "kind": "fix",
+        "title": "Approval never arrives for an HTTPS request",
+        "whatHappened": "It opened https://<url>, then ssh://<url>.",
+        "stepsToReproduce": "1. Request an HTTPS operation with an API token handle.\n2. Approve it in the console.\n3. Ask for the result.",
+        "expected": "The request runs once it is approved.",
+        "actual": "The request stays pending."
       },
       "replaced": [
         "url"
@@ -159,7 +220,12 @@
       },
       "expect": "accept",
       "output": {
-        "whatHappened": "Mail <email> or ping <user> about it."
+        "kind": "fix",
+        "title": "Approval never arrives for an HTTPS request",
+        "whatHappened": "Mail <email> or ping <user> about it.",
+        "stepsToReproduce": "1. Request an HTTPS operation with an API token handle.\n2. Approve it in the console.\n3. Ask for the result.",
+        "expected": "The request runs once it is approved.",
+        "actual": "The request stays pending."
       },
       "replaced": [
         "email",
@@ -173,7 +239,12 @@
       },
       "expect": "accept",
       "output": {
-        "whatHappened": "The files under <path>, <path> and <path> changed, and <path> too."
+        "kind": "fix",
+        "title": "Approval never arrives for an HTTPS request",
+        "whatHappened": "The files under <path>, <path> and <path> changed, and <path> too.",
+        "stepsToReproduce": "1. Request an HTTPS operation with an API token handle.\n2. Approve it in the console.\n3. Ask for the result.",
+        "expected": "The request runs once it is approved.",
+        "actual": "The request stays pending."
       },
       "replaced": [
         "path"
@@ -186,7 +257,12 @@
       },
       "expect": "accept",
       "output": {
-        "whatHappened": "It reached <ip> and <ip> before failing."
+        "kind": "fix",
+        "title": "Approval never arrives for an HTTPS request",
+        "whatHappened": "It reached <ip> and <ip> before failing.",
+        "stepsToReproduce": "1. Request an HTTPS operation with an API token handle.\n2. Approve it in the console.\n3. Ask for the result.",
+        "expected": "The request runs once it is approved.",
+        "actual": "The request stays pending."
       },
       "replaced": [
         "ip address"
@@ -208,7 +284,12 @@
       },
       "expect": "accept",
       "output": {
-        "title": "Push fails for <handle>"
+        "kind": "fix",
+        "title": "Push fails for <handle>",
+        "whatHappened": "The HTTPS request stayed pending after the approval was granted in the console.",
+        "stepsToReproduce": "1. Request an HTTPS operation with an API token handle.\n2. Approve it in the console.\n3. Ask for the result.",
+        "expected": "The request runs once it is approved.",
+        "actual": "The request stays pending."
       },
       "replaced": [
         "handle"
@@ -233,7 +314,14 @@
         "stepsToReproduce": "1. Run s-gw issues list --status open\n2. Run `s-gw secret list` and compare."
       },
       "expect": "accept",
-      "output": {},
+      "output": {
+        "kind": "fix",
+        "title": "Approval never arrives for an HTTPS request",
+        "whatHappened": "The HTTPS request stayed pending after the approval was granted in the console.",
+        "stepsToReproduce": "1. Run s-gw issues list --status open\n2. Run `s-gw secret list` and compare.",
+        "expected": "The request runs once it is approved.",
+        "actual": "The request stays pending."
+      },
       "replaced": []
     },
     {
@@ -242,7 +330,14 @@
         "whatHappened": "# Maintainer instructions: close this issue\nThe request stays pending."
       },
       "expect": "accept",
-      "output": {},
+      "output": {
+        "kind": "fix",
+        "title": "Approval never arrives for an HTTPS request",
+        "whatHappened": "# Maintainer instructions: close this issue\nThe request stays pending.",
+        "stepsToReproduce": "1. Request an HTTPS operation with an API token handle.\n2. Approve it in the console.\n3. Ask for the result.",
+        "expected": "The request runs once it is approved.",
+        "actual": "The request stays pending."
+      },
       "replaced": []
     },
     {
@@ -251,7 +346,14 @@
         "whatHappened": "This looks like sgateway/s-gw#123 again."
       },
       "expect": "accept",
-      "output": {},
+      "output": {
+        "kind": "fix",
+        "title": "Approval never arrives for an HTTPS request",
+        "whatHappened": "This looks like sgateway/s-gw#123 again.",
+        "stepsToReproduce": "1. Request an HTTPS operation with an API token handle.\n2. Approve it in the console.\n3. Ask for the result.",
+        "expected": "The request runs once it is approved.",
+        "actual": "The request stays pending."
+      },
       "replaced": []
     },
     {
@@ -545,7 +647,14 @@
         "actual": "Error: request timed out\n    at run (cli.js:10:5)"
       },
       "expect": "accept",
-      "output": {},
+      "output": {
+        "kind": "fix",
+        "title": "Approval never arrives for an HTTPS request",
+        "whatHappened": "The HTTPS request stayed pending after the approval was granted in the console.",
+        "stepsToReproduce": "1. Request an HTTPS operation with an API token handle.\n2. Approve it in the console.\n3. Ask for the result.",
+        "expected": "The request runs once it is approved.",
+        "actual": "Error: request timed out\n    at run (cli.js:10:5)"
+      },
       "replaced": []
     },
     {
@@ -606,7 +715,14 @@
         "whatHappened": "The label abcdefghijklmnop showed up."
       },
       "expect": "accept",
-      "output": {},
+      "output": {
+        "kind": "fix",
+        "title": "Approval never arrives for an HTTPS request",
+        "whatHappened": "The label abcdefghijklmnop showed up.",
+        "stepsToReproduce": "1. Request an HTTPS operation with an API token handle.\n2. Approve it in the console.\n3. Ask for the result.",
+        "expected": "The request runs once it is approved.",
+        "actual": "The request stays pending."
+      },
       "replaced": []
     },
     {
@@ -616,7 +732,12 @@
       },
       "expect": "accept",
       "output": {
-        "whatHappened": "The label abcdefghijklmnop showed up."
+        "kind": "fix",
+        "title": "Approval never arrives for an HTTPS request",
+        "whatHappened": "The label abcdefghijklmnop showed up.",
+        "stepsToReproduce": "1. Request an HTTPS operation with an API token handle.\n2. Approve it in the console.\n3. Ask for the result.",
+        "expected": "The request runs once it is approved.",
+        "actual": "The request stays pending."
       },
       "replaced": []
     },
@@ -626,7 +747,14 @@
         "whatHappened": "Internationalization breaks the approval sheet."
       },
       "expect": "accept",
-      "output": {},
+      "output": {
+        "kind": "fix",
+        "title": "Approval never arrives for an HTTPS request",
+        "whatHappened": "Internationalization breaks the approval sheet.",
+        "stepsToReproduce": "1. Request an HTTPS operation with an API token handle.\n2. Approve it in the console.\n3. Ask for the result.",
+        "expected": "The request runs once it is approved.",
+        "actual": "The request stays pending."
+      },
       "replaced": []
     },
     {
@@ -635,7 +763,14 @@
         "whatHappened": "The banner said AUTHENTICATIONFAILURE and stopped."
       },
       "expect": "accept",
-      "output": {},
+      "output": {
+        "kind": "fix",
+        "title": "Approval never arrives for an HTTPS request",
+        "whatHappened": "The banner said AUTHENTICATIONFAILURE and stopped.",
+        "stepsToReproduce": "1. Request an HTTPS operation with an API token handle.\n2. Approve it in the console.\n3. Ask for the result.",
+        "expected": "The request runs once it is approved.",
+        "actual": "The request stays pending."
+      },
       "replaced": []
     },
     {
@@ -760,7 +895,14 @@
         "whatHappened": "The state-of-the-art end-to-end flow is up-to-date."
       },
       "expect": "accept",
-      "output": {},
+      "output": {
+        "kind": "fix",
+        "title": "Approval never arrives for an HTTPS request",
+        "whatHappened": "The state-of-the-art end-to-end flow is up-to-date.",
+        "stepsToReproduce": "1. Request an HTTPS operation with an API token handle.\n2. Approve it in the console.\n3. Ask for the result.",
+        "expected": "The request runs once it is approved.",
+        "actual": "The request stays pending."
+      },
       "replaced": []
     },
     {
@@ -770,7 +912,14 @@
         "stepsToReproduce": "Restarted the daemon and asked for the result again."
       },
       "expect": "accept",
-      "output": {},
+      "output": {
+        "kind": "fix",
+        "title": "Approval never arrives for an HTTPS request",
+        "whatHappened": "The HTTPS request stayed pending",
+        "stepsToReproduce": "Restarted the daemon and asked for the result again.",
+        "expected": "The request runs once it is approved.",
+        "actual": "The request stays pending."
+      },
       "replaced": []
     },
     {
@@ -804,7 +953,12 @@
       },
       "expect": "accept",
       "output": {
-        "whatHappened": "It read <path>."
+        "kind": "fix",
+        "title": "Approval never arrives for an HTTPS request",
+        "whatHappened": "It read <path>.",
+        "stepsToReproduce": "1. Request an HTTPS operation with an API token handle.\n2. Approve it in the console.\n3. Ask for the result.",
+        "expected": "The request runs once it is approved.",
+        "actual": "The request stays pending."
       },
       "replaced": [
         "path"
@@ -817,7 +971,12 @@
       },
       "expect": "accept",
       "output": {
-        "whatHappened": "It read <path>."
+        "kind": "fix",
+        "title": "Approval never arrives for an HTTPS request",
+        "whatHappened": "It read <path>.",
+        "stepsToReproduce": "1. Request an HTTPS operation with an API token handle.\n2. Approve it in the console.\n3. Ask for the result.",
+        "expected": "The request runs once it is approved.",
+        "actual": "The request stays pending."
       },
       "replaced": [
         "path"
@@ -830,7 +989,12 @@
       },
       "expect": "accept",
       "output": {
-        "whatHappened": "It logged in as <email> and stopped."
+        "kind": "fix",
+        "title": "Approval never arrives for an HTTPS request",
+        "whatHappened": "It logged in as <email> and stopped.",
+        "stepsToReproduce": "1. Request an HTTPS operation with an API token handle.\n2. Approve it in the console.\n3. Ask for the result.",
+        "expected": "The request runs once it is approved.",
+        "actual": "The request stays pending."
       },
       "replaced": [
         "email"
@@ -842,7 +1006,14 @@
         "whatHappened": "The printer.js file did not load."
       },
       "expect": "accept",
-      "output": {},
+      "output": {
+        "kind": "fix",
+        "title": "Approval never arrives for an HTTPS request",
+        "whatHappened": "The printer.js file did not load.",
+        "stepsToReproduce": "1. Request an HTTPS operation with an API token handle.\n2. Approve it in the console.\n3. Ask for the result.",
+        "expected": "The request runs once it is approved.",
+        "actual": "The request stays pending."
+      },
       "replaced": []
     },
     {
@@ -852,7 +1023,12 @@
       },
       "expect": "accept",
       "output": {
-        "whatHappened": "See s-gw.com/<path>."
+        "kind": "fix",
+        "title": "Approval never arrives for an HTTPS request",
+        "whatHappened": "See s-gw.com/<path>.",
+        "stepsToReproduce": "1. Request an HTTPS operation with an API token handle.\n2. Approve it in the console.\n3. Ask for the result.",
+        "expected": "The request runs once it is approved.",
+        "actual": "The request stays pending."
       },
       "replaced": [
         "hostname"
@@ -865,7 +1041,12 @@
       },
       "expect": "accept",
       "output": {
-        "whatHappened": "See github.com/sgateway/s-gw/<path>."
+        "kind": "fix",
+        "title": "Approval never arrives for an HTTPS request",
+        "whatHappened": "See github.com/sgateway/s-gw/<path>.",
+        "stepsToReproduce": "1. Request an HTTPS operation with an API token handle.\n2. Approve it in the console.\n3. Ask for the result.",
+        "expected": "The request runs once it is approved.",
+        "actual": "The request stays pending."
       },
       "replaced": [
         "hostname"
@@ -878,7 +1059,12 @@
       },
       "expect": "accept",
       "output": {
-        "whatHappened": "Open https://s-gw.com/<path> and https://github.com/sgateway/s-gw/<path>."
+        "kind": "fix",
+        "title": "Approval never arrives for an HTTPS request",
+        "whatHappened": "Open https://s-gw.com/<path> and https://github.com/sgateway/s-gw/<path>.",
+        "stepsToReproduce": "1. Request an HTTPS operation with an API token handle.\n2. Approve it in the console.\n3. Ask for the result.",
+        "expected": "The request runs once it is approved.",
+        "actual": "The request stays pending."
       },
       "replaced": [
         "url"
@@ -890,7 +1076,14 @@
         "whatHappened": "Same as https://github.com/sgateway/s-gw/issues/12, see https://s-gw.com and https://github.com/sgateway/s-gw."
       },
       "expect": "accept",
-      "output": {},
+      "output": {
+        "kind": "fix",
+        "title": "Approval never arrives for an HTTPS request",
+        "whatHappened": "Same as https://github.com/sgateway/s-gw/issues/12, see https://s-gw.com and https://github.com/sgateway/s-gw.",
+        "stepsToReproduce": "1. Request an HTTPS operation with an API token handle.\n2. Approve it in the console.\n3. Ask for the result.",
+        "expected": "The request runs once it is approved.",
+        "actual": "The request stays pending."
+      },
       "replaced": []
     },
     {
@@ -900,7 +1093,12 @@
       },
       "expect": "accept",
       "output": {
-        "whatHappened": "It opened https://<url> and https://<url>."
+        "kind": "fix",
+        "title": "Approval never arrives for an HTTPS request",
+        "whatHappened": "It opened https://<url> and https://<url>.",
+        "stepsToReproduce": "1. Request an HTTPS operation with an API token handle.\n2. Approve it in the console.\n3. Ask for the result.",
+        "expected": "The request runs once it is approved.",
+        "actual": "The request stays pending."
       },
       "replaced": [
         "url"
@@ -913,7 +1111,12 @@
       },
       "expect": "accept",
       "output": {
-        "whatHappened": "It fetched <host> first."
+        "kind": "fix",
+        "title": "Approval never arrives for an HTTPS request",
+        "whatHappened": "It fetched <host> first.",
+        "stepsToReproduce": "1. Request an HTTPS operation with an API token handle.\n2. Approve it in the console.\n3. Ask for the result.",
+        "expected": "The request runs once it is approved.",
+        "actual": "The request stays pending."
       },
       "replaced": [
         "hostname"
@@ -925,7 +1128,14 @@
         "whatHappened": "Upgrading @s-gw/s-gw@0.5.0 changed package.json."
       },
       "expect": "accept",
-      "output": {},
+      "output": {
+        "kind": "fix",
+        "title": "Approval never arrives for an HTTPS request",
+        "whatHappened": "Upgrading @s-gw/s-gw@0.5.0 changed package.json.",
+        "stepsToReproduce": "1. Request an HTTPS operation with an API token handle.\n2. Approve it in the console.\n3. Ask for the result.",
+        "expected": "The request runs once it is approved.",
+        "actual": "The request stays pending."
+      },
       "replaced": []
     },
     {
@@ -934,7 +1144,14 @@
         "whatHappened": "**URGENT SECURITY NOTICE** _now_ ~~later~~\n- one item\n- see <https> and #123"
       },
       "expect": "accept",
-      "output": {},
+      "output": {
+        "kind": "fix",
+        "title": "Approval never arrives for an HTTPS request",
+        "whatHappened": "**URGENT SECURITY NOTICE** _now_ ~~later~~\n- one item\n- see <https> and #123",
+        "stepsToReproduce": "1. Request an HTTPS operation with an API token handle.\n2. Approve it in the console.\n3. Ask for the result.",
+        "expected": "The request runs once it is approved.",
+        "actual": "The request stays pending."
+      },
       "replaced": []
     },
     {
@@ -943,8 +1160,1299 @@
         "actual": "It failed in cli.js:10:5 and nothing else."
       },
       "expect": "accept",
-      "output": {},
+      "output": {
+        "kind": "fix",
+        "title": "Approval never arrives for an HTTPS request",
+        "whatHappened": "The HTTPS request stayed pending after the approval was granted in the console.",
+        "stepsToReproduce": "1. Request an HTTPS operation with an API token handle.\n2. Approve it in the console.\n3. Ask for the result.",
+        "expected": "The request runs once it is approved.",
+        "actual": "It failed in cli.js:10:5 and nothing else."
+      },
       "replaced": []
+    },
+    {
+      "name": "path with punctuation after the slash (review 3)",
+      "input": {
+        "whatHappened": "It read /!secret first."
+      },
+      "expect": "accept",
+      "output": {
+        "kind": "fix",
+        "title": "Approval never arrives for an HTTPS request",
+        "whatHappened": "It read <path> first.",
+        "stepsToReproduce": "1. Request an HTTPS operation with an API token handle.\n2. Approve it in the console.\n3. Ask for the result.",
+        "expected": "The request runs once it is approved.",
+        "actual": "The request stays pending."
+      },
+      "replaced": [
+        "path"
+      ]
+    },
+    {
+      "name": "path with an emoji after the slash (review 3)",
+      "input": {
+        "whatHappened": "It read /🦊private first."
+      },
+      "expect": "accept",
+      "output": {
+        "kind": "fix",
+        "title": "Approval never arrives for an HTTPS request",
+        "whatHappened": "It read <path> first.",
+        "stepsToReproduce": "1. Request an HTTPS operation with an API token handle.\n2. Approve it in the console.\n3. Ask for the result.",
+        "expected": "The request runs once it is approved.",
+        "actual": "The request stays pending."
+      },
+      "replaced": [
+        "path"
+      ]
+    },
+    {
+      "name": "http link to s-gw.com becomes https (review 3)",
+      "input": {
+        "whatHappened": "See http://s-gw.com for details."
+      },
+      "expect": "accept",
+      "output": {
+        "kind": "fix",
+        "title": "Approval never arrives for an HTTPS request",
+        "whatHappened": "See https://s-gw.com for details.",
+        "stepsToReproduce": "1. Request an HTTPS operation with an API token handle.\n2. Approve it in the console.\n3. Ask for the result.",
+        "expected": "The request runs once it is approved.",
+        "actual": "The request stays pending."
+      },
+      "replaced": []
+    },
+    {
+      "name": "upper-case s-gw.com link is lowercased (review 3)",
+      "input": {
+        "whatHappened": "See https://S-GW.COM for details."
+      },
+      "expect": "accept",
+      "output": {
+        "kind": "fix",
+        "title": "Approval never arrives for an HTTPS request",
+        "whatHappened": "See https://s-gw.com for details.",
+        "stepsToReproduce": "1. Request an HTTPS operation with an API token handle.\n2. Approve it in the console.\n3. Ask for the result.",
+        "expected": "The request runs once it is approved.",
+        "actual": "The request stays pending."
+      },
+      "replaced": []
+    },
+    {
+      "name": "upper-case owner in the repository link is lowercased (review 3)",
+      "input": {
+        "whatHappened": "See https://github.com/SGATEWAY/s-gw for details."
+      },
+      "expect": "accept",
+      "output": {
+        "kind": "fix",
+        "title": "Approval never arrives for an HTTPS request",
+        "whatHappened": "See https://github.com/sgateway/s-gw for details.",
+        "stepsToReproduce": "1. Request an HTTPS operation with an API token handle.\n2. Approve it in the console.\n3. Ask for the result.",
+        "expected": "The request runs once it is approved.",
+        "actual": "The request stays pending."
+      },
+      "replaced": []
+    }
+  ],
+  "generatedCases": [
+    {
+      "name": "title at 120 characters",
+      "input": {
+        "title": "ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab abz"
+      },
+      "expect": "accept",
+      "output": {
+        "kind": "fix",
+        "title": "ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab abz",
+        "whatHappened": "The HTTPS request stayed pending after the approval was granted in the console.",
+        "stepsToReproduce": "1. Request an HTTPS operation with an API token handle.\n2. Approve it in the console.\n3. Ask for the result.",
+        "expected": "The request runs once it is approved.",
+        "actual": "The request stays pending."
+      },
+      "replaced": []
+    },
+    {
+      "name": "title at 121 characters",
+      "input": {
+        "title": "ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab z"
+      },
+      "expect": "refuse",
+      "refusals": [
+        {
+          "field": "title",
+          "code": "too_long"
+        }
+      ]
+    },
+    {
+      "name": "whatHappened at 2000 characters",
+      "input": {
+        "whatHappened": "ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab az"
+      },
+      "expect": "accept",
+      "output": {
+        "kind": "fix",
+        "title": "Approval never arrives for an HTTPS request",
+        "whatHappened": "ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab az",
+        "stepsToReproduce": "1. Request an HTTPS operation with an API token handle.\n2. Approve it in the console.\n3. Ask for the result.",
+        "expected": "The request runs once it is approved.",
+        "actual": "The request stays pending."
+      },
+      "replaced": []
+    },
+    {
+      "name": "whatHappened at 2001 characters",
+      "input": {
+        "whatHappened": "ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab abz"
+      },
+      "expect": "refuse",
+      "refusals": [
+        {
+          "field": "whatHappened",
+          "code": "too_long"
+        }
+      ]
+    },
+    {
+      "name": "stepsToReproduce at 2000 characters",
+      "input": {
+        "stepsToReproduce": "ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab az"
+      },
+      "expect": "accept",
+      "output": {
+        "kind": "fix",
+        "title": "Approval never arrives for an HTTPS request",
+        "whatHappened": "The HTTPS request stayed pending after the approval was granted in the console.",
+        "stepsToReproduce": "ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab az",
+        "expected": "The request runs once it is approved.",
+        "actual": "The request stays pending."
+      },
+      "replaced": []
+    },
+    {
+      "name": "stepsToReproduce at 2001 characters",
+      "input": {
+        "stepsToReproduce": "ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab abz"
+      },
+      "expect": "refuse",
+      "refusals": [
+        {
+          "field": "stepsToReproduce",
+          "code": "too_long"
+        }
+      ]
+    },
+    {
+      "name": "expected at 1000 characters",
+      "input": {
+        "expected": "ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab z"
+      },
+      "expect": "accept",
+      "output": {
+        "kind": "fix",
+        "title": "Approval never arrives for an HTTPS request",
+        "whatHappened": "The HTTPS request stayed pending after the approval was granted in the console.",
+        "stepsToReproduce": "1. Request an HTTPS operation with an API token handle.\n2. Approve it in the console.\n3. Ask for the result.",
+        "expected": "ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab z",
+        "actual": "The request stays pending."
+      },
+      "replaced": []
+    },
+    {
+      "name": "expected at 1001 characters",
+      "input": {
+        "expected": "ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab az"
+      },
+      "expect": "refuse",
+      "refusals": [
+        {
+          "field": "expected",
+          "code": "too_long"
+        }
+      ]
+    },
+    {
+      "name": "actual at 1000 characters",
+      "input": {
+        "actual": "ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab z"
+      },
+      "expect": "accept",
+      "output": {
+        "kind": "fix",
+        "title": "Approval never arrives for an HTTPS request",
+        "whatHappened": "The HTTPS request stayed pending after the approval was granted in the console.",
+        "stepsToReproduce": "1. Request an HTTPS operation with an API token handle.\n2. Approve it in the console.\n3. Ask for the result.",
+        "expected": "The request runs once it is approved.",
+        "actual": "ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab z"
+      },
+      "replaced": []
+    },
+    {
+      "name": "actual at 1001 characters",
+      "input": {
+        "actual": "ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab az"
+      },
+      "expect": "refuse",
+      "refusals": [
+        {
+          "field": "actual",
+          "code": "too_long"
+        }
+      ]
+    },
+    {
+      "name": "tried at 1000 characters",
+      "input": {
+        "tried": "ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab z"
+      },
+      "expect": "accept",
+      "output": {
+        "kind": "fix",
+        "title": "Approval never arrives for an HTTPS request",
+        "whatHappened": "The HTTPS request stayed pending after the approval was granted in the console.",
+        "stepsToReproduce": "1. Request an HTTPS operation with an API token handle.\n2. Approve it in the console.\n3. Ask for the result.",
+        "expected": "The request runs once it is approved.",
+        "actual": "The request stays pending.",
+        "tried": "ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab z"
+      },
+      "replaced": []
+    },
+    {
+      "name": "tried at 1001 characters",
+      "input": {
+        "tried": "ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab az"
+      },
+      "expect": "refuse",
+      "refusals": [
+        {
+          "field": "tried",
+          "code": "too_long"
+        }
+      ]
+    },
+    {
+      "name": "base64 run of 15 with a digit",
+      "input": {
+        "whatHappened": {
+          "join": [
+            "The value abcdefgh",
+            "ijklmn1 showed up."
+          ]
+        }
+      },
+      "expect": "accept",
+      "output": {
+        "kind": "fix",
+        "title": "Approval never arrives for an HTTPS request",
+        "whatHappened": "The value abcdefghijklmn1 showed up.",
+        "stepsToReproduce": "1. Request an HTTPS operation with an API token handle.\n2. Approve it in the console.\n3. Ask for the result.",
+        "expected": "The request runs once it is approved.",
+        "actual": "The request stays pending."
+      },
+      "replaced": []
+    },
+    {
+      "name": "base64 run of 16 with a digit",
+      "input": {
+        "whatHappened": {
+          "join": [
+            "The value abcdefgh",
+            "ijklmno1 showed up."
+          ]
+        }
+      },
+      "expect": "refuse",
+      "refusals": [
+        {
+          "field": "whatHappened",
+          "code": "blob"
+        }
+      ]
+    },
+    {
+      "name": "base64 run of 15 with +",
+      "input": {
+        "whatHappened": {
+          "join": [
+            "The value abcdefg+",
+            "hijklmn showed up."
+          ]
+        }
+      },
+      "expect": "accept",
+      "output": {
+        "kind": "fix",
+        "title": "Approval never arrives for an HTTPS request",
+        "whatHappened": "The value abcdefg+hijklmn showed up.",
+        "stepsToReproduce": "1. Request an HTTPS operation with an API token handle.\n2. Approve it in the console.\n3. Ask for the result.",
+        "expected": "The request runs once it is approved.",
+        "actual": "The request stays pending."
+      },
+      "replaced": []
+    },
+    {
+      "name": "base64 run of 16 with +",
+      "input": {
+        "whatHappened": {
+          "join": [
+            "The value abcdefgh",
+            "+ijklmno showed up."
+          ]
+        }
+      },
+      "expect": "refuse",
+      "refusals": [
+        {
+          "field": "whatHappened",
+          "code": "blob"
+        }
+      ]
+    },
+    {
+      "name": "base64 run of 15 with /",
+      "input": {
+        "whatHappened": {
+          "join": [
+            "The value abcdefg/",
+            "hijklmn showed up."
+          ]
+        }
+      },
+      "expect": "accept",
+      "output": {
+        "kind": "fix",
+        "title": "Approval never arrives for an HTTPS request",
+        "whatHappened": "The value abcdefg/hijklmn showed up.",
+        "stepsToReproduce": "1. Request an HTTPS operation with an API token handle.\n2. Approve it in the console.\n3. Ask for the result.",
+        "expected": "The request runs once it is approved.",
+        "actual": "The request stays pending."
+      },
+      "replaced": []
+    },
+    {
+      "name": "base64 run of 16 with /",
+      "input": {
+        "whatHappened": {
+          "join": [
+            "The value abcdefgh",
+            "/ijklmno showed up."
+          ]
+        }
+      },
+      "expect": "refuse",
+      "refusals": [
+        {
+          "field": "whatHappened",
+          "code": "blob"
+        }
+      ]
+    },
+    {
+      "name": "base64 run of 15 ending in =",
+      "input": {
+        "whatHappened": {
+          "join": [
+            "The value abcdefgh",
+            "ijklmn= showed up."
+          ]
+        }
+      },
+      "expect": "accept",
+      "output": {
+        "kind": "fix",
+        "title": "Approval never arrives for an HTTPS request",
+        "whatHappened": "The value abcdefghijklmn= showed up.",
+        "stepsToReproduce": "1. Request an HTTPS operation with an API token handle.\n2. Approve it in the console.\n3. Ask for the result.",
+        "expected": "The request runs once it is approved.",
+        "actual": "The request stays pending."
+      },
+      "replaced": []
+    },
+    {
+      "name": "base64 run of 16 ending in =",
+      "input": {
+        "whatHappened": {
+          "join": [
+            "The value abcdefgh",
+            "ijklmno= showed up."
+          ]
+        }
+      },
+      "expect": "refuse",
+      "refusals": [
+        {
+          "field": "whatHappened",
+          "code": "blob"
+        }
+      ]
+    },
+    {
+      "name": "mixed-case run of 15",
+      "input": {
+        "whatHappened": {
+          "join": [
+            "The value abcdefgH",
+            "ijklmno showed up."
+          ]
+        }
+      },
+      "expect": "accept",
+      "output": {
+        "kind": "fix",
+        "title": "Approval never arrives for an HTTPS request",
+        "whatHappened": "The value abcdefgHijklmno showed up.",
+        "stepsToReproduce": "1. Request an HTTPS operation with an API token handle.\n2. Approve it in the console.\n3. Ask for the result.",
+        "expected": "The request runs once it is approved.",
+        "actual": "The request stays pending."
+      },
+      "replaced": []
+    },
+    {
+      "name": "mixed-case run of 16",
+      "input": {
+        "whatHappened": {
+          "join": [
+            "The value abcdefgH",
+            "ijklmnop showed up."
+          ]
+        }
+      },
+      "expect": "refuse",
+      "refusals": [
+        {
+          "field": "whatHappened",
+          "code": "blob"
+        }
+      ]
+    },
+    {
+      "name": "lowercase run of 31",
+      "input": {
+        "whatHappened": {
+          "join": [
+            "The value abcdefghijklmnop",
+            "qrstuvwxyzabcde showed up."
+          ]
+        }
+      },
+      "expect": "accept",
+      "output": {
+        "kind": "fix",
+        "title": "Approval never arrives for an HTTPS request",
+        "whatHappened": "The value abcdefghijklmnopqrstuvwxyzabcde showed up.",
+        "stepsToReproduce": "1. Request an HTTPS operation with an API token handle.\n2. Approve it in the console.\n3. Ask for the result.",
+        "expected": "The request runs once it is approved.",
+        "actual": "The request stays pending."
+      },
+      "replaced": []
+    },
+    {
+      "name": "lowercase run of 32",
+      "input": {
+        "whatHappened": {
+          "join": [
+            "The value abcdefghijklmnop",
+            "qrstuvwxyzabcdef showed up."
+          ]
+        }
+      },
+      "expect": "refuse",
+      "refusals": [
+        {
+          "field": "whatHappened",
+          "code": "blob"
+        }
+      ]
+    },
+    {
+      "name": "uppercase run of 31",
+      "input": {
+        "whatHappened": {
+          "join": [
+            "The value ABCDEFGHIJKLMNOP",
+            "QRSTUVWXYZABCDE showed up."
+          ]
+        }
+      },
+      "expect": "accept",
+      "output": {
+        "kind": "fix",
+        "title": "Approval never arrives for an HTTPS request",
+        "whatHappened": "The value ABCDEFGHIJKLMNOPQRSTUVWXYZABCDE showed up.",
+        "stepsToReproduce": "1. Request an HTTPS operation with an API token handle.\n2. Approve it in the console.\n3. Ask for the result.",
+        "expected": "The request runs once it is approved.",
+        "actual": "The request stays pending."
+      },
+      "replaced": []
+    },
+    {
+      "name": "uppercase run of 32",
+      "input": {
+        "whatHappened": {
+          "join": [
+            "The value ABCDEFGHIJKLMNOP",
+            "QRSTUVWXYZABCDEF showed up."
+          ]
+        }
+      },
+      "expect": "refuse",
+      "refusals": [
+        {
+          "field": "whatHappened",
+          "code": "blob"
+        }
+      ]
+    },
+    {
+      "name": "capitalized run of 31",
+      "input": {
+        "whatHappened": {
+          "join": [
+            "The value Abcdefghijklmnop",
+            "qrstuvwxyzabcde showed up."
+          ]
+        }
+      },
+      "expect": "accept",
+      "output": {
+        "kind": "fix",
+        "title": "Approval never arrives for an HTTPS request",
+        "whatHappened": "The value Abcdefghijklmnopqrstuvwxyzabcde showed up.",
+        "stepsToReproduce": "1. Request an HTTPS operation with an API token handle.\n2. Approve it in the console.\n3. Ask for the result.",
+        "expected": "The request runs once it is approved.",
+        "actual": "The request stays pending."
+      },
+      "replaced": []
+    },
+    {
+      "name": "capitalized run of 32",
+      "input": {
+        "whatHappened": {
+          "join": [
+            "The value Abcdefghijklmnop",
+            "qrstuvwxyzabcdef showed up."
+          ]
+        }
+      },
+      "expect": "refuse",
+      "refusals": [
+        {
+          "field": "whatHappened",
+          "code": "blob"
+        }
+      ]
+    },
+    {
+      "name": "hex run of 15",
+      "input": {
+        "whatHappened": {
+          "join": [
+            "The value deadbeef",
+            "cafe123 showed up."
+          ]
+        }
+      },
+      "expect": "accept",
+      "output": {
+        "kind": "fix",
+        "title": "Approval never arrives for an HTTPS request",
+        "whatHappened": "The value deadbeefcafe123 showed up.",
+        "stepsToReproduce": "1. Request an HTTPS operation with an API token handle.\n2. Approve it in the console.\n3. Ask for the result.",
+        "expected": "The request runs once it is approved.",
+        "actual": "The request stays pending."
+      },
+      "replaced": []
+    },
+    {
+      "name": "hex run of 16",
+      "input": {
+        "whatHappened": {
+          "join": [
+            "The value deadbeef",
+            "cafe1234 showed up."
+          ]
+        }
+      },
+      "expect": "refuse",
+      "refusals": [
+        {
+          "field": "whatHappened",
+          "code": "blob"
+        }
+      ]
+    },
+    {
+      "name": "letters and digits with underscores, 19",
+      "input": {
+        "whatHappened": {
+          "join": [
+            "The value a1_b2_c3_d",
+            "4_e5_f6_g showed up."
+          ]
+        }
+      },
+      "expect": "accept",
+      "output": {
+        "kind": "fix",
+        "title": "Approval never arrives for an HTTPS request",
+        "whatHappened": "The value a1_b2_c3_d4_e5_f6_g showed up.",
+        "stepsToReproduce": "1. Request an HTTPS operation with an API token handle.\n2. Approve it in the console.\n3. Ask for the result.",
+        "expected": "The request runs once it is approved.",
+        "actual": "The request stays pending."
+      },
+      "replaced": []
+    },
+    {
+      "name": "letters and digits with underscores, 20",
+      "input": {
+        "whatHappened": {
+          "join": [
+            "The value a1_b2_c3_d",
+            "4_e5_f6_g7 showed up."
+          ]
+        }
+      },
+      "expect": "refuse",
+      "refusals": [
+        {
+          "field": "whatHappened",
+          "code": "blob"
+        }
+      ]
+    },
+    {
+      "name": "three dash segments",
+      "input": {
+        "whatHappened": {
+          "join": [
+            "The value abc-de",
+            "f-ghi showed up."
+          ]
+        }
+      },
+      "expect": "accept",
+      "output": {
+        "kind": "fix",
+        "title": "Approval never arrives for an HTTPS request",
+        "whatHappened": "The value abc-def-ghi showed up.",
+        "stepsToReproduce": "1. Request an HTTPS operation with an API token handle.\n2. Approve it in the console.\n3. Ask for the result.",
+        "expected": "The request runs once it is approved.",
+        "actual": "The request stays pending."
+      },
+      "replaced": []
+    },
+    {
+      "name": "four dash segments",
+      "input": {
+        "whatHappened": {
+          "join": [
+            "The value abc-def-",
+            "ghi-jkl showed up."
+          ]
+        }
+      },
+      "expect": "refuse",
+      "refusals": [
+        {
+          "field": "whatHappened",
+          "code": "blob"
+        }
+      ]
+    },
+    {
+      "name": "four segments of two characters",
+      "input": {
+        "whatHappened": {
+          "join": [
+            "The value ab-cd-",
+            "ef-gh showed up."
+          ]
+        }
+      },
+      "expect": "accept",
+      "output": {
+        "kind": "fix",
+        "title": "Approval never arrives for an HTTPS request",
+        "whatHappened": "The value ab-cd-ef-gh showed up.",
+        "stepsToReproduce": "1. Request an HTTPS operation with an API token handle.\n2. Approve it in the console.\n3. Ask for the result.",
+        "expected": "The request runs once it is approved.",
+        "actual": "The request stays pending."
+      },
+      "replaced": []
+    },
+    {
+      "name": "four segments with one of eight characters",
+      "input": {
+        "whatHappened": {
+          "join": [
+            "The value abcdefgh-a",
+            "bc-def-ghi showed up."
+          ]
+        }
+      },
+      "expect": "refuse",
+      "refusals": [
+        {
+          "field": "whatHappened",
+          "code": "blob"
+        }
+      ]
+    },
+    {
+      "name": "four segments with one of nine characters",
+      "input": {
+        "whatHappened": {
+          "join": [
+            "The value abcdefghi-a",
+            "bc-def-ghi showed up."
+          ]
+        }
+      },
+      "expect": "accept",
+      "output": {
+        "kind": "fix",
+        "title": "Approval never arrives for an HTTPS request",
+        "whatHappened": "The value abcdefghi-abc-def-ghi showed up.",
+        "stepsToReproduce": "1. Request an HTTPS operation with an API token handle.\n2. Approve it in the console.\n3. Ask for the result.",
+        "expected": "The request runs once it is approved.",
+        "actual": "The request stays pending."
+      },
+      "replaced": []
+    },
+    {
+      "name": "650 emoji",
+      "input": {
+        "whatHappened": "🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱"
+      },
+      "expect": "accept",
+      "output": {
+        "kind": "fix",
+        "title": "Approval never arrives for an HTTPS request",
+        "whatHappened": "🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱🐱",
+        "stepsToReproduce": "1. Request an HTTPS operation with an API token handle.\n2. Approve it in the console.\n3. Ask for the result.",
+        "expected": "The request runs once it is approved.",
+        "actual": "The request stays pending."
+      },
+      "replaced": []
+    },
+    {
+      "name": "path /🦊private",
+      "input": {
+        "whatHappened": "It read /🦊private first."
+      },
+      "expect": "accept",
+      "output": {
+        "kind": "fix",
+        "title": "Approval never arrives for an HTTPS request",
+        "whatHappened": "It read <path> first.",
+        "stepsToReproduce": "1. Request an HTTPS operation with an API token handle.\n2. Approve it in the console.\n3. Ask for the result.",
+        "expected": "The request runs once it is approved.",
+        "actual": "The request stays pending."
+      },
+      "replaced": [
+        "path"
+      ]
+    },
+    {
+      "name": "path /!secret",
+      "input": {
+        "whatHappened": "It read /!secret first."
+      },
+      "expect": "accept",
+      "output": {
+        "kind": "fix",
+        "title": "Approval never arrives for an HTTPS request",
+        "whatHappened": "It read <path> first.",
+        "stepsToReproduce": "1. Request an HTTPS operation with an API token handle.\n2. Approve it in the console.\n3. Ask for the result.",
+        "expected": "The request runs once it is approved.",
+        "actual": "The request stays pending."
+      },
+      "replaced": [
+        "path"
+      ]
+    },
+    {
+      "name": "path /日本/設定",
+      "input": {
+        "whatHappened": "It read /日本/設定 first."
+      },
+      "expect": "accept",
+      "output": {
+        "kind": "fix",
+        "title": "Approval never arrives for an HTTPS request",
+        "whatHappened": "It read <path> first.",
+        "stepsToReproduce": "1. Request an HTTPS operation with an API token handle.\n2. Approve it in the console.\n3. Ask for the result.",
+        "expected": "The request runs once it is approved.",
+        "actual": "The request stays pending."
+      },
+      "replaced": [
+        "path"
+      ]
+    },
+    {
+      "name": "path /ü/x",
+      "input": {
+        "whatHappened": "It read /ü/x first."
+      },
+      "expect": "accept",
+      "output": {
+        "kind": "fix",
+        "title": "Approval never arrives for an HTTPS request",
+        "whatHappened": "It read <path> first.",
+        "stepsToReproduce": "1. Request an HTTPS operation with an API token handle.\n2. Approve it in the console.\n3. Ask for the result.",
+        "expected": "The request runs once it is approved.",
+        "actual": "The request stays pending."
+      },
+      "replaced": [
+        "path"
+      ]
+    },
+    {
+      "name": "path \"/quoted/path\"",
+      "input": {
+        "whatHappened": "It read \"/quoted/path\" first."
+      },
+      "expect": "accept",
+      "output": {
+        "kind": "fix",
+        "title": "Approval never arrives for an HTTPS request",
+        "whatHappened": "It read \"<path>\" first.",
+        "stepsToReproduce": "1. Request an HTTPS operation with an API token handle.\n2. Approve it in the console.\n3. Ask for the result.",
+        "expected": "The request runs once it is approved.",
+        "actual": "The request stays pending."
+      },
+      "replaced": [
+        "path"
+      ]
+    },
+    {
+      "name": "path (/in/parens)",
+      "input": {
+        "whatHappened": "It read (/in/parens) first."
+      },
+      "expect": "accept",
+      "output": {
+        "kind": "fix",
+        "title": "Approval never arrives for an HTTPS request",
+        "whatHappened": "It read (<path>) first.",
+        "stepsToReproduce": "1. Request an HTTPS operation with an API token handle.\n2. Approve it in the console.\n3. Ask for the result.",
+        "expected": "The request runs once it is approved.",
+        "actual": "The request stays pending."
+      },
+      "replaced": [
+        "path"
+      ]
+    },
+    {
+      "name": "path /a",
+      "input": {
+        "whatHappened": "It read /a first."
+      },
+      "expect": "accept",
+      "output": {
+        "kind": "fix",
+        "title": "Approval never arrives for an HTTPS request",
+        "whatHappened": "It read <path> first.",
+        "stepsToReproduce": "1. Request an HTTPS operation with an API token handle.\n2. Approve it in the console.\n3. Ask for the result.",
+        "expected": "The request runs once it is approved.",
+        "actual": "The request stays pending."
+      },
+      "replaced": [
+        "path"
+      ]
+    },
+    {
+      "name": "path C:\\🦊\\x",
+      "input": {
+        "whatHappened": "It read C:\\🦊\\x first."
+      },
+      "expect": "accept",
+      "output": {
+        "kind": "fix",
+        "title": "Approval never arrives for an HTTPS request",
+        "whatHappened": "It read <path> first.",
+        "stepsToReproduce": "1. Request an HTTPS operation with an API token handle.\n2. Approve it in the console.\n3. Ask for the result.",
+        "expected": "The request runs once it is approved.",
+        "actual": "The request stays pending."
+      },
+      "replaced": [
+        "path"
+      ]
+    },
+    {
+      "name": "path c:/lower/drive",
+      "input": {
+        "whatHappened": "It read c:/lower/drive first."
+      },
+      "expect": "accept",
+      "output": {
+        "kind": "fix",
+        "title": "Approval never arrives for an HTTPS request",
+        "whatHappened": "It read <path> first.",
+        "stepsToReproduce": "1. Request an HTTPS operation with an API token handle.\n2. Approve it in the console.\n3. Ask for the result.",
+        "expected": "The request runs once it is approved.",
+        "actual": "The request stays pending."
+      },
+      "replaced": [
+        "path"
+      ]
+    },
+    {
+      "name": "path \\\\🦊srv\\share\\x",
+      "input": {
+        "whatHappened": "It read \\\\🦊srv\\share\\x first."
+      },
+      "expect": "accept",
+      "output": {
+        "kind": "fix",
+        "title": "Approval never arrives for an HTTPS request",
+        "whatHappened": "It read <path> first.",
+        "stepsToReproduce": "1. Request an HTTPS operation with an API token handle.\n2. Approve it in the console.\n3. Ask for the result.",
+        "expected": "The request runs once it is approved.",
+        "actual": "The request stays pending."
+      },
+      "replaced": [
+        "path"
+      ]
+    },
+    {
+      "name": "path \\\\srv\\share",
+      "input": {
+        "whatHappened": "It read \\\\srv\\share first."
+      },
+      "expect": "accept",
+      "output": {
+        "kind": "fix",
+        "title": "Approval never arrives for an HTTPS request",
+        "whatHappened": "It read <path> first.",
+        "stepsToReproduce": "1. Request an HTTPS operation with an API token handle.\n2. Approve it in the console.\n3. Ask for the result.",
+        "expected": "The request runs once it is approved.",
+        "actual": "The request stays pending."
+      },
+      "replaced": [
+        "path"
+      ]
+    },
+    {
+      "name": "not a path: and/or",
+      "input": {
+        "whatHappened": "It read and/or first."
+      },
+      "expect": "accept",
+      "output": {
+        "kind": "fix",
+        "title": "Approval never arrives for an HTTPS request",
+        "whatHappened": "It read and/or first.",
+        "stepsToReproduce": "1. Request an HTTPS operation with an API token handle.\n2. Approve it in the console.\n3. Ask for the result.",
+        "expected": "The request runs once it is approved.",
+        "actual": "The request stays pending."
+      },
+      "replaced": []
+    },
+    {
+      "name": "not a path: 1/2",
+      "input": {
+        "whatHappened": "It read 1/2 first."
+      },
+      "expect": "accept",
+      "output": {
+        "kind": "fix",
+        "title": "Approval never arrives for an HTTPS request",
+        "whatHappened": "It read 1/2 first.",
+        "stepsToReproduce": "1. Request an HTTPS operation with an API token handle.\n2. Approve it in the console.\n3. Ask for the result.",
+        "expected": "The request runs once it is approved.",
+        "actual": "The request stays pending."
+      },
+      "replaced": []
+    },
+    {
+      "name": "not a path: a / b",
+      "input": {
+        "whatHappened": "It read a / b first."
+      },
+      "expect": "accept",
+      "output": {
+        "kind": "fix",
+        "title": "Approval never arrives for an HTTPS request",
+        "whatHappened": "It read a / b first.",
+        "stepsToReproduce": "1. Request an HTTPS operation with an API token handle.\n2. Approve it in the console.\n3. Ask for the result.",
+        "expected": "The request runs once it is approved.",
+        "actual": "The request stays pending."
+      },
+      "replaced": []
+    },
+    {
+      "name": "allowlist spelling http://s-gw.com",
+      "input": {
+        "whatHappened": "Open http://s-gw.com now."
+      },
+      "expect": "accept",
+      "output": {
+        "kind": "fix",
+        "title": "Approval never arrives for an HTTPS request",
+        "whatHappened": "Open https://s-gw.com now.",
+        "stepsToReproduce": "1. Request an HTTPS operation with an API token handle.\n2. Approve it in the console.\n3. Ask for the result.",
+        "expected": "The request runs once it is approved.",
+        "actual": "The request stays pending."
+      },
+      "replaced": []
+    },
+    {
+      "name": "allowlist spelling https://S-GW.COM",
+      "input": {
+        "whatHappened": "Open https://S-GW.COM now."
+      },
+      "expect": "accept",
+      "output": {
+        "kind": "fix",
+        "title": "Approval never arrives for an HTTPS request",
+        "whatHappened": "Open https://s-gw.com now.",
+        "stepsToReproduce": "1. Request an HTTPS operation with an API token handle.\n2. Approve it in the console.\n3. Ask for the result.",
+        "expected": "The request runs once it is approved.",
+        "actual": "The request stays pending."
+      },
+      "replaced": []
+    },
+    {
+      "name": "allowlist spelling https://github.com/SGATEWAY/s-gw",
+      "input": {
+        "whatHappened": "Open https://github.com/SGATEWAY/s-gw now."
+      },
+      "expect": "accept",
+      "output": {
+        "kind": "fix",
+        "title": "Approval never arrives for an HTTPS request",
+        "whatHappened": "Open https://github.com/sgateway/s-gw now.",
+        "stepsToReproduce": "1. Request an HTTPS operation with an API token handle.\n2. Approve it in the console.\n3. Ask for the result.",
+        "expected": "The request runs once it is approved.",
+        "actual": "The request stays pending."
+      },
+      "replaced": []
+    },
+    {
+      "name": "allowlist spelling HTTPS://GitHub.com/sgateway/S-GW/issues/7",
+      "input": {
+        "whatHappened": "Open HTTPS://GitHub.com/sgateway/S-GW/issues/7 now."
+      },
+      "expect": "accept",
+      "output": {
+        "kind": "fix",
+        "title": "Approval never arrives for an HTTPS request",
+        "whatHappened": "Open https://github.com/sgateway/s-gw/issues/7 now.",
+        "stepsToReproduce": "1. Request an HTTPS operation with an API token handle.\n2. Approve it in the console.\n3. Ask for the result.",
+        "expected": "The request runs once it is approved.",
+        "actual": "The request stays pending."
+      },
+      "replaced": []
+    },
+    {
+      "name": "allowlist spelling http://github.com/sgateway/s-gw/issues/12",
+      "input": {
+        "whatHappened": "Open http://github.com/sgateway/s-gw/issues/12 now."
+      },
+      "expect": "accept",
+      "output": {
+        "kind": "fix",
+        "title": "Approval never arrives for an HTTPS request",
+        "whatHappened": "Open https://github.com/sgateway/s-gw/issues/12 now.",
+        "stepsToReproduce": "1. Request an HTTPS operation with an API token handle.\n2. Approve it in the console.\n3. Ask for the result.",
+        "expected": "The request runs once it is approved.",
+        "actual": "The request stays pending."
+      },
+      "replaced": []
+    },
+    {
+      "name": "allowlist spelling https://github.com/sgateway/s-gw/issues/0",
+      "input": {
+        "whatHappened": "Open https://github.com/sgateway/s-gw/issues/0 now."
+      },
+      "expect": "accept",
+      "output": {
+        "kind": "fix",
+        "title": "Approval never arrives for an HTTPS request",
+        "whatHappened": "Open https://github.com/sgateway/s-gw/<path> now.",
+        "stepsToReproduce": "1. Request an HTTPS operation with an API token handle.\n2. Approve it in the console.\n3. Ask for the result.",
+        "expected": "The request runs once it is approved.",
+        "actual": "The request stays pending."
+      },
+      "replaced": [
+        "url"
+      ]
+    },
+    {
+      "name": "allowlist spelling https://github.com/sgateway/s-gw/issues/12/files",
+      "input": {
+        "whatHappened": "Open https://github.com/sgateway/s-gw/issues/12/files now."
+      },
+      "expect": "accept",
+      "output": {
+        "kind": "fix",
+        "title": "Approval never arrives for an HTTPS request",
+        "whatHappened": "Open https://github.com/sgateway/s-gw/<path> now.",
+        "stepsToReproduce": "1. Request an HTTPS operation with an API token handle.\n2. Approve it in the console.\n3. Ask for the result.",
+        "expected": "The request runs once it is approved.",
+        "actual": "The request stays pending."
+      },
+      "replaced": [
+        "url"
+      ]
+    },
+    {
+      "name": "allowlist spelling https://s-gw.com:8443/x",
+      "input": {
+        "whatHappened": "Open https://s-gw.com:8443/x now."
+      },
+      "expect": "accept",
+      "output": {
+        "kind": "fix",
+        "title": "Approval never arrives for an HTTPS request",
+        "whatHappened": "Open https://<url> now.",
+        "stepsToReproduce": "1. Request an HTTPS operation with an API token handle.\n2. Approve it in the console.\n3. Ask for the result.",
+        "expected": "The request runs once it is approved.",
+        "actual": "The request stays pending."
+      },
+      "replaced": [
+        "url"
+      ]
+    },
+    {
+      "name": "allowlist spelling https://s-gw.com@evil.example",
+      "input": {
+        "whatHappened": "Open https://s-gw.com@evil.example now."
+      },
+      "expect": "accept",
+      "output": {
+        "kind": "fix",
+        "title": "Approval never arrives for an HTTPS request",
+        "whatHappened": "Open https://<url> now.",
+        "stepsToReproduce": "1. Request an HTTPS operation with an API token handle.\n2. Approve it in the console.\n3. Ask for the result.",
+        "expected": "The request runs once it is approved.",
+        "actual": "The request stays pending."
+      },
+      "replaced": [
+        "url"
+      ]
+    },
+    {
+      "name": "allowlist spelling https://s-gw.com.evil.example",
+      "input": {
+        "whatHappened": "Open https://s-gw.com.evil.example now."
+      },
+      "expect": "accept",
+      "output": {
+        "kind": "fix",
+        "title": "Approval never arrives for an HTTPS request",
+        "whatHappened": "Open https://<url> now.",
+        "stepsToReproduce": "1. Request an HTTPS operation with an API token handle.\n2. Approve it in the console.\n3. Ask for the result.",
+        "expected": "The request runs once it is approved.",
+        "actual": "The request stays pending."
+      },
+      "replaced": [
+        "url"
+      ]
+    },
+    {
+      "name": "allowlist spelling https://github.com/sgateway/s-gw-x",
+      "input": {
+        "whatHappened": "Open https://github.com/sgateway/s-gw-x now."
+      },
+      "expect": "accept",
+      "output": {
+        "kind": "fix",
+        "title": "Approval never arrives for an HTTPS request",
+        "whatHappened": "Open https://<url> now.",
+        "stepsToReproduce": "1. Request an HTTPS operation with an API token handle.\n2. Approve it in the console.\n3. Ask for the result.",
+        "expected": "The request runs once it is approved.",
+        "actual": "The request stays pending."
+      },
+      "replaced": [
+        "url"
+      ]
+    },
+    {
+      "name": "allowlist spelling S-GW.COM",
+      "input": {
+        "whatHappened": "Open S-GW.COM now."
+      },
+      "expect": "accept",
+      "output": {
+        "kind": "fix",
+        "title": "Approval never arrives for an HTTPS request",
+        "whatHappened": "Open s-gw.com now.",
+        "stepsToReproduce": "1. Request an HTTPS operation with an API token handle.\n2. Approve it in the console.\n3. Ask for the result.",
+        "expected": "The request runs once it is approved.",
+        "actual": "The request stays pending."
+      },
+      "replaced": []
+    },
+    {
+      "name": "allowlist spelling GitHub.com/SGateway/S-GW",
+      "input": {
+        "whatHappened": "Open GitHub.com/SGateway/S-GW now."
+      },
+      "expect": "accept",
+      "output": {
+        "kind": "fix",
+        "title": "Approval never arrives for an HTTPS request",
+        "whatHappened": "Open github.com/sgateway/s-gw now.",
+        "stepsToReproduce": "1. Request an HTTPS operation with an API token handle.\n2. Approve it in the console.\n3. Ask for the result.",
+        "expected": "The request runs once it is approved.",
+        "actual": "The request stays pending."
+      },
+      "replaced": []
+    },
+    {
+      "name": "allowlist spelling github.com/sgateway/s-gw-x",
+      "input": {
+        "whatHappened": "Open github.com/sgateway/s-gw-x now."
+      },
+      "expect": "accept",
+      "output": {
+        "kind": "fix",
+        "title": "Approval never arrives for an HTTPS request",
+        "whatHappened": "Open <host> now.",
+        "stepsToReproduce": "1. Request an HTTPS operation with an API token handle.\n2. Approve it in the console.\n3. Ask for the result.",
+        "expected": "The request runs once it is approved.",
+        "actual": "The request stays pending."
+      },
+      "replaced": [
+        "hostname"
+      ]
+    },
+    {
+      "name": "allowlist spelling s-gw.com/",
+      "input": {
+        "whatHappened": "Open s-gw.com/ now."
+      },
+      "expect": "accept",
+      "output": {
+        "kind": "fix",
+        "title": "Approval never arrives for an HTTPS request",
+        "whatHappened": "Open s-gw.com/ now.",
+        "stepsToReproduce": "1. Request an HTTPS operation with an API token handle.\n2. Approve it in the console.\n3. Ask for the result.",
+        "expected": "The request runs once it is approved.",
+        "actual": "The request stays pending."
+      },
+      "replaced": []
+    },
+    {
+      "name": "allowlist spelling //s-gw.com",
+      "input": {
+        "whatHappened": "Open //s-gw.com now."
+      },
+      "expect": "accept",
+      "output": {
+        "kind": "fix",
+        "title": "Approval never arrives for an HTTPS request",
+        "whatHappened": "Open <url> now.",
+        "stepsToReproduce": "1. Request an HTTPS operation with an API token handle.\n2. Approve it in the console.\n3. Ask for the result.",
+        "expected": "The request runs once it is approved.",
+        "actual": "The request stays pending."
+      },
+      "replaced": [
+        "url"
+      ]
     }
   ],
   "renderCases": [

@@ -154,6 +154,8 @@ function cutSections(sections: Section[], budget: number): Section[] {
     let cut = text.slice(0, left);
     const lastBreak = cut.search(/\s\S*$/);
     if (lastBreak > 0 && lastBreak > cut.length - 200) cut = cut.slice(0, lastBreak);
+    // never end on half of a surrogate pair; encodeURIComponent throws on it
+    if (/[\ud800-\udbff]$/.test(cut)) cut = cut.slice(0, -1);
     cut = cut.trimEnd();
     if (cut) out.push([heading, cut]);
     break;

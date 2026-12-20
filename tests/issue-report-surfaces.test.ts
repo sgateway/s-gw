@@ -130,7 +130,7 @@ describe("s-gw issues CLI", () => {
     expect(JSON.parse(cli(["issues", "list"]).stdout)).toHaveLength(1);
   }, 30_000);
 
-  it("refuses submit, link and claiming submitted without a person at a terminal", () => {
+  it("refuses submit, link and claiming submitted outside an interactive terminal", () => {
     const id = JSON.parse(cli(["issues", "add", ...cleanArgs]).stdout).report.id as string;
     for (const args of [
       ["issues", "submit", id],
@@ -140,7 +140,7 @@ describe("s-gw issues CLI", () => {
     ]) {
       const result = cli(args, "");
       expect(result.status, args.join(" ")).toBe(1);
-      expect(result.stderr).toMatch(/Only a person can .*interactive terminal, or use the Issues tab in the s-gw console/);
+      expect(result.stderr).toMatch(/run this in an interactive terminal and confirm it, or use the Issues tab in the s-gw console/);
       expect(result.stdout).not.toContain("github.com/sgateway/s-gw/issues/new");
     }
     const after = JSON.parse(cli(["issues", "show", id]).stdout);

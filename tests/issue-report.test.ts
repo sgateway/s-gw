@@ -71,12 +71,13 @@ describe("s-gw issue sanitizer", () => {
     expect((await rejection(clean({ actual: `-----BEGIN ${joined("RSA ", "PRIVATE ", "KEY")}-----` }))).join(" ")).toMatch(/private key material/);
   });
 
-  it("rejects a value that matches a stored credential", async () => {
+  it("masks a value that matches a stored credential", async () => {
     const stored = "plainwordsecretvalue";
-    const problems = await rejection(clean({ tried: `Set the variable to ${stored} by hand.` }), {
+    const result = await sanitizeIssueReport(clean({ tried: `Set the variable to ${stored} by hand.` }), {
       isStoredSecret: (value: string) => value === stored
     });
-    expect(problems.join(" ")).toMatch(/matches a credential stored in s-gw/);
+    expect(result.report.tried).toBe("Set the variable to <credential> by hand.");
+    expect(result.replaced).toEqual(["stored credential"]);
   });
 
   it("rejects fenced code blocks and multi-line code", async () => {
@@ -230,7 +231,7 @@ describe("s-gw issues in the store", () => {
     expect(raw.audit.some((event: { type: string }) => event.type === "issue_report.filed")).toBe(true);
   });
 
-  it("merges an identical open title from the same agent as a repeat", async () => {
+  it("merges the same content from the same agent as a repeat", async () => {
     const store = new SecretStore(home);
     const first = await store.fileIssueReport(clean(), { agentName: "Codex" });
     const again = await store.fileIssueReport(clean({ title: "  approval NEVER arrives for an https request " }), { agentName: "Codex" });
@@ -248,13 +249,35 @@ describe("s-gw issues in the store", () => {
     expect(await store.listIssueReports("submitted")).toHaveLength(1);
   });
 
-  it("refuses a stored credential value pasted into a report", async () => {
+  it("masks stored credential values, short ones and ones inside longer words", async () => {
     const store = new SecretStore(home);
-    const value = "storedvaluewithoutanyshape";
-    await store.addSecret({ name: "synthetic", type: "password", value, policy: { injectEnv: "SYNTH_VALUE", allowedCommands: [process.execPath] } });
-    await expect(store.fileIssueReport(clean({ tried: `Exported SYNTH_VALUE=${value} myself.` }), { agentName: "Codex" }))
-      .rejects.toThrow(/matches a credential stored in s-gw/);
-    expect(await store.listIssueReports()).toHaveLength(0);
+    const policy = { injectEnv: "SYNTH_VALUE", allowedCommands: [process.execPath] };
+    await store.addSecret({ name: "long", type: "password", value: "storedvaluewithoutanyshape", policy });
+    await store.addSecret({ name: "seven", type: "password", value: "qzx7kpw", policy });
+    await store.addSecret({ name: "ten", type: "password", value: "mvq4trzk2p", policy });
+    await store.addSecret({ name: "four", type: "password", value: "zq4v", policy });
+    const filed = await store.fileIssueReport(clean({
+      tried: "Exported the storedvaluewithoutanyshape value, typed qzx7kpw, used build-mvq4trzk2p-final and pin zq4v."
+    }), { agentName: "Codex" });
+    expect(filed.report.tried).toBe("Exported the <credential> value, typed <credential>, used build-<credential>-final and pin <credential>.");
+    expect(filed.replaced).toContain("stored credential");
+    expect(filed.report.credentialCheck).toBeUndefined();
+  });
+
+  it("refuses a stored value split across two fields", async () => {
+    const store = new SecretStore(home);
+    await store.addSecret({ name: "split", type: "password", value: "pkwqzt", policy: { injectEnv: "SYNTH_VALUE", allowedCommands: [process.execPath] } });
+    await expect(store.fileIssueReport(clean({ expected: "The request runs pkw", actual: "qzt stays pending." }), { agentName: "Codex" }))
+      .rejects.toThrow(/fields read together contains a value that matches a credential stored in s-gw/);
+  });
+
+  it("keeps a different report under the same title as its own issue", async () => {
+    const store = new SecretStore(home);
+    const first = await store.fileIssueReport(clean(), { agentName: "Codex" });
+    const second = await store.fileIssueReport(clean({ whatHappened: "A different problem with the same title." }), { agentName: "Codex" });
+    expect(second.merged).toBe(false);
+    expect(second.report.id).not.toBe(first.report.id);
+    expect(second.report.whatHappened).toBe("A different problem with the same title.");
   });
 
   it("merges by content as well as title and caps repeat audit events", async () => {

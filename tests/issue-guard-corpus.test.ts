@@ -1,73 +1,47 @@
 import { readFileSync } from "node:fs";
-import path from "node:path";
 import { describe, expect, it } from "vitest";
-import { IssueReportRejected, plainTextBlock, sanitizeIssueReport, type IssueReportInput } from "../src/issue-report.js";
+import { IssueReportRejected, sanitizeIssueReport, type IssueReportInput } from "../src/issue-report.js";
+import { buildCorpus, CORPUS_PATH, corpusText, readCorpus, resolveFields } from "./issue-guard-corpus-build.js";
 
-// The s-gw.com intake runs this same file against its own guard, pinned by commit.
-type Value = string | { join: string[] };
-
-interface GuardCase {
-  name: string;
-  input: Record<string, Value>;
-  expect: "accept" | "refuse";
-  output?: Record<string, Value>;
-  replaced?: string[];
-  refusals?: Array<{ field: string; code: string }>;
-}
-
-interface Corpus {
-  version: number;
-  base: Record<string, string>;
-  guardCases: GuardCase[];
-  renderCases: Array<{ name: string; text: string; output: string }>;
-}
-
-const corpus = JSON.parse(
-  readFileSync(path.join(process.cwd(), "tests", "fixtures", "issue-guard-corpus.json"), "utf8")
-) as Corpus;
-
-function resolve(value: Value): string {
-  return typeof value === "string" ? value : value.join.join("");
-}
-
-function resolved(fields: Record<string, Value> = {}): Record<string, string> {
-  const out: Record<string, string> = {};
-  for (const [key, value] of Object.entries(fields)) out[key] = resolve(value);
-  return out;
-}
+// The s-gw.com intake pins this file by commit and SHA-256 and runs its own guard on it.
+const corpus = readCorpus();
 
 describe("shared issue guard corpus", () => {
-  it("has guard and render cases", () => {
-    expect(corpus.version).toBe(2);
-    expect(corpus.guardCases.length).toBeGreaterThan(60);
+  it("matches what the client sanitizer produces today", async () => {
+    const built = corpusText(await buildCorpus(corpus));
+    // out of date? run: npx tsx tests/issue-guard-corpus-build.ts --write, then review the diff
+    expect(readFileSync(CORPUS_PATH, "utf8")).toBe(built);
+  }, 60_000);
+
+  it("has hand-written, generated and render cases", () => {
+    expect(corpus.version).toBe(3);
+    expect(corpus.guardCases.length).toBeGreaterThan(70);
+    expect(corpus.generatedCases.length).toBeGreaterThan(60);
     expect(corpus.renderCases.length).toBeGreaterThan(5);
   });
 
-  it.each(corpus.guardCases.map((item) => [item.name, item] as const))("%s", async (_name, item) => {
-    const input = { ...corpus.base, ...resolved(item.input) } as unknown as IssueReportInput;
-    if (item.expect === "accept") {
-      const result = await sanitizeIssueReport(input);
-      const { kind, ...baseText } = corpus.base;
-      expect(result.report).toEqual({ kind: input.kind || kind, ...baseText, ...resolved(item.input), ...resolved(item.output) });
-      if (item.replaced) expect(result.replaced).toEqual(item.replaced);
-      return;
-    }
-    let error: unknown;
-    try {
-      await sanitizeIssueReport(input);
-    } catch (caught) {
-      error = caught;
-    }
-    expect(error, "expected a refusal").toBeInstanceOf(IssueReportRejected);
-    const got = (error as IssueReportRejected).issues.map(({ field, code }) => ({ field, code }));
-    expect(got).toEqual(item.refusals);
-    // a refusal names the problem, never the value
-    for (const value of Object.values(resolved(item.input))) {
-      if (value.length >= 16) expect((error as Error).message).not.toContain(value);
+  it("accepts every accepted output unchanged when it is filed again", async () => {
+    for (const item of [...corpus.guardCases, ...corpus.generatedCases]) {
+      if (item.expect !== "accept") continue;
+      const again = await sanitizeIssueReport(item.output as unknown as IssueReportInput);
+      expect(again.report, item.name).toEqual(item.output);
+      expect(again.replaced, item.name).toEqual([]);
     }
   });
 
-  it.each(corpus.renderCases.map((item) => [item.name, item] as const))("render: %s", (_name, item) => {
-    expect(plainTextBlock(item.text)).toBe(item.output);
+  it("never names the refused value in a refusal", async () => {
+    for (const item of [...corpus.guardCases, ...corpus.generatedCases]) {
+      if (item.expect !== "refuse") continue;
+      let message = "";
+      try {
+        await sanitizeIssueReport({ ...corpus.base, ...resolveFields(item.input) } as unknown as IssueReportInput);
+      } catch (error) {
+        expect(error, item.name).toBeInstanceOf(IssueReportRejected);
+        message = (error as Error).message;
+      }
+      for (const value of Object.values(resolveFields(item.input))) {
+        if (value.length >= 16 && !corpus.base.title.includes(value)) expect(message, item.name).not.toContain(value);
+      }
+    }
   });
 });
