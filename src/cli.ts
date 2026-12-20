@@ -15,6 +15,7 @@ import { BROWSER_ENROLLMENT_HELP, handleBrowserEnrollmentCommand } from "./brows
 import { unknownCommandMessage } from "./command-suggest.js";
 import { startConsoleServer } from "./console-server.js";
 import { executeApprovedRequest, executeReusablePermit } from "./executor.js";
+import { buildHttpRequestAction } from "./http-action.js";
 import {
   buildEnvCommandAction,
   buildSshSessionAction,
@@ -85,6 +86,7 @@ import type {
   ApprovalPolicyConditions,
   CommandEnvBinding,
   HandleSummary,
+  HttpRequestSpec,
   SecretPolicy,
   RequestRecord,
   RequestState,
@@ -343,6 +345,8 @@ async function main(): Promise<void> {
         injectEnv: getFlag(parsed.flags, "inject-env"),
         allowedCommands: getFlagList(parsed.flags, "allow-command"),
         allowedDestinations: getFlagList(parsed.flags, "allow-destination"),
+        allowedPaths: getFlagList(parsed.flags, "allow-path"),
+        allowedPins: getFlagList(parsed.flags, "allow-pin"),
         maxOutputBytes: numericFlag(parsed.flags, "max-output-bytes", 16_384)
       }
     });
@@ -368,6 +372,8 @@ async function main(): Promise<void> {
         injectEnv: getFlag(parsed.flags, "inject-env"),
         allowedCommands: getFlagList(parsed.flags, "allow-command"),
         allowedDestinations: getFlagList(parsed.flags, "allow-destination"),
+        allowedPaths: getFlagList(parsed.flags, "allow-path"),
+        allowedPins: getFlagList(parsed.flags, "allow-pin"),
         maxOutputBytes: numericFlag(parsed.flags, "max-output-bytes", 16_384)
       }
     });
@@ -397,6 +403,8 @@ async function main(): Promise<void> {
         injectEnv: getFlag(parsed.flags, "inject-env"),
         allowedCommands: getFlagList(parsed.flags, "allow-command"),
         allowedDestinations: getFlagList(parsed.flags, "allow-destination"),
+        allowedPaths: getFlagList(parsed.flags, "allow-path"),
+        allowedPins: getFlagList(parsed.flags, "allow-pin"),
         maxOutputBytes: numericFlag(parsed.flags, "max-output-bytes", 16_384)
       }
     });
@@ -438,6 +446,18 @@ async function main(): Promise<void> {
     const destination = getFlag(parsed.flags, "destination");
     if (!destination) throw new Error("Exact HTTPS destination host[:port] is required.");
     printJson(await store.allowDestination(third, destination));
+    return;
+  }
+
+  if (first === "secret" && second === "allow-path") {
+    if (!third) throw new Error("Secret handle is required.");
+    printJson(await store.allowPath(third, requireFlag(parsed.flags, "path")));
+    return;
+  }
+
+  if (first === "secret" && second === "allow-pin") {
+    if (!third) throw new Error("Secret handle is required.");
+    printJson(await store.allowCertificatePin(third, requireFlag(parsed.flags, "sha256")));
     return;
   }
 
@@ -622,6 +642,15 @@ async function main(): Promise<void> {
     return;
   }
 
+  if (first === "request" && second === "http") {
+    const handle = third || requireFlag(parsed.flags, "handle");
+    const secret = await store.getSecretRecord(handle);
+    const spec = httpSpecFromFlags(parsed.flags);
+    const action = buildHttpRequestAction(spec, numericFlag(parsed.flags, "timeout-ms", 30_000), secret.policy.injectEnv);
+    printJson(await store.createRequest(handle, action, getFlag(parsed.flags, "reason") || "Local CLI HTTPS request"));
+    return;
+  }
+
   if (first === "request" && second === "env-command") {
     const handle = third || requireFlag(parsed.flags, "handle");
     const action = buildEnvCommandAction({
@@ -642,6 +671,30 @@ async function main(): Promise<void> {
   }
 
   throw new Error(unknownCommandMessage(parsed.command));
+}
+
+function httpSpecFromFlags(flags: ParsedArgs["flags"]): HttpRequestSpec {
+  const authKind = getFlag(flags, "auth") || "bearer";
+  let auth: HttpRequestSpec["auth"];
+  if (authKind === "bearer") auth = { kind: "bearer" };
+  else if (authKind === "header") auth = { kind: "header", name: requireFlag(flags, "auth-header") };
+  else if (authKind === "basic") auth = { kind: "basic", username: requireFlag(flags, "username") };
+  else throw new Error("--auth must be bearer, header or basic.");
+  const headers: Record<string, string> = {};
+  for (const item of getFlagList(flags, "header")) {
+    const colon = item.indexOf(":");
+    if (colon < 1) throw new Error("--header must look like Name: value.");
+    headers[item.slice(0, colon).trim()] = item.slice(colon + 1).trim();
+  }
+  const pin = getFlag(flags, "pin-sha256");
+  const body = getFlag(flags, "body");
+  return {
+    url: requireFlag(flags, "url"),
+    method: (getFlag(flags, "method") || "GET").toUpperCase() as HttpRequestSpec["method"],
+    headers, auth,
+    ...(body !== undefined ? { body } : {}),
+    ...(pin !== undefined ? { pinSha256: pin } : {})
+  };
 }
 
 function parseArgs(args: string[]): ParsedArgs {
@@ -693,6 +746,18 @@ const valueFlags = new Set([
   "allow-write",
   "deny-read",
   "allow-destination",
+  "allow-path",
+  "allow-pin",
+  "auth",
+  "path",
+  "sha256",
+  "url",
+  "method",
+  "header",
+  "auth-header",
+  "username",
+  "body",
+  "pin-sha256",
   "destination",
   "action-kind",
   "approved-ttl-ms",

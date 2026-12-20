@@ -30,6 +30,17 @@ s-gw secret allow-destination HANDLE --destination api.example.com
 
 Use `sgw_request_http` with the handle, full HTTPS URL, method, headers, optional body, and bearer, named-header, or basic authentication. s-gw displays that exact operation for local approval, opens the TLS connection to the service, attaches the credential, and returns a sanitized response. Redirects, credential echoing, response token fields, and ambiguous request headers are restricted. It does not terminate the agent's TLS connections or mint certificates.
 
+Lab endpoints with a self-signed certificate can be reached without weakening ordinary trust. Pass `pinSha256` to `sgw_request_http`, or `--pin-sha256` to `s-gw request http HANDLE --url URL`, and s-gw trusts that one certificate for that request only: it completes the TLS handshake, compares the certificate's SHA-256 fingerprint, and writes no header or credential unless it matches. A pinned request skips the CA chain and hostname checks, so the pin is the whole trust decision; the approval screen marks the request as pinned and shows the full fingerprint, and the pin is part of the exact request that a grant or policy matches. Requests without a pin keep normal certificate verification. Redirects are never followed, pinned or not.
+
+Narrow a handle with path and pin allowlists through the trusted operator CLI (or `--allow-path` and `--allow-pin` when adding the handle):
+
+```sh
+s-gw secret allow-path HANDLE --path /api/v1
+s-gw secret allow-pin HANDLE --sha256 HEX_FINGERPRINT
+```
+
+A path rule matches that path and everything below it on a segment boundary. s-gw checks the path it will actually send, after dot segments are resolved, and refuses encoded slashes, backslashes, dots and percent signs in the path when a handle limits paths. Rules themselves must be absolute and free of dot segments, encoding, query and fragment. When a handle lists pins, a pinned request must use one of them; unpinned requests are unaffected. Both limits are checked again at execution time.
+
 Use `sgw_request_ssh_session` for a bounded remote command or `sgw_request_ssh_transfer` for an upload. Approved files are hashed and copied into protected storage before connecting. A named pipe is approved by path and destination; its bytes are produced during execution. There is no added upload size limit. Credential paths and explicit read denies cannot be uploaded. These sandbox operations use individual connections with revocation monitoring. Ordinary SSH keeps its existing session behavior.
 
 ## Approval stays outside the sandbox

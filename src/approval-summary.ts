@@ -346,7 +346,8 @@ function describeHttp(request: RequestRecord): Described {
   } catch {
     // keep the raw string; normalizeHttpRequest already validated it on create
   }
-  return { action: `send ${http.method} to ${location}`, interpreted: true, destination: location };
+  const marker = http.pinSha256 ? " (pinned self-signed certificate)" : "";
+  return { action: `send ${http.method} to ${location}${marker}`, interpreted: true, destination: location };
 }
 
 async function maskUrl(raw: string, matcher?: StoredSecretMatcher | null): Promise<{ text: string; hidden: number }> {
@@ -435,7 +436,7 @@ function scopePreview(request: RequestRecord, context: ApprovalSummaryContext, c
     rows.push({
       label: "Request",
       value: action.kind === "http_request"
-        ? "only this exact method, URL, headers and body"
+        ? `only this exact method, URL, headers and body${action.http?.pinSha256 ? ", and certificate sha256:" + action.http.pinSha256 : ""}`
         : "only this exact command, arguments and timeout"
     });
   } else {
@@ -507,6 +508,10 @@ export async function buildApprovalSummary(request: RequestRecord, context: Appr
     hidden += maskedUrl.hidden;
     described = { ...http, action: maskedAction.text, destination: http.destination ? (await maskText(http.destination, matcher)).text : undefined };
     details = `${action.http.method} ${maskedUrl.text}`;
+    if (action.http.pinSha256) details += `\nCertificate pin: sha256:${action.http.pinSha256} (only this exact certificate is trusted; hostname and CA checks are skipped)`;
+    const scope = handle?.policy;
+    if (scope?.allowedPaths?.length) details += `\nPolicy paths: ${scope.allowedPaths.join(", ")}`;
+    if (scope?.allowedPins?.length) details += `\nPolicy certificate pins: ${scope.allowedPins.map(pin => `sha256:${pin}`).join(", ")}`;
   } else if (action.kind === "ssh_session") {
     const masked = await maskArguments(rawArgs, matcher);
     hidden += masked.hidden;

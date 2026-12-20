@@ -106,7 +106,7 @@ Report suspected boundary failures through the private process in [SECURITY.md](
 
 ## Opt-in Anthropic mode
 
-The agent process is confined by Anthropic sandbox-runtime. Its MCP client reaches an authenticated loopback broker that owns approved SSH and HTTPS operations outside confinement. Credentials are resolved only by s-gw. HTTPS uses destination TLS directly; no interception certificate or TLS credential replacement is added.
+The agent process is confined by Anthropic sandbox-runtime. Its MCP client reaches an authenticated loopback broker that owns approved SSH and HTTPS operations outside confinement. Credentials are resolved only by s-gw. HTTPS uses destination TLS directly; no interception certificate or TLS credential replacement is added. A request may pin one self-signed certificate by SHA-256 for lab endpoints; the pin is verified before any credential is written, is part of the approved request, and replaces chain and hostname trust for that request only. Per-handle path and pin allowlists are enforced at request creation and again at execution.
 
 Approvals for owned operations bind their complete operation scope. The executor rechecks active authorization and monitors revocation. Regular SSH uploads use a digest-verified copy in the denied store directory before connecting. Named pipe approvals bind the path and destination; the producer controls the streamed content. Explicit read denies are also applied to the upload broker. Ordinary execution and SSH session semantics are unchanged.
 

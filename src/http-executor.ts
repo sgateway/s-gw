@@ -1,7 +1,8 @@
 import { createHash } from "node:crypto";
 import { lookup } from "node:dns/promises";
 import { isIP } from "node:net";
-import { request as httpsRequest } from "node:https";
+import { Agent as HttpsAgent, request as httpsRequest } from "node:https";
+import { connect as tlsConnect, type TLSSocket } from "node:tls";
 import { validateHeaderValue } from "node:http";
 import { assertHttpDestination, normalizeHttpRequest } from "./http-action.js";
 import { captureHeadroomBytes, sanitizeCapturedOutput, SGW_OUTPUT_TRUNCATED } from "./output-redaction.js";
@@ -55,19 +56,14 @@ export async function runOwnedHttpRequest(store: SecretStore, record: RequestRec
     const literal = isIP(host);
     const maxOutput = Math.min(secret.policy.maxOutputBytes || 16_384, 1_048_576);
     const captureLimit = maxOutput + captureHeadroomBytes(pairs.map(pair => pair.value));
+    // A pinned certificate is checked on a finished handshake, before any header or body is written.
+    const verified = spec.pinSha256 ? await connectPinned(url, host, literal, spec.pinSha256, controller.signal) : undefined;
     const result = await new Promise<{ status: number; body: string; truncated: boolean }>((resolve, reject) => {
       const req = httpsRequest(url, {
         method: spec.method, headers, agent: false, signal: controller.signal,
         rejectUnauthorized: true, ca: options.ca,
-        lookup: (hostname, opts, callback) => {
-          // Pin the validated result: TLS still verifies the requested hostname.
-          void lookup(hostname, { all: true }).then(addresses => {
-            if (!addresses.length || addresses.some(item => !httpAddressAllowed(item.address, false))) throw new Error("HTTPS destination resolves to a restricted address.");
-            const chosen = addresses[0];
-            if (opts.all) callback(null, [chosen]);
-            else callback(null, chosen.address, chosen.family);
-          }).catch(error => callback(error, "", 4));
-        }
+        lookup: pinnedLookup,
+        ...(verified ? { agent: oneSocketAgent(verified) } : {})
       }, response => {
         const chunks: Buffer[] = [];
         let size = 0;
@@ -109,6 +105,43 @@ export async function runOwnedHttpRequest(store: SecretStore, record: RequestRec
     const message = controller.signal.aborted ? (controller.signal.reason as Error).message : error instanceof Error ? error.message : "HTTPS operation failed.";
     throw new Error(sanitizeCapturedOutput(message, pairs, 16_384).text);
   } finally { clearTimeout(timeout); clearInterval(monitor); }
+}
+
+// Resolve once and keep the validated address; TLS still checks the requested hostname when unpinned.
+function pinnedLookup(hostname: string, opts: { all?: boolean }, callback: (...args: any[]) => void): void {
+  void lookup(hostname, { all: true }).then(addresses => {
+    if (!addresses.length || addresses.some(item => !httpAddressAllowed(item.address, false))) throw new Error("HTTPS destination resolves to a restricted address.");
+    const chosen = addresses[0];
+    if (opts.all) callback(null, [chosen]);
+    else callback(null, chosen.address, chosen.family);
+  }).catch(error => callback(error, "", 4));
+}
+
+async function connectPinned(url: URL, host: string, literal: number, pin: string, signal: AbortSignal): Promise<TLSSocket> {
+  if (literal && !httpAddressAllowed(host, true)) throw new Error("HTTPS destination address is restricted.");
+  const socket = await new Promise<TLSSocket>((resolve, reject) => {
+    // Trust is the exact certificate, so the usual chain and hostname checks are replaced by the pin comparison below.
+    const raw = tlsConnect({
+      host, port: Number(url.port || 443), rejectUnauthorized: false, ALPNProtocols: ["http/1.1"],
+      ...(literal ? {} : { servername: host }), lookup: pinnedLookup as never
+    });
+    const onAbort = () => { raw.destroy(); reject(signal.reason instanceof Error ? signal.reason : new Error("HTTPS operation aborted.")); };
+    signal.addEventListener("abort", onAbort, { once: true });
+    raw.once("error", reject);
+    raw.once("secureConnect", () => { signal.removeEventListener("abort", onAbort); raw.removeListener("error", reject); resolve(raw); });
+  });
+  const seen = (socket.getPeerCertificate().fingerprint256 || "").replace(/:/g, "").toLowerCase();
+  if (seen !== pin) {
+    socket.destroy();
+    throw new Error("HTTPS certificate does not match the approved SHA-256 pin. No credential was sent.");
+  }
+  return socket;
+}
+
+function oneSocketAgent(socket: TLSSocket): HttpsAgent {
+  const agent = new HttpsAgent();
+  (agent as unknown as { createConnection: () => TLSSocket }).createConnection = () => socket;
+  return agent;
 }
 
 export function httpAddressAllowed(address: string, literal: boolean): boolean {
