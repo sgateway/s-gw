@@ -2,6 +2,16 @@
 
 Notable changes to s-gw are documented here. The project follows [Semantic Versioning](https://semver.org/) once public releases begin.
 
+## 0.2.1 - 2026-12-20
+
+### Credentials
+
+- The console Add credential dialog now works like a password manager. Pick a type (GitHub token, AWS access key, AI API key, SSH key, Database, Login, other API token, Password or Custom) and the template fills in labelled fields, a suggested name, environment variables and allowed commands. You can also paste a key into the dialog: common shapes such as GitHub, GitLab, npm, Slack, Stripe, OpenAI, Anthropic, Google and AWS keys and database connection URLs pick the matching template and pre-fill it.
+- Templates can be extended with custom fields of eight kinds (text, secret, username, URL, email, date, multi-line key and one-time code) that can be added, removed and reordered. Each secret field (secret, multi-line key, one-time code) is stored as its own handle, linked to the first one in the same way 1Password companion imports are linked. Non-secret fields, an optional expiry date, notes and tags are kept as details on the handle; handles created without them keep their previous shape.
+- After saving, the dialog lists the new handles, their allowed commands, approval behaviour and expiry, a line to give the agent, and offers Add another or Set approval rule (which opens a prefilled policy form).
+- "Link the item instead" links a 1Password item, with its companion fields, instead of pasting the value. It uses the same single-item import as `s-gw onepassword import --item`.
+- The previous single-value form is still available as "Use the single-value form", with its existing check, retry and discard behaviour.
+
 ## 0.2.0 - 2026-12-19
 
 ### Security
