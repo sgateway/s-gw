@@ -169,6 +169,15 @@ import {
 import { credentialBackendLabel, credentialProviderPresentation } from "@/lib/credential-presentation";
 import { addDemoData, DEMO_DATA_STORAGE_KEY } from "@/lib/demo-data";
 import { agentMissingParts, agentSetupTitle, agentStateCounts } from "@/lib/agent-status";
+import {
+  canBulkDecide,
+  pruneSelection,
+  runBulkDecision,
+  summarizeOutcomes,
+  toggleAllVisible,
+  type BulkDecision,
+  type BulkOutcome
+} from "@/lib/bulk-decisions";
 import { findShadowingPolicyRule, policyAllowsAnyEnvCommand } from "../../policy-order";
 import {
   badgeCount,
@@ -1395,6 +1404,19 @@ function ApprovalsView({ state, setApproval, search, setSearch, metadataSearch, 
 }) {
   const [decidingId, setDecidingId] = React.useState<string | null>(null);
   const decidingRef = React.useRef(false);
+  // Selection is opt-in so the default queue, its columns and its keyboard order stay as they were.
+  const [selecting, setSelecting] = React.useState(false);
+  const [selected, setSelected] = React.useState<Set<string>>(() => new Set());
+  const [bulkConfirm, setBulkConfirm] = React.useState<BulkDecision | null>(null);
+  const [bulkRunning, setBulkRunning] = React.useState(false);
+  const [bulkOutcomes, setBulkOutcomes] = React.useState<BulkOutcome[] | null>(null);
+  const latestState = React.useRef(state);
+  latestState.current = state;
+
+  React.useEffect(() => {
+    const pending = new Set(state.pendingRequests.map((request) => request.id));
+    setSelected((prev) => pruneSelection(prev, state.requests, pending));
+  }, [state]);
 
   // Each click posts for that one request ID; the daemon re-checks it is still pending before deciding.
   async function decideRow(request: RequestRecord, approving: boolean) {
@@ -1423,6 +1445,51 @@ function ApprovalsView({ state, setApproval, search, setSearch, metadataSearch, 
     next?.focus();
   }
 
+  // Same per-request endpoints as the row buttons, one at a time; the daemon rechecks each one.
+  async function runBulk(decision: BulkDecision) {
+    if (decidingRef.current) return;
+    const ids = selectedIds;
+    if (!ids.length) return;
+    decidingRef.current = true;
+    setBulkRunning(true);
+    setBulkOutcomes([]);
+    let outcomes: BulkOutcome[] = [];
+    try {
+      outcomes = await runBulkDecision(
+        ids,
+        decision,
+        () => ({
+          requests: latestState.current.requests,
+          pendingIds: new Set(latestState.current.pendingRequests.map((request) => request.id))
+        }),
+        (request, id) => request ? `${request.agentName || "Agent"} · ${commandName(request)} · ${requestTarget(request)}` : id,
+        {
+          approveOnce: (request) => approveRequest(request, { mode: "per-transaction", agentScope: "same-agent" }),
+          deny: (request) => denyRequest(request)
+        },
+        (partial) => setBulkOutcomes(partial)
+      );
+    } finally {
+      decidingRef.current = false;
+      setBulkRunning(false);
+    }
+    setBulkOutcomes(outcomes);
+    setSelected(new Set());
+    const summary = summarizeOutcomes(outcomes);
+    if (outcomes.some((outcome) => outcome.kind === "failed" || outcome.kind === "unknown")) toast.warning(summary);
+    else toast.success(summary);
+    await onDecided().catch(() => undefined);
+  }
+
+  function toggleRow(id: string, on: boolean) {
+    setSelected((prev) => {
+      const next = new Set(prev);
+      if (on) next.add(id);
+      else next.delete(id);
+      return next;
+    });
+  }
+
   const searchInput = React.useRef<HTMLInputElement>(null);
   const metadataDetails = React.useRef<HTMLDetailsElement>(null);
   const metadataInput = useSearchInput(metadataSearch);
@@ -1434,6 +1501,16 @@ function ApprovalsView({ state, setApproval, search, setSearch, metadataSearch, 
     ...matches.filter((request) => pendingIds.has(request.id)),
     ...matches.filter((request) => !pendingIds.has(request.id))
   ];
+  const selectableRows = rows.filter((request) => canBulkDecide(request, pendingIds));
+  const selectedIds = state.requests.filter((request) => selected.has(request.id) && canBulkDecide(request, pendingIds)).map((request) => request.id);
+  const selectedVisible = selectableRows.filter((request) => selected.has(request.id)).length;
+  const hiddenSelected = selectedIds.length - selectedVisible;
+  const allVisibleSelected = selectableRows.length > 0 && selectedVisible === selectableRows.length;
+  const someVisibleSelected = selectedVisible > 0 && !allVisibleSelected;
+  const busy = bulkRunning || decidingId !== null;
+  const selectionText = selectedIds.length
+    ? `${selectedIds.length} of ${state.pendingRequests.length} pending selected${hiddenSelected ? ` (${hiddenSelected} hidden by search)` : ""}`
+    : "No requests selected";
   return (
     <PageFrame title="Approvals" description="Queue previews can omit command arguments and credential bindings. Target text comes from the request.">
       <div className="flex flex-wrap items-start gap-2">
@@ -1461,8 +1538,54 @@ function ApprovalsView({ state, setApproval, search, setSearch, metadataSearch, 
           {search ? (
             <Button variant="outline" onClick={() => { setSearch(""); searchInput.current?.focus(); }}>Clear search</Button>
           ) : null}
+          {selecting || selectableRows.length > 0 ? (
+            <Button
+              variant="outline"
+              data-bulk-mode=""
+              aria-pressed={selecting}
+              disabled={bulkRunning}
+              onClick={() => {
+                if (selecting) setSelected(new Set());
+                setSelecting(!selecting);
+              }}
+            >
+              {selecting ? "Done selecting" : "Select"}
+            </Button>
+          ) : null}
         </div>
       </div>
+      {selecting ? (
+        <div className="flex flex-wrap items-center gap-2 rounded-md border bg-card px-3 py-2" data-bulk-toolbar>
+          <label className="flex cursor-pointer items-center gap-2 text-sm">
+            <input
+              type="checkbox"
+              className="h-4 w-4"
+              data-bulk-select-all=""
+              checked={allVisibleSelected}
+              ref={(el) => { if (el) el.indeterminate = someVisibleSelected; }}
+              disabled={busy || selectableRows.length === 0}
+              onChange={() => setSelected((prev) => toggleAllVisible(prev, selectableRows, pendingIds))}
+            />
+            <span>Select all visible ({selectableRows.length})</span>
+          </label>
+          <span className="text-sm text-muted-foreground" data-bulk-count role="status">{selectionText}</span>
+          <span className="ml-auto inline-flex flex-wrap gap-2">
+            {selectedIds.length ? (
+              <Button size="sm" variant="ghost" data-bulk-clear="" disabled={busy} onClick={() => setSelected(new Set())}>Clear selection</Button>
+            ) : null}
+            <Button size="sm" data-bulk-approve="" disabled={busy || selectedIds.length === 0} onClick={() => setBulkConfirm("approve-once")}>
+              {bulkRunning ? <Loader2 className="mr-1 h-3 w-3 animate-spin" /> : null}
+              Approve once ({selectedIds.length})
+            </Button>
+            <Button size="sm" variant="destructive" data-bulk-deny="" disabled={busy || selectedIds.length === 0} onClick={() => setBulkConfirm("deny")}>
+              Deny ({selectedIds.length})
+            </Button>
+          </span>
+        </div>
+      ) : null}
+      {bulkOutcomes && bulkOutcomes.length ? (
+        <BulkOutcomePanel outcomes={bulkOutcomes} running={bulkRunning} onDismiss={() => setBulkOutcomes(null)} />
+      ) : null}
       {rows.length === 0 ? (
         <p className="text-sm text-muted-foreground">
           {search.trim() || metadataSearch.trim() ? "No requests match this search." : stale ? "No requests in the last loaded queue." : "New requests will appear here for review."}
@@ -1472,6 +1595,7 @@ function ApprovalsView({ state, setApproval, search, setSearch, metadataSearch, 
         <Table>
           <TableHeader>
             <TableRow>
+              {selecting ? <TableHead className="w-8"><span className="sr-only">Select</span></TableHead> : null}
               <TableHead>Agent</TableHead>
               <TableHead>Command</TableHead>
               <TableHead>Target</TableHead>
@@ -1485,7 +1609,22 @@ function ApprovalsView({ state, setApproval, search, setSearch, metadataSearch, 
               const historical = !request.demo && request.state !== "pending";
               const canDecideRow = !request.demo && request.state === "pending" && pendingIds.has(request.id);
               return (
-                <TableRow key={request.id} className="cursor-pointer" onClick={(event) => setApproval(request, event.currentTarget.querySelector<HTMLElement>("[data-review-request]"))}>
+                <TableRow key={request.id} className="cursor-pointer" data-state={selected.has(request.id) ? "selected" : undefined} onClick={(event) => setApproval(request, event.currentTarget.querySelector<HTMLElement>("[data-review-request]"))}>
+                  {selecting ? (
+                    <TableCell className="w-8" onClick={(event) => event.stopPropagation()}>
+                      {canDecideRow ? (
+                        <input
+                          type="checkbox"
+                          className="h-4 w-4 cursor-pointer"
+                          data-bulk-select=""
+                          aria-label={`Select pending request, row ${index + 1}`}
+                          checked={selected.has(request.id)}
+                          disabled={busy}
+                          onChange={(event) => toggleRow(request.id, event.target.checked)}
+                        />
+                      ) : null}
+                    </TableCell>
+                  ) : null}
                   <TableCell className="font-medium">
                     <span className="flex items-center gap-2">
                       <AgentIcon name={request.agentName} className="h-7 w-7" />
@@ -1521,7 +1660,7 @@ function ApprovalsView({ state, setApproval, search, setSearch, metadataSearch, 
                         <Button
                           size="sm"
                           data-row-approve=""
-                          disabled={decidingId !== null}
+                          disabled={busy}
                           aria-label={`Approve pending request once, row ${index + 1}`}
                           onClick={(event) => { event.stopPropagation(); void decideRow(request, true); }}
                         >
@@ -1532,7 +1671,7 @@ function ApprovalsView({ state, setApproval, search, setSearch, metadataSearch, 
                           size="sm"
                           variant="destructive"
                           data-row-deny=""
-                          disabled={decidingId !== null}
+                          disabled={busy}
                           aria-label={`Deny pending request, row ${index + 1}`}
                           onClick={(event) => { event.stopPropagation(); void decideRow(request, false); }}
                         >
@@ -1547,7 +1686,71 @@ function ApprovalsView({ state, setApproval, search, setSearch, metadataSearch, 
           </TableBody>
         </Table>
       </DataCard>
+      <AlertDialog open={bulkConfirm !== null} onOpenChange={(open) => !open && setBulkConfirm(null)}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>
+              {bulkConfirm === "deny"
+                ? `Deny ${selectedIds.length} request${selectedIds.length === 1 ? "" : "s"}?`
+                : `Approve ${selectedIds.length} request${selectedIds.length === 1 ? "" : "s"} once?`}
+            </AlertDialogTitle>
+            <AlertDialogDescription>
+              {bulkConfirm === "deny"
+                ? "Each selected request is denied on its own. Requests that already settled are left as they are."
+                : "Each selected request gets a one-time approval for its own run only. No session or standing grant is created. Requests that already settled are left as they are."}
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>Cancel</AlertDialogCancel>
+            <AlertDialogAction
+              data-bulk-confirm=""
+              className={bulkConfirm === "deny" ? "bg-destructive text-white hover:bg-destructive/90" : undefined}
+              onClick={() => {
+                const decision = bulkConfirm;
+                setBulkConfirm(null);
+                if (decision) void runBulk(decision);
+              }}
+            >
+              {bulkConfirm === "deny" ? "Deny selected" : "Approve selected once"}
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
     </PageFrame>
+  );
+}
+
+const BULK_OUTCOME_LABEL: Record<BulkOutcome["kind"], string> = {
+  approved: "Approved",
+  denied: "Denied",
+  settled: "Already settled",
+  failed: "Failed",
+  unknown: "Unknown"
+};
+
+function BulkOutcomePanel({ outcomes, running, onDismiss }: { outcomes: BulkOutcome[]; running: boolean; onDismiss: () => void }) {
+  const needsLook = outcomes.some((outcome) => outcome.kind === "unknown");
+  return (
+    <div className="rounded-md border bg-card p-3 text-sm" data-bulk-outcomes aria-live="polite">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <p className="font-medium">{running ? `Submitting… ${outcomes.length} done` : `Bulk result: ${summarizeOutcomes(outcomes)}`}</p>
+        {!running ? <Button size="sm" variant="ghost" data-bulk-dismiss="" onClick={onDismiss}>Dismiss</Button> : null}
+      </div>
+      {needsLook && !running ? (
+        <p className="mt-1 text-muted-foreground">Unknown results were not retried. Check those requests in the queue or Activity before deciding again.</p>
+      ) : null}
+      <ul className="mt-2 space-y-1">
+        {outcomes.map((outcome) => (
+          <li key={outcome.id} className="flex flex-wrap items-baseline gap-2" data-bulk-outcome={outcome.kind} data-bulk-outcome-id={outcome.id}>
+            <Badge variant={outcome.kind === "failed" || outcome.kind === "unknown" ? "destructive" : outcome.kind === "settled" ? "secondary" : "outline"}>
+              {BULK_OUTCOME_LABEL[outcome.kind]}
+            </Badge>
+            <span className="truncate">{outcome.label}</span>
+            <span className="text-muted-foreground">{outcome.detail}</span>
+          </li>
+        ))}
+      </ul>
+    </div>
   );
 }
 

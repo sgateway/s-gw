@@ -129,6 +129,7 @@ export interface RequestRecord {
   createdAt: string;
   updatedAt: string;
   approvedAt?: string;
+  approvalSource?: "manual" | "policy";
   deniedAt?: string;
   executedAt?: string;
   error?: string;
