@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmodSync, closeSync, constants, fstatSync, openSync, readFileSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { closeSync, fchmodSync, constants, fstatSync, ftruncateSync, openSync, readFileSync, symlinkSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
 import { chmod, mkdir, mkdtemp, open, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -92,8 +92,12 @@ describe("helper SHA-256 pin: staging", () => {
 
     // A tampered cached copy is replaced, not trusted.
     writeFileSync(helper, script("v1"));
-    chmodSync(staged, 0o700);
-    writeFileSync(staged, script("TAMPERED"));
+    // Tamper through one descriptor on the cached copy itself, so nothing can be swapped between opening and writing.
+    const tamperFd = openSync(staged, "r+");
+    try {
+      ftruncateSync(tamperFd, 0);
+      writeSync(tamperFd, script("TAMPERED"));
+    } finally { closeSync(tamperFd); }
     const again = stagePinnedHelper(home, helper, digest);
     expect(readFileSync(again, "utf8")).toBe(script("v1"));
   });
@@ -104,8 +108,14 @@ describe("helper SHA-256 pin: staging", () => {
     await mkdir(home, { mode: 0o700 });
     const digest = sha(script("v1"));
     const staged = stagePinnedHelper(home, helper, digest);
-    // Opening without following links succeeds only on a regular file; used to prove the result is not a link.
-    const assertRegular = (file: string) => { closeSync(openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW)); expect(readFileSync(file, "utf8")).toBe(script("v1")); };
+    // One no-follow descriptor decides both "regular file, not a link" and the content, so the path cannot change between them.
+    const assertRegular = (file: string) => {
+      const fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+      try {
+        expect(fstatSync(fd).isFile()).toBe(true);
+        expect(readFileSync(fd, "utf8")).toBe(script("v1"));
+      } finally { closeSync(fd); }
+    };
 
     // A symlink with the right bytes behind it is not the cached copy.
     const decoy = path.join(dir, "decoy.sh");
@@ -120,7 +130,8 @@ describe("helper SHA-256 pin: staging", () => {
     assertRegular(stagePinnedHelper(home, helper, digest));
 
     // Right bytes but group-writable is rebuilt with a private mode.
-    chmodSync(staged, 0o770);
+    const loosenFd = openSync(staged, "r+");
+    try { fchmodSync(loosenFd, 0o770); } finally { closeSync(loosenFd); }
     const rebuilt = stagePinnedHelper(home, helper, digest);
     const fd = openSync(rebuilt, "r");
     try { expect(fstatSync(fd).mode & 0o022).toBe(0); } finally { closeSync(fd); }
