@@ -15,6 +15,10 @@ Notable changes to s-gw are documented here. The project follows [Semantic Versi
 - The console Approvals page can approve once or deny several pending requests together. Turn on Select, tick rows or use Select all visible, then confirm. Each request is sent through the same per-request approve or deny call as its row button, so the daemon rechecks every one on its own. Bulk never offers timed, session or Always allow grants. After submit the page lists each request as approved, denied, already settled, failed (with the error) or unknown, and nothing uncertain is retried. The row Approve once, Deny and Review controls are unchanged.
 - `s-gw onepassword import --item <title or id>` imports one item instead of the whole vault, and dry runs mark each candidate `new` or `existing`.
 
+### Changed
+
+- The console Agents page (also in the macOS app) now shows each agent as a card with its logo, name, vendor where known, one sentence on what connecting it to s-gw gives, a single plain status chip (Connected, Update available, Not connected, Manual setup, or Needs attention for a conflict) and one action that matches it (Manage, Update, Connect, Set up or Review). Connected and update-available agents come first, then agents found but not connected, then a quieter "Not found on this Mac" group. The header line ("5 connected, 4 need an update") uses the same count as the sidebar badge. Config paths, MCP format, hooks, skill status and the "what is missing" text moved from the card into the connection sheet, which keeps every existing action and detail and now also lists the files s-gw writes.
+
 ### Fixed
 
 - Re-running `s-gw onepassword import` no longer resets existing 1Password handles. Before, a re-import cleared each matched handle's command allowlist, swapped its env name for the suggested one and reset its output limit. Existing handles now keep their policy unless `--inject-env`, `--allow-command` or `--max-output-bytes` is passed, and the output reports which handles were new and which already existed.
