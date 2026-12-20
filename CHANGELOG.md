@@ -12,6 +12,7 @@ Notable changes to s-gw are documented here. The project follows [Semantic Versi
 ### Added
 
 - The console has a Credential Usage page (also in the macOS app) that shows, for each credential, when it was last used, how many recorded uses it has, and which agents and commands used it. It lists never used and idle handles first, with an adjustable idle cutoff (30 days by default). When a credential is older than the retained request and audit history, it reads "No use recorded since <date>" instead of "Never used". Rows open the existing credential details, where edit and delete already live; there is no bulk delete.
+- The console Approvals page can approve once or deny several pending requests together. Turn on Select, tick rows or use Select all visible, then confirm. Each request is sent through the same per-request approve or deny call as its row button, so the daemon rechecks every one on its own. Bulk never offers timed, session or Always allow grants. After submit the page lists each request as approved, denied, already settled, failed (with the error) or unknown, and nothing uncertain is retried. The row Approve once, Deny and Review controls are unchanged.
 - `s-gw onepassword import --item <title or id>` imports one item instead of the whole vault, and dry runs mark each candidate `new` or `existing`.
 
 ### Fixed
