@@ -23,6 +23,7 @@ import {
   scanTextToOnePassword,
   type LocalSecretBackend
 } from "./gateway.js";
+import { normalizeSha256 } from "./helper-pin.js";
 import { anthropicSandboxReadiness } from "./anthropic-sandbox.js";
 import type { GuardRunOptions } from "./guard.js";
 import { guardStatus, prepareGuardedRun, runGuardedAgent } from "./guard.js";
@@ -342,6 +343,7 @@ async function main(): Promise<void> {
       policy: {
         injectEnv: getFlag(parsed.flags, "inject-env"),
         allowedCommands: getFlagList(parsed.flags, "allow-command"),
+        ...commandPinsFromFlags(parsed.flags),
         allowedDestinations: getFlagList(parsed.flags, "allow-destination"),
         maxOutputBytes: numericFlag(parsed.flags, "max-output-bytes", 16_384)
       }
@@ -367,6 +369,7 @@ async function main(): Promise<void> {
       policy: {
         injectEnv: getFlag(parsed.flags, "inject-env"),
         allowedCommands: getFlagList(parsed.flags, "allow-command"),
+        ...commandPinsFromFlags(parsed.flags),
         allowedDestinations: getFlagList(parsed.flags, "allow-destination"),
         maxOutputBytes: numericFlag(parsed.flags, "max-output-bytes", 16_384)
       }
@@ -396,6 +399,7 @@ async function main(): Promise<void> {
       policy: {
         injectEnv: getFlag(parsed.flags, "inject-env"),
         allowedCommands: getFlagList(parsed.flags, "allow-command"),
+        ...commandPinsFromFlags(parsed.flags),
         allowedDestinations: getFlagList(parsed.flags, "allow-destination"),
         maxOutputBytes: numericFlag(parsed.flags, "max-output-bytes", 16_384)
       }
@@ -444,7 +448,7 @@ async function main(): Promise<void> {
   if (first === "secret" && second === "allow-command") {
     const handle = third || requireFlag(parsed.flags, "handle");
     const command = getFlag(parsed.flags, "command") || SGW_SSH_SESSION_COMMAND;
-    printJson(await store.allowCommand(handle, command));
+    printJson(await store.allowCommand(handle, command, getFlag(parsed.flags, "sha256")));
     return;
   }
 
@@ -632,6 +636,8 @@ async function main(): Promise<void> {
       workingDir: getFlag(parsed.flags, "cwd"),
       timeoutMs: numericFlag(parsed.flags, "timeout-ms", 30_000)
     });
+    const requestedSha256 = getFlag(parsed.flags, "command-sha256");
+    if (requestedSha256) action.commandSha256 = normalizeSha256(requestedSha256);
     printJson(await store.createRequest(handle, action, getFlag(parsed.flags, "reason") || "Local CLI request"));
     return;
   }
@@ -733,6 +739,9 @@ const valueFlags = new Set([
   "recover",
   "ref",
   "resolved-command",
+  "command-sha256",
+  "allow-command-sha256",
+  "sha256",
   "secret-handle",
   "service",
   "server-name",
@@ -943,6 +952,23 @@ function secretType(input: string): SecretType {
   ];
 
   return allowed.includes(input as SecretType) ? (input as SecretType) : "unknown";
+}
+
+// --allow-command-sha256 /path/to/helper=HEX pins the helper's content for that allowed command.
+function commandPinsFromFlags(
+  flags: Record<string, string | boolean | string[]>
+): { commandSha256?: Record<string, string> } {
+  const items = getFlagList(flags, "allow-command-sha256");
+  if (!items.length) return {};
+  const pins: Record<string, string> = {};
+  for (const item of items) {
+    const split = item.lastIndexOf("=");
+    if (split < 1) {
+      throw new Error("--allow-command-sha256 must look like COMMAND=SHA256.");
+    }
+    pins[item.slice(0, split)] = normalizeSha256(item.slice(split + 1));
+  }
+  return { commandSha256: pins };
 }
 
 function approvalPolicySecretType(input: string): SecretType {
@@ -2125,6 +2151,7 @@ const approvalPolicyUpdateFlags = [
   "action-kind",
   "command",
   "resolved-command",
+  "command-sha256",
   "any-command",
   "inject-env",
   "working-dir",
@@ -2158,6 +2185,7 @@ function approvalPolicyConditionsFromFlags(
   } else {
     if (hasFlag(flags, "command")) conditions.commands = getFlagList(flags, "command");
     if (hasFlag(flags, "resolved-command")) conditions.resolvedCommands = getFlagList(flags, "resolved-command");
+    if (hasFlag(flags, "command-sha256")) conditions.commandSha256s = getFlagList(flags, "command-sha256");
   }
 
   return conditions;
@@ -2176,6 +2204,7 @@ function approvalPolicyConditionPatchFromFlags(
     "action-kind",
     "command",
     "resolved-command",
+    "command-sha256",
     "any-command",
     "inject-env",
     "working-dir",
@@ -2203,6 +2232,7 @@ function approvalPolicyConditionPatchFromFlags(
   } else {
     if (hasFlag(flags, "command")) patch.commands = getFlagList(flags, "command");
     if (hasFlag(flags, "resolved-command")) patch.resolvedCommands = getFlagList(flags, "resolved-command");
+    if (hasFlag(flags, "command-sha256")) patch.commandSha256s = getFlagList(flags, "command-sha256");
   }
   if (hasFlag(flags, "inject-env")) patch.injectEnvs = getFlagList(flags, "inject-env");
   if (hasFlag(flags, "working-dir") || hasFlag(flags, "cwd")) {
@@ -2542,12 +2572,12 @@ Commands:
   s-gw unlock keychain set --value-stdin
   s-gw unlock keychain delete
   s-gw unlock keychain repair
-  s-gw secret add --name NAME --type api-token --value-stdin --inject-env ENV --allow-command CMD
+  s-gw secret add --name NAME --type api-token --value-stdin --inject-env ENV --allow-command CMD [--allow-command-sha256 CMD=SHA256]
   s-gw secret add-keychain --name NAME --type api-token --value-stdin --inject-env ENV --allow-command CMD [--service SERVICE]
   s-gw secret add-1password --name NAME --type api-token --ref op://vault/item/field --inject-env ENV --allow-command CMD [--verify]
   s-gw secret list
   s-gw secret delete HANDLE
-  s-gw secret allow-command HANDLE [--command s-gw:ssh-session]
+  s-gw secret allow-command HANDLE [--command s-gw:ssh-session] [--sha256 HELPER_SHA256]
   s-gw secret allow-destination HANDLE --destination HOST[:PORT]
   s-gw secret set-inject-env HANDLE --inject-env ENV
   s-gw onepassword status
@@ -2563,7 +2593,7 @@ ${BROWSER_ENROLLMENT_HELP.trimEnd()}
   s-gw approval set --mode per-transaction|timed-session|login-session|always [--duration 15m]
   s-gw approval grants
   s-gw approval policy list
-  s-gw approval policy add --name NAME --decision allow|ask|deny [--handle HANDLE] [--binding ENV=HANDLE] [--agent Codex] [--command NAME] [--resolved-command /path/to/tool] [--any-command] [--action-kind env_command|ssh_session|http_request] [--duration 8h]
+  s-gw approval policy add --name NAME --decision allow|ask|deny [--handle HANDLE] [--binding ENV=HANDLE] [--agent Codex] [--command NAME] [--resolved-command /path/to/tool] [--command-sha256 SHA256] [--any-command] [--action-kind env_command|ssh_session|http_request] [--duration 8h]
   s-gw approval policy update --id POLICY_ID [--name NAME] [--decision allow|ask|deny] [--handle HANDLE] [--agent Codex] [--command NAME] [--resolved-command /path/to/tool] [--any-command] [--clear-expiry]
   s-gw approval policy arrange
   s-gw approval policy delete --id POLICY_ID

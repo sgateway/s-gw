@@ -6,6 +6,7 @@ import { access, chmod, lstat, mkdir, open, readFile, readdir, rename, rm, rmdir
 import path from "node:path";
 import { decryptSecret, encryptSecret, fingerprintSecret, shortId } from "./crypto.js";
 import { agentNameFromReason, requestAgentIdentity, requestAgentName, type AgentIdentity, type AgentIdentityContext } from "./agent-context.js";
+import { normalizeSha256, sha256OfHelper } from "./helper-pin.js";
 import { isAbsoluteCommand, resolveCommandExecutable, verifyPinnedCommand } from "./command-path.js";
 import { normalizeOnePasswordReference, readOnePasswordReference } from "./onepassword.js";
 import {
@@ -122,6 +123,7 @@ const approvalPolicyConditionFields: Array<keyof ApprovalPolicyConditions> = [
   "actionKinds",
   "commands",
   "resolvedCommands",
+  "commandSha256s",
   "injectEnvs",
   "workingDirs",
   "sshTargets",
@@ -560,7 +562,7 @@ export class SecretStore {
     return found ? summarizeSecret(found) : undefined;
   }
 
-  async allowCommand(handle: string, command: string): Promise<HandleSummary> {
+  async allowCommand(handle: string, command: string, sha256?: string): Promise<HandleSummary> {
     const trimmed = command.trim();
     if (!trimmed) {
       throw new Error("Command is required.");
@@ -574,7 +576,13 @@ export class SecretStore {
 
       const allowed = new Set(secret.policy.allowedCommands || []);
       allowed.add(trimmed);
-      secret.policy = normalizePolicy({ allowedCommands: [...allowed] }, secret.policy);
+      const pins = sha256
+        ? { ...(secret.policy.commandSha256 || {}), [normalizeCommandGrant(trimmed)]: sha256 }
+        : undefined;
+      secret.policy = normalizePolicy({
+        allowedCommands: [...allowed],
+        ...(pins ? { commandSha256: pins } : {})
+      }, secret.policy);
       secret.updatedAt = new Date().toISOString();
       store.audit.push(audit("secret.policy.updated", `Allowed ${trimmed} for ${secret.name}.`, handle));
       return summarizeSecret(secret);
@@ -3530,7 +3538,7 @@ function executionAdmissionContext(
   const loginSessionId = currentLoginSessionId();
   assertActionAllowed(secret, normalizedAction);
   assertBoundHandlesAllowed(store, handle, normalizedAction);
-  const admittedAction = actionForAdmission(normalizedAction);
+  const admittedAction = pinHelperDigest(store, secret, actionForAdmission(normalizedAction));
   assertCredentialBackedExecutableAllowed(admittedAction);
   const policyRule = matchingApprovalPolicyRuleForAction(store, secret, admittedAction, agent.name, now);
   const grant = activeApprovalGrant(store, handle, admittedAction, agent.name, now, loginSessionId);
@@ -3988,6 +3996,7 @@ function approvalActionKey(handle: string, action: CommandAction): string {
     kind: normalized.kind,
     command: normalizeCommandGrant(normalized.command),
     resolvedCommand: normalized.kind === "env_command" ? normalized.resolvedCommand || "" : "",
+    ...(normalized.kind === "env_command" && normalized.commandSha256 ? { commandSha256: normalized.commandSha256 } : {}),
     ...(normalized.kind === "env_command" ? { args: normalized.args } : {}),
     injectEnv: normalized.injectEnv,
     env: normalized.env || [],
@@ -4141,11 +4150,15 @@ function approvalPolicyMatches(
         !policyAllowsAnyEnvCommand(rule.conditions)) {
       return false;
     }
+    if (conditions.commandSha256s?.length &&
+        (!action.commandSha256 || !conditions.commandSha256s.includes(action.commandSha256))) {
+      return false;
+    }
     if (conditions.resolvedCommands?.length &&
         (!resolved || !conditions.resolvedCommands.some((candidate) => samePolicyExecutable(candidate, resolved)))) {
       return false;
     }
-  } else if (conditions.resolvedCommands?.length) {
+  } else if (conditions.resolvedCommands?.length || conditions.commandSha256s?.length) {
     return false;
   }
   if (conditions.injectEnvs?.length) {
@@ -4392,6 +4405,7 @@ function scopedAllowPolicyInput(request: RequestRecord, agent: string): AddAppro
       actionKinds: [action.kind],
       commands: [action.command],
       resolvedCommands: action.kind === "env_command" ? [action.resolvedCommand!] : [],
+      ...(action.kind === "env_command" && action.commandSha256 ? { commandSha256s: [action.commandSha256] } : {}),
       injectEnvs,
       workingDirs: action.workingDir ? [action.workingDir] : [],
       sshTargets: action.ssh?.target ? [action.ssh.target] : [],
@@ -4453,6 +4467,12 @@ function normalizeApprovalPolicyConditions(
     normalized.commands = strict
       ? commands.map((command) => normalizeCommandGrant(command))
       : commands.map((command) => safeNormalizeCommandGrant(command)).filter(Boolean) as string[];
+  }
+  if (input && hasOwn(input, "commandSha256s")) {
+    const digests = policyStringValues(input.commandSha256s, "commandSha256s", strict);
+    normalized.commandSha256s = strict
+      ? digests.map(normalizeSha256)
+      : digests.map((digest) => { try { return normalizeSha256(digest); } catch { return ""; } }).filter(Boolean);
   }
   if (input && hasOwn(input, "resolvedCommands")) {
     normalized.resolvedCommands = strict
@@ -4862,8 +4882,26 @@ function normalizePolicy(input?: Partial<SecretPolicy>, existing?: SecretPolicy)
     ...((input?.allowedDestinations ?? existing?.allowedDestinations)?.length ? {
       allowedDestinations: uniqueStrings((input?.allowedDestinations ?? existing?.allowedDestinations ?? []).map(parseAllowedDestination))
     } : {}),
+    ...commandPinsField(input?.commandSha256 ?? existing?.commandSha256, uniqueStrings(allowedCommands)),
     maxOutputBytes: input?.maxOutputBytes ?? existing?.maxOutputBytes ?? 16_384
   };
+}
+
+function commandPinsField(
+  pins: Record<string, string> | undefined,
+  allowedCommands: string[]
+): { commandSha256?: Record<string, string> } {
+  if (!pins) return {};
+  const allowed = new Set(allowedCommands.map((command) => normalizeCommandGrant(command)));
+  const out: Record<string, string> = {};
+  for (const [command, digest] of Object.entries(pins)) {
+    const grant = normalizeCommandGrant(command);
+    if (!allowed.has(grant)) {
+      throw new Error(`A SHA-256 pin was given for ${grant}, which is not one of the allowed commands.`);
+    }
+    out[grant] = normalizeSha256(digest);
+  }
+  return Object.keys(out).length ? { commandSha256: out } : {};
 }
 
 function normalizeAction(action: CommandAction): CommandAction {
@@ -4894,6 +4932,7 @@ function normalizeAction(action: CommandAction): CommandAction {
     kind,
     command: action.command,
     resolvedCommand: action.resolvedCommand,
+    ...(action.commandSha256 ? { commandSha256: normalizeSha256(action.commandSha256) } : {}),
     args: Array.isArray(action.args) ? action.args : [],
     injectEnv: action.injectEnv,
     env: normalizeEnvBindings(action.env),
@@ -4908,6 +4947,30 @@ function actionForAdmission(action: CommandAction): CommandAction {
     ...action,
     resolvedCommand: resolveCommandExecutable(action.command)
   };
+}
+
+// Binds the helper's content digest to the action when the handle pins it, the caller asked for a pin,
+// or a saved policy matches on digests. Unpinned actions with no digest policy are left exactly as before.
+function pinHelperDigest(store: StoreFile, secret: SecretRecord, action: CommandAction): CommandAction {
+  if (action.kind !== "env_command" || !action.resolvedCommand) return action;
+  const grant = normalizeCommandGrant(action.command);
+  const handlePin = secret.policy.commandSha256?.[grant];
+  if (handlePin && action.commandSha256 && handlePin !== action.commandSha256) {
+    throw new Error(`The requested SHA-256 does not match the digest pinned for ${grant} on this handle.`);
+  }
+  const wanted = handlePin || action.commandSha256;
+  const rulesUseDigests = (store.approvalPolicyRules || []).some(
+    (rule) => rule.enabled && rule.conditions.commandSha256s?.length
+  );
+  if (!wanted && !rulesUseDigests) return action;
+
+  const actual = sha256OfHelper(action.resolvedCommand);
+  if (wanted && actual !== wanted) {
+    throw new Error(
+      `Helper ${action.resolvedCommand} does not match its pinned SHA-256 (pinned ${wanted}, found ${actual}).`
+    );
+  }
+  return { ...action, commandSha256: wanted || actual };
 }
 
 function actionReadyForExecution(action: CommandAction, allowLegacyAbsolute = false): CommandAction {

@@ -11,6 +11,7 @@ export interface PolicyConditionsLike {
   actionKinds?: string[];
   commands?: string[];
   resolvedCommands?: string[];
+  commandSha256s?: string[];
   injectEnvs?: string[];
   workingDirs?: string[];
   sshTargets?: string[];
@@ -30,7 +31,7 @@ export interface PolicyRuleLike {
 
 const arrayFields: Array<keyof Pick<
   PolicyConditionsLike,
-  "actionKeys" | "handles" | "secretTypes" | "providers" | "agents" | "actionKinds" | "commands" | "resolvedCommands" | "injectEnvs" | "workingDirs" | "sshTargets" | "sshPorts"
+  "actionKeys" | "handles" | "secretTypes" | "providers" | "agents" | "actionKinds" | "commands" | "resolvedCommands" | "commandSha256s" | "injectEnvs" | "workingDirs" | "sshTargets" | "sshPorts"
 >> = [
   "actionKeys",
   "handles",
@@ -40,6 +41,7 @@ const arrayFields: Array<keyof Pick<
   "actionKinds",
   "commands",
   "resolvedCommands",
+  "commandSha256s",
   "injectEnvs",
   "workingDirs",
   "sshTargets",

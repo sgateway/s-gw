@@ -127,6 +127,7 @@ export interface RequestRecord {
     http?: { url: string; method: string; headers: Record<string, string>; body?: string; auth: { kind: string; username?: string; name?: string } };
     command: string;
     resolvedCommand?: string;
+    commandSha256?: string;
     args: string[];
     injectEnv: string;
     workingDir?: string;

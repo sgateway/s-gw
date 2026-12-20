@@ -36,6 +36,7 @@ export interface ApprovalSummary {
   interpreted: boolean;
   note?: string;
   details: string;
+  helperSha256?: string;
   hiddenValues: number;
   credentials: ApprovalSummaryCredential[];
   destination: string;
@@ -417,6 +418,9 @@ function scopePreview(request: RequestRecord, context: ApprovalSummaryContext, c
   if (action.kind === "env_command") {
     rows.push({ label: "Command path", value: (conditions.commands || []).join(", ") || "any command" });
     rows.push({ label: "Executable", value: (conditions.resolvedCommands || []).join(", ") || "not pinned" });
+    if (action.commandSha256) {
+      rows.push({ label: "Helper SHA-256", value: action.commandSha256 });
+    }
   }
   if (action.kind === "ssh_session") {
     const port = conditions.sshPorts?.[0];
@@ -554,6 +558,7 @@ export async function buildApprovalSummary(request: RequestRecord, context: Appr
     interpreted: described.interpreted,
     ...(described.note ? { note: described.note } : {}),
     details,
+    ...(action.kind === "env_command" && action.commandSha256 ? { helperSha256: action.commandSha256 } : {}),
     hiddenValues: hidden,
     credentials,
     destination,

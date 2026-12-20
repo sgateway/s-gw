@@ -421,6 +421,7 @@ struct CommandAction: Decodable, Hashable {
   var kind: String
   var command: String
   var resolvedCommand: String?
+  var commandSha256: String? = nil
   var args: [String]
   var injectEnv: String
   var workingDir: String?

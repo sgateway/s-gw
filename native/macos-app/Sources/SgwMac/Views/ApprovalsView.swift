@@ -79,6 +79,14 @@ struct RequestRow: View {
           .foregroundStyle(.secondary)
           .lineLimit(1)
           .truncationMode(.middle)
+        if let digest = request.action.commandSha256 {
+          Text("SHA-256 \(digest)")
+            .font(.caption2.monospaced())
+            .foregroundStyle(.secondary)
+            .lineLimit(1)
+            .truncationMode(.middle)
+            .help(digest)
+        }
         Text(SGWText.shortHandle(request.handle))
           .font(.caption2.monospaced())
           .foregroundStyle(.secondary)

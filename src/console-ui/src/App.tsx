@@ -3757,6 +3757,7 @@ function ApprovalSheet({
                   ["Executable", request.action.kind === "env_command"
                     ? request.action.resolvedCommand || "Not pinned (legacy request)"
                     : "-"],
+                  ...(request.action.commandSha256 ? [["Helper SHA-256", <span className="break-all font-mono text-xs">{request.action.commandSha256}</span>] as [string, React.ReactNode]] : []),
                   ["Authentication", handle?.name || request.handle],
                   ["Handle", shortHandle(request.handle)],
                   ["Working dir", request.action.workingDir || "-"],

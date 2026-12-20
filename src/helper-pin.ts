@@ -1,0 +1,136 @@
+import { createHash, randomBytes } from "node:crypto";
+import {
+  closeSync,
+  constants,
+  fstatSync,
+  fsyncSync,
+  lstatSync,
+  mkdirSync,
+  openSync,
+  readSync,
+  readFileSync,
+  renameSync,
+  unlinkSync,
+  writeSync
+} from "node:fs";
+import path from "node:path";
+
+// Pinned helpers are copied into s-gw's private directory and run from the copy, so the bytes that
+// run are the bytes that were hashed even if the approved path is replaced before the spawn.
+export const MAX_PINNED_HELPER_BYTES = 16 * 1024 * 1024;
+
+export function normalizeSha256(input: string): string {
+  const value = input.trim().toLowerCase().replace(/^sha256:/, "");
+  if (!/^[0-9a-f]{64}$/.test(value)) {
+    throw new Error("A SHA-256 digest must be 64 hexadecimal characters.");
+  }
+  return value;
+}
+
+export function assertPinnedHelperSupported(platform: NodeJS.Platform = process.platform): void {
+  if (platform === "win32") {
+    throw new Error(
+      "Helper SHA-256 pinning is not supported on Windows yet because s-gw cannot prove the executed bytes there. " +
+      "Remove the pin to use the existing unpinned behaviour."
+    );
+  }
+}
+
+// Reads the file through one descriptor so the size check, the bytes and the digest all describe the same file.
+export function readHelperBytes(file: string): { bytes: Buffer; sha256: string } {
+  const fd = openSync(file, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+  try {
+    const stat = fstatSync(fd);
+    if (!stat.isFile()) {
+      throw new Error("A pinned helper must be a regular file.");
+    }
+    if (stat.size > MAX_PINNED_HELPER_BYTES) {
+      throw new Error(`A pinned helper can be at most ${MAX_PINNED_HELPER_BYTES} bytes; this one is ${stat.size}.`);
+    }
+    const bytes = Buffer.alloc(stat.size);
+    let offset = 0;
+    while (offset < bytes.length) {
+      const n = readSync(fd, bytes, offset, bytes.length - offset, null);
+      if (n === 0) {
+        throw new Error("The helper changed size while it was being read.");
+      }
+      offset += n;
+    }
+    return { bytes, sha256: createHash("sha256").update(bytes).digest("hex") };
+  } finally {
+    closeSync(fd);
+  }
+}
+
+export function sha256OfHelper(file: string): string {
+  assertPinnedHelperSupported();
+  return readHelperBytes(file).sha256;
+}
+
+export function pinnedHelperDir(home: string): string {
+  return path.join(home, "pinned-helpers");
+}
+
+function ownedByUs(stat: { uid: number }): boolean {
+  return typeof process.getuid !== "function" || stat.uid === process.getuid();
+}
+
+function assertPrivateDir(dir: string): void {
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const stat = lstatSync(dir);
+  if (!stat.isDirectory() || !ownedByUs(stat) || (stat.mode & 0o077) !== 0) {
+    throw new Error(`Pinned helper directory ${dir} must be a private directory owned by the current user.`);
+  }
+}
+
+// Returns the private copy to execute. Throws unless the bytes read from `approvedPath` hash to `expected`.
+export function stagePinnedHelper(home: string, approvedPath: string, expected: string): string {
+  assertPinnedHelperSupported();
+  const digest = normalizeSha256(expected);
+  const { bytes, sha256 } = readHelperBytes(approvedPath);
+  if (sha256 !== digest) {
+    throw new Error(
+      `Helper ${approvedPath} no longer matches its approved SHA-256 (approved ${digest}, found ${sha256}). Create a new request for the changed file.`
+    );
+  }
+
+  const dir = pinnedHelperDir(home);
+  assertPrivateDir(dir);
+  const target = path.join(dir, digest);
+  if (cachedCopyMatches(target, digest)) {
+    return target;
+  }
+
+  const temp = path.join(dir, `.tmp-${randomBytes(8).toString("hex")}`);
+  const fd = openSync(temp, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL, 0o700);
+  try {
+    let written = 0;
+    while (written < bytes.length) {
+      written += writeSync(fd, bytes, written, bytes.length - written);
+    }
+    fsyncSync(fd);
+  } catch (error) {
+    closeSync(fd);
+    unlinkSync(temp);
+    throw error;
+  }
+  closeSync(fd);
+  renameSync(temp, target);
+  if (!cachedCopyMatches(target, digest)) {
+    throw new Error("The staged helper copy could not be verified.");
+  }
+  return target;
+}
+
+function cachedCopyMatches(target: string, digest: string): boolean {
+  let stat;
+  try {
+    stat = lstatSync(target);
+  } catch {
+    return false;
+  }
+  if (!stat.isFile() || !ownedByUs(stat) || (stat.mode & 0o022) !== 0 || (stat.mode & 0o100) === 0) {
+    return false;
+  }
+  return createHash("sha256").update(readFileSync(target)).digest("hex") === digest;
+}

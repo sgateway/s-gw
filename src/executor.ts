@@ -1,3 +1,4 @@
+import { stagePinnedHelper } from "./helper-pin.js";
 import { runOwnedHttpRequest, type OwnedHttpOptions } from "./http-executor.js";
 import { createHash } from "node:crypto";
 import { accessSync, constants, existsSync, readFileSync } from "node:fs";
@@ -84,11 +85,17 @@ export async function executeReusablePermit(
   }
 }
 
-function commandForExecution(request: RequestRecord): string {
+function commandForExecution(request: RequestRecord, home: string): string {
   if (request.action.kind !== "env_command") {
     throw new Error("Pinned command validation only supports environment-command actions.");
   }
-  return verifyPinnedCommand(request.action.command, request.action.resolvedCommand);
+  const pinned = verifyPinnedCommand(request.action.command, request.action.resolvedCommand);
+  if (!request.action.commandSha256) {
+    return pinned;
+  }
+  // Digest-pinned: run s-gw's private copy of the exact bytes that matched the approved digest, so
+  // replacing the approved path after this check cannot change what is spawned.
+  return stagePinnedHelper(home, pinned, request.action.commandSha256);
 }
 
 async function executeRequest(
@@ -98,7 +105,7 @@ async function executeRequest(
   executionOptions: { cacheOnePassword?: boolean } = {}
 ): Promise<ExecutionSummary> {
   const command = request.action.kind === "env_command"
-    ? commandForExecution(request)
+    ? commandForExecution(request, store.home)
     : undefined;
   const secretRecord = await store.getSecretRecord(request.handle);
   assertActionAllowed(secretRecord, request.action);
@@ -127,7 +134,7 @@ interface PreparedEnvExecution {
 }
 
 async function prepareEnvExecution(store: SecretStore, request: RequestRecord): Promise<PreparedEnvExecution> {
-  const command = commandForExecution(request);
+  const command = commandForExecution(request, store.home);
   const secretRecord = await store.getSecretRecord(request.handle);
   assertActionAllowed(secretRecord, request.action);
   const secretValue = await store.revealSecretForLocalUse(request.handle, request);
