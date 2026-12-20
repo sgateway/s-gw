@@ -286,3 +286,50 @@ describeLocator("menu-bar helper runtime locator (real Swift source)", () => {
     expect(run.status).toBe(0);
   }, 30_000);
 });
+
+const readinessSources = [
+  path.join(helperRoot, "Sources/HelperReadiness.swift"),
+  path.join(helperRoot, "Tests/ReadinessTests.swift")
+];
+const describeReadiness = hasSwift() && readinessSources.every((p) => existsSync(p)) ? describe : describe.skip;
+
+describe("menu-bar helper readiness contract", () => {
+  it("reads the CLI ready verdict and drives the pill from one summary", () => {
+    const source = helperSource();
+
+    expect(source).toContain("snapshot.storeReady = status?.ready");
+    expect(source).toContain("snapshot.readinessBlockers = status?.readiness?.blockers ?? []");
+    expect(source).toContain("private var statusText: String { readiness.statusText }");
+    expect(source).toContain("private var headerDetail: String { readiness.headerDetail }");
+    expect(source).toContain("detail: readiness.storeDetail");
+  });
+});
+
+describeReadiness("menu-bar helper readiness wording (real Swift source)", () => {
+  let readinessDir = "";
+  let readinessBinary = "";
+
+  beforeAll(async () => {
+    readinessDir = await mkdtemp(path.join(os.tmpdir(), "sgw-menubar-readiness-"));
+    readinessBinary = path.join(readinessDir, "readiness-tests");
+    const compile = spawnSync(
+      "swiftc",
+      ["-O", "-parse-as-library", "-swift-version", "6", ...readinessSources, "-o", readinessBinary],
+      { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }
+    );
+    if (compile.status !== 0) {
+      throw new Error(`swiftc readiness failed:\n${compile.stderr || compile.stdout}`);
+    }
+  }, 180_000);
+
+  afterAll(async () => {
+    if (readinessDir) await rm(readinessDir, { recursive: true, force: true });
+  });
+
+  it("shows Ready, Not ready, Pending, Unavailable and the old-CLI fallback correctly", () => {
+    const run = spawnSync(readinessBinary, [], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+    const output = `${run.stdout ?? ""}${run.stderr ?? ""}`;
+    expect(output, output).toContain("ALL_READINESS_TESTS_OK");
+    expect(run.status).toBe(0);
+  }, 30_000);
+});

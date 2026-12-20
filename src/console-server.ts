@@ -26,7 +26,8 @@ import {
 import { getAgentCodeGuardPlan, listAgentProfiles, renderAgentMcpSnippet, resolveAgentProfile } from "./agents.js";
 import { assertMacRuntimeForManagedSurfaces, getPackageLayout, readinessForUnlock } from "./install.js";
 import { getSgwInstanceKey } from "./paths.js";
-import { SecretStore, type AddApprovalPolicyRuleInput, type UpdateApprovalPolicyRuleInput } from "./store.js";
+import { SecretStore, previewScopedAllowPolicy, type AddApprovalPolicyRuleInput, type UpdateApprovalPolicyRuleInput } from "./store.js";
+import { buildApprovalSummary } from "./approval-summary.js";
 import { unlockStatus } from "./unlock.js";
 import { ReleaseChecker, UPDATE_CHECK_INTERVAL_MS, type UpdateCheckResult } from "./update-check.js";
 import { CURRENT_VERSION } from "./version.js";
@@ -468,6 +469,8 @@ async function buildState(store: SecretStore, update: UpdateCheckResult | null, 
   const usageFlow = buildUsageFlow(requests, handles);
   const credentialUsage = buildCredentialUsage(handles, requests, audit);
   const mcp = consoleMcpSnippet(agentOptions);
+  const shownRequests = await withApprovalSummaries(store, requests, handles);
+  const shownPending = shownRequests.filter((request) => request.state === "pending");
 
   return {
     version,
@@ -493,8 +496,8 @@ async function buildState(store: SecretStore, update: UpdateCheckResult | null, 
     usageFlow,
     credentialUsage,
     credentials: groupHandles(handles),
-    requests: sortRequests(requests),
-    pendingRequests: sortRequests(pending),
+    requests: sortRequests(shownRequests),
+    pendingRequests: sortRequests(shownPending),
     audit: [...audit].reverse(),
     agents: agents.map((agent) => {
       const profile = resolveAgentProfile(agent.id);
@@ -589,6 +592,32 @@ function groupHandles(handles: HandleSummary[]): ProviderSummary[] {
   }
 
   return [...grouped.values()].sort((a, b) => a.label.localeCompare(b.label));
+}
+
+// Pending requests carry a plain-language summary; decided ones keep their stored shape.
+async function withApprovalSummaries(store: SecretStore, requests: RequestRecord[], handles: HandleSummary[]): Promise<RequestRecord[]> {
+  if (!requests.some((request) => request.state === "pending")) return requests;
+  let matchStoredSecret: Awaited<ReturnType<SecretStore["storedSecretMatcher"]>> = null;
+  try {
+    matchStoredSecret = await store.storedSecretMatcher();
+  } catch {
+    matchStoredSecret = null;
+  }
+  const out: RequestRecord[] = [];
+  for (const request of requests) {
+    if (request.state !== "pending") {
+      out.push(request);
+      continue;
+    }
+    try {
+      const approvalSummary = await buildApprovalSummary(request, { handles, matchStoredSecret, scopedPolicy: previewScopedAllowPolicy });
+      out.push({ ...request, approvalSummary } as RequestRecord);
+    } catch {
+      // A summary problem should never hide the request itself.
+      out.push(request);
+    }
+  }
+  return out;
 }
 
 function sortRequests(requests: RequestRecord[]): RequestRecord[] {
