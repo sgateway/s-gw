@@ -5286,12 +5286,31 @@ const maxRecoveryParseBytes = 64 * 1024 * 1024;
 
 // Recovery restores from parsed ledgers, so membership is decided on the parsed handles, not raw bytes
 // (an escaped handle is the same handle). Anything that cannot be parsed or is too big is uncertainty.
-async function candidateHasHandle(filePath: string, handle: string, headPointer: string): Promise<boolean> {
-  const info = await stat(filePath);
-  if (!info.isFile() || info.size > maxRecoveryParseBytes) {
-    throw new Error(`Recovery candidate ${filePath} cannot be checked.`);
+async function readCandidateText(filePath: string): Promise<string> {
+  const cannotCheck = () => new Error(`Recovery candidate ${filePath} cannot be checked.`);
+  // O_NONBLOCK keeps a FIFO in a recovery folder from hanging the open; the descriptor check then refuses it.
+  const file = await open(filePath, constants.O_RDONLY | constants.O_NONBLOCK);
+  try {
+    const info = await file.stat();
+    if (!info.isFile() || info.size > maxRecoveryParseBytes) throw cannotCheck();
+    // Read one byte past the size seen on this descriptor: a file that grew is uncertain, never silently truncated.
+    const buffer = Buffer.alloc(info.size + 1);
+    let filled = 0;
+    while (filled < buffer.length) {
+      const { bytesRead } = await file.read(buffer, filled, buffer.length - filled, filled);
+      if (bytesRead === 0) break;
+      filled += bytesRead;
+    }
+    if (filled !== info.size) throw cannotCheck();
+    return buffer.subarray(0, filled).toString("utf8");
+  } finally {
+    await file.close();
   }
-  const raw = await readFile(filePath, "utf8");
+}
+
+async function candidateHasHandle(filePath: string, handle: string, headPointer: string): Promise<boolean> {
+  // One opened descriptor decides identity, size and content, so the file cannot be swapped between the check and the read.
+  const raw = await readCandidateText(filePath);
   let parsed: StoreFile;
   try {
     parsed = parseStoreFile(raw, filePath);

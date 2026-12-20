@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import { chmod, mkdir, mkdtemp, open, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -328,6 +329,11 @@ describe("SecretStore.generateSecret", () => {
         const huge = await open(path.join(tmpHome, "backups", "manual", "huge.json"), "w");
         await huge.truncate(1024 * 1024 * 1024 + 1); // sparse, no real disk use
         await huge.close();
+      },
+      async () => {
+        // A FIFO must be refused from its own descriptor without blocking the open.
+        await mkdir(path.join(tmpHome, "backups", "manual"), { recursive: true });
+        execFileSync("mkfifo", [path.join(tmpHome, "backups", "manual", "pipe.json")]);
       },
       async () => {
         await mkdir(path.join(tmpHome, "backups", "manual"), { recursive: true });
