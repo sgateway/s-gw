@@ -20,6 +20,7 @@ import {
 import { ResizableHandle, ResizablePanel, ResizablePanelGroup } from "@/components/ui/resizable";
 import { useElementSize } from "@/hooks/use-element-size";
 import type { UsageFlow, UsageFlowEntry, UsageFlowLink, UsageFlowNode } from "@/lib/types";
+import { orderUsageFlow } from "@/lib/usage-flow-order";
 import { cn } from "@/lib/utils";
 
 type Stage = "agent" | "auth" | "target";
@@ -354,8 +355,10 @@ function buildLayout(flow: UsageFlow, compact: boolean, size: { width: number; h
     left: compact ? 26 : 44
   };
 
-  const nodes: SankeyDatum[] = flow.nodes.map((node) => ({ ...node, stage: node.kind }));
-  const links: SankeyEdge[] = flow.links.map((link) => ({ ...link }));
+  const ordered = orderUsageFlow(flow.nodes, flow.links);
+  const rank = new Map(ordered.nodes.map((node, index) => [node.id, index]));
+  const nodes: SankeyDatum[] = ordered.nodes.map((node) => ({ ...node, stage: node.kind }));
+  const links: SankeyEdge[] = ordered.links.map((link) => ({ ...link }));
 
   const stageOrder: Record<Stage, number> = { agent: 0, auth: 1, target: 2 };
   const renderer = sankey<SankeyDatum, SankeyEdge>()
@@ -363,7 +366,8 @@ function buildLayout(flow: UsageFlow, compact: boolean, size: { width: number; h
     .nodeWidth(compact ? 12 : 16)
     .nodePadding(compact ? 18 : 24)
     .nodeAlign((node) => stageOrder[node.stage])
-    .nodeSort((a, b) => b.count - a.count || a.label.localeCompare(b.label))
+    // Crossing-reduced order from orderUsageFlow, so links tangle less.
+    .nodeSort((a, b) => (rank.get(a.id) ?? 0) - (rank.get(b.id) ?? 0))
     .extent([
       [margin.left, margin.top],
       [width - margin.right, height - margin.bottom]
