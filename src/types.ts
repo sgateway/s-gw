@@ -1,3 +1,5 @@
+import type { BrowserEnrollmentIntent, BrowserEnrollmentRule } from "./browser-enrollment.js";
+
 export type SecretType =
   | "api-token"
   | "ssh-key"
@@ -220,6 +222,10 @@ export interface StoreFile {
   approvalSettings: ApprovalSettings;
   approvalGrants: ApprovalGrant[];
   approvalPolicyRules: ApprovalPolicyRule[];
+  // Experimental browser enrollment. Absent unless the feature was used, so older
+  // stores serialize exactly as before.
+  browserEnrollments?: BrowserEnrollmentIntent[];
+  browserEnrollmentRules?: BrowserEnrollmentRule[];
 }
 
 export interface ScanCandidate {

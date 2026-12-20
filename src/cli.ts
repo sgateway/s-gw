@@ -11,6 +11,7 @@ import {
   uninstallAgentIntegrations
 } from "./agent-install.js";
 import { getAgentCodeGuardPlan, listAgentProfiles, renderAgentMcpSnippet, resolveAgentProfile } from "./agents.js";
+import { BROWSER_ENROLLMENT_HELP, handleBrowserEnrollmentCommand } from "./browser-enrollment-cli.js";
 import { unknownCommandMessage } from "./command-suggest.js";
 import { startConsoleServer } from "./console-server.js";
 import { executeApprovedRequest, executeReusablePermit } from "./executor.js";
@@ -243,6 +244,17 @@ async function main(): Promise<void> {
 
   if (first === "onepassword") {
     await handleOnePasswordCommand(store, second, parsed.flags);
+    return;
+  }
+
+  if (first === "browser-enrollment") {
+    await handleBrowserEnrollmentCommand(store, parsed.command.slice(1), parsed.flags, {
+      printJson,
+      getFlag,
+      getFlagList,
+      parseDurationMs,
+      waitForever
+    });
     return;
   }
 
@@ -695,17 +707,21 @@ const valueFlags = new Set([
   "duration-ms",
   "env",
   "expires-at",
+  "extension-id",
+  "field",
   "handle",
   "id",
   "inject-env",
   "kind",
   "limit",
+  "manifest-dir",
   "max-output-bytes",
   "menubar-count",
   "min-severity",
   "mode",
   "name",
   "npm-prefix",
+  "origin",
   "package",
   "payload",
   "pending-ttl-ms",
@@ -725,7 +741,9 @@ const valueFlags = new Set([
   "state",
   "target",
   "timeout-ms",
+  "ttl",
   "type",
+  "use",
   "vault",
   "with-env",
   "working-dir",
@@ -2657,6 +2675,7 @@ Commands:
   s-gw onepassword status
   s-gw onepassword import [--vault Dev] [--item TITLE_OR_ID] [--dry-run] [--include-companions] [--allow-command CMD]
   s-gw onepassword capture --text-stdin [--vault Dev] [--name NAME] [--inject-env ENV] [--allow-command CMD]
+${BROWSER_ENROLLMENT_HELP.trimEnd()}
   s-gw aws plan|request|run [--wrapper CMD] [--timeout-ms 0] [--raw] -- AWS_ARGS...
   s-gw ssh request HANDLE --target user@host [--port 22] [--arg VALUE]
   s-gw ssh run HANDLE --target user@host [--port 22] [--] [remote command...]

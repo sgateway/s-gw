@@ -70,7 +70,12 @@ export const KNOWN_COMMANDS = [
   "approve-policy",
   "deny",
   "execute",
-  "execute-next"
+  "execute-next",
+  "browser-enrollment request",
+  "browser-enrollment status",
+  "browser-enrollment doctor",
+  "browser-enrollment serve",
+  "browser-enrollment install-host"
 ];
 
 export function unknownCommandMessage(command: string[]): string {
