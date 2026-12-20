@@ -29,7 +29,7 @@ export const defaultLayouts: Layouts = {
     { i: "policy", x: 9, y: 0, w: 3, h: 3, minW: 3, minH: 3 },
     { i: "usageFlow", x: 0, y: 3, w: 6, h: 7, minW: 4, minH: 6 },
     { i: "activity", x: 6, y: 3, w: 6, h: 7, minW: 4, minH: 4 },
-    { i: "agents", x: 0, y: 10, w: 12, h: 4, minW: 4, minH: 3 }
+    { i: "agents", x: 0, y: 10, w: 12, h: 6, minW: 4, minH: 3 }
   ],
   md: [
     { i: "readiness", x: 0, y: 0, w: 4, h: 3, minW: 3, minH: 3 },
@@ -38,9 +38,9 @@ export const defaultLayouts: Layouts = {
     { i: "policy", x: 4, y: 3, w: 4, h: 3, minW: 3, minH: 3 },
     { i: "usageFlow", x: 0, y: 6, w: 8, h: 7, minW: 4, minH: 6 },
     { i: "activity", x: 0, y: 13, w: 8, h: 6, minW: 4, minH: 4 },
-    { i: "agents", x: 0, y: 19, w: 8, h: 4, minW: 4, minH: 3 }
+    { i: "agents", x: 0, y: 19, w: 8, h: 6, minW: 4, minH: 3 }
   ],
-  sm: panelIds.map((id, index) => ({ i: id, x: 0, y: index * 4, w: 1, h: id === "usageFlow" ? 7 : 4, minW: 1, minH: id === "usageFlow" ? 6 : 3 }))
+  sm: panelIds.map((id, index) => ({ i: id, x: 0, y: index * 4, w: 1, h: id === "usageFlow" ? 7 : id === "agents" ? 6 : 4, minW: 1, minH: id === "usageFlow" ? 6 : 3 }))
 };
 
 export function readSavedLayouts(): Layouts {
