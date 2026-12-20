@@ -355,6 +355,15 @@ jobs:
           prefix="${RUNNER_TEMP}/s-gw-npm-${package_version}"
           published_integrity=""
           installed=0
+          # npm can take several minutes to process a fresh publish, so wait for the registry before the checks below.
+          for attempt in $(seq 1 60); do
+            if [ -n "$(npm view "@s-gw/s-gw@${package_version}" dist.integrity --prefer-online 2>/dev/null || true)" ]; then
+              echo "@s-gw/s-gw@${package_version} is visible on npm (attempt ${attempt}/60)."
+              break
+            fi
+            echo "Waiting for npm to finish processing @s-gw/s-gw@${package_version} (attempt ${attempt}/60)."
+            sleep 15
+          done
           for _ in 1 2 3 4 5 6; do
             rm -rf "$prefix"
             published_integrity="$(npm view "@s-gw/s-gw@${package_version}" dist.integrity 2>/dev/null || true)"
@@ -414,11 +423,12 @@ jobs:
       - name: Verify npm publication
         run: |
           package_version="$(node -p "require('./package.json').version")"
-          for _ in 1 2 3 4 5 6; do
-            if npm view "@s-gw/s-gw@${package_version}" version; then
+          for attempt in $(seq 1 60); do
+            if npm view "@s-gw/s-gw@${package_version}" version --prefer-online; then
               exit 0
             fi
-            sleep 10
+            echo "Waiting for npm to show @s-gw/s-gw@${package_version} (attempt ${attempt}/60)."
+            sleep 15
           done
           exit 1
 
