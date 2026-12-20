@@ -3131,6 +3131,138 @@ describeBrowser("React local console (real headless Chrome)", () => {
     expect(await cdp.eval<string>("location.pathname")).toBe("/usage-flow");
   }, 45_000);
 
+  it("shows agents on the Overview card by most recent activity", async () => {
+    process.env.SGW_MASTER_PASSPHRASE = "browser react passphrase";
+    running = await startConsoleServer({ port: 0, agentHomeDir: tmpHome, agentPathEnv: tmpHome });
+
+    const created = await api<{ handle: string }>("api/secrets", {
+      name: "react-agent-activity",
+      type: "api-token",
+      value: "react-agent-activity-secret-value-1234567890",
+      injectEnv: "SGW_REACT_AGENT_ACTIVITY_TOKEN",
+      allowedCommands: [process.execPath]
+    });
+    // Codex has the most requests, but Claude asked last, so it sorts first.
+    const agents = ["Codex", "Codex", "Codex", "Cursor", "Claude", "claude-code"];
+    for (const [index, agentName] of agents.entries()) {
+      await api("api/requests", {
+        handle: created.handle,
+        command: process.execPath,
+        args: ["-e", String(index)],
+        injectEnv: "SGW_REACT_AGENT_ACTIVITY_TOKEN",
+        agentName
+      });
+      // keep created times distinct so the order does not depend on a same-millisecond tie
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+
+    cdp = (await launchChrome(new URL("overview", running.url).toString())).cdp;
+    await waitFor(
+      () => cdp!.eval<boolean>("document.querySelectorAll('[data-agent-activity-row]').length === 3"),
+      "agent activity rows"
+    );
+
+    const read = () => cdp!.eval<{ range: string | null; rows: string[]; summary: string; trends: string[]; chips: string[] }>(`(() => ({
+      range: document.querySelector('[data-agent-activity]')?.getAttribute('data-range') ?? null,
+      rows: [...document.querySelectorAll('[data-agent-activity-row]')].map((row) => row.getAttribute('data-agent-activity-row')),
+      summary: document.querySelector('[data-agent-activity-summary]')?.textContent ?? '',
+      trends: [...document.querySelectorAll('[data-agent-activity-row] [data-trend]')].map((node) => node.getAttribute('data-trend')),
+      chips: [...document.querySelectorAll('[data-agent-activity-row] .sgw-agent-activity-chip')].map((node) => node.textContent)
+    }))()`);
+
+    const initial = await read();
+    expect(initial.range).toBe("14d");
+    expect(initial.rows).toEqual(["profile:claudecode", "profile:cursor", "profile:codex"]);
+    expect(initial.summary).toBe("3 agents with activity in 14 days · 3 active in the last 24 hours · 6 requests");
+    expect(initial.trends).toEqual(["new", "new", "new"]);
+    expect(initial.chips).toEqual(["Active", "Active", "Active"]);
+
+    await cdp.eval("document.querySelector('[data-range-option=\"24h\"]').click()");
+    await waitFor(() => cdp!.eval<boolean>("document.querySelector('[data-agent-activity]')?.getAttribute('data-range') === '24h'"), "24h range");
+    expect((await read()).summary).toBe("3 agents with activity in the last 24 hours · 6 requests");
+    expect(await cdp.eval<string | null>("localStorage.getItem('sgw.dashboard.agents.range')")).toBe("24h");
+
+    const overflow = await cdp.eval<boolean>(`(() => {
+      const panel = document.querySelector('[data-agent-activity]');
+      return [...panel.querySelectorAll('[data-agent-activity-row]')].some((row) => row.scrollWidth > row.clientWidth + 1);
+    })()`);
+    expect(overflow).toBe(false);
+
+    await cdp.eval("document.querySelector('.sgw-agent-activity-link').click()");
+    await waitFor(() => cdp!.eval<boolean>("location.pathname === '/agents'"), "agents page link");
+  }, 45_000);
+
+  it("keeps every active agent reachable on the Overview card at every width", async () => {
+    process.env.SGW_MASTER_PASSPHRASE = "browser react passphrase";
+    running = await startConsoleServer({ port: 0, agentHomeDir: tmpHome, agentPathEnv: tmpHome });
+    const created = await api<{ handle: string }>("api/secrets", {
+      name: "react-agent-reach",
+      type: "api-token",
+      value: "react-agent-reach-secret-value-1234567890",
+      injectEnv: "SGW_REACT_AGENT_REACH_TOKEN",
+      allowedCommands: [process.execPath]
+    });
+    const agents = ["Codex", "Claude", "Cursor", "Gemini", "Hermes", "OpenCode", "Windsurf", "Claude Desktop"];
+    for (const [index, agentName] of agents.entries()) {
+      await api("api/requests", {
+        handle: created.handle,
+        command: process.execPath,
+        args: ["-e", String(index)],
+        injectEnv: "SGW_REACT_AGENT_REACH_TOKEN",
+        agentName
+      });
+    }
+
+    cdp = (await launchChrome(new URL("overview", running.url).toString())).cdp;
+    for (const width of [360, 900, 1500]) {
+      await cdp.send("Emulation.setDeviceMetricsOverride", { width, height: 1000, deviceScaleFactor: 1, mobile: false });
+      await cdp.eval("location.reload()");
+      await waitFor(
+        () => cdp!.eval<boolean>("document.querySelectorAll('[data-agent-activity-row]').length === 8"),
+        `agent rows at ${width}px`
+      );
+      const panel = () => cdp!.eval<{ visible: number; hidden: number; inView: number; more: string | null }>(`(() => {
+        const root = document.querySelector('[data-agent-activity]');
+        const list = root.querySelector('[data-agent-activity-list]');
+        const box = list.getBoundingClientRect();
+        const inView = [...list.querySelectorAll('[data-agent-activity-row]')].filter((row) => {
+          const r = row.getBoundingClientRect();
+          return getComputedStyle(row).visibility !== 'hidden' && r.top >= box.top - 1 && r.bottom <= box.bottom + 1;
+        }).length;
+        return {
+          visible: Number(root.getAttribute('data-visible-rows')),
+          hidden: Number(root.getAttribute('data-hidden-rows')),
+          inView,
+          more: root.querySelector('[data-agent-activity-more]')?.textContent ?? null
+        };
+      })()`);
+      await delay(150);
+      const before = await panel();
+      // nothing is dropped silently: every row is either whole on screen or counted on the button
+      expect(before.visible + before.hidden, `width ${width}`).toBe(8);
+      expect(before.inView, `width ${width}`).toBe(before.visible);
+      // eight rows never fit the default card, so the expand path really runs
+      expect(before.hidden, `width ${width}`).toBeGreaterThan(0);
+      expect(before.more).toBe(`+${before.hidden} more`);
+
+      await cdp.eval("document.querySelector('[data-agent-activity-more]').click()");
+      await waitFor(() => cdp!.eval<boolean>("document.querySelector('[data-agent-activity]').getAttribute('data-expanded') === 'true'"), "expanded list");
+      const reachable = await cdp.eval<number>(`(() => {
+        const list = document.querySelector('[data-agent-activity-list]');
+        let seen = 0;
+        for (const row of list.querySelectorAll('[data-agent-activity-row]')) {
+          row.scrollIntoView({ block: 'nearest' });
+          const box = list.getBoundingClientRect();
+          const r = row.getBoundingClientRect();
+          if (getComputedStyle(row).visibility !== 'hidden' && r.top >= box.top - 1 && r.bottom <= box.bottom + 1) seen += 1;
+        }
+        return seen;
+      })()`);
+      expect(reachable, `width ${width}`).toBe(8);
+      await cdp.eval("document.querySelector('[data-agent-activity-more]').click()");
+    }
+  }, 60_000);
+
   it("fits recent activity rows to the available panel height", async () => {
     process.env.SGW_MASTER_PASSPHRASE = "browser react passphrase";
     running = await startConsoleServer({ port: 0 });

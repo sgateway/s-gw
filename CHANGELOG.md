@@ -2,33 +2,61 @@
 
 Notable changes to s-gw are documented here. The project follows [Semantic Versioning](https://semver.org/) once public releases begin.
 
-## Unreleased
+## 0.2.0 - 2026-12-19
 
 ### Security
 
 - The npm package now bundles Anthropic sandbox-runtime 0.0.50 resolved against Zod 4.6.7 instead of the nested Zod 3 copy affected by GHSA-mrhx-c7xc-m3w5. A packed-consumer check verifies the installed tree and its audit before publishing. The package tarball grows from about 5.1 MB to 7.6 MB.
 - Updated body-parser to 2.4.0, Hono to 4.13.19, @hono/node-server to 2.1.9, fast-uri to 3.1.9, ip-address to 10.7.6, qs to 6.17.1, Vitest to 4.1.12, and the desktop app's `url` crate to 2.5.9.
 
-### Added
+### Console
 
 - The console has a Credential Usage page (also in the macOS app) that shows, for each credential, when it was last used, how many recorded uses it has, and which agents and commands used it. It lists never used and idle handles first, with an adjustable idle cutoff (30 days by default). When a credential is older than the retained request and audit history, it reads "No use recorded since <date>" instead of "Never used". Rows open the existing credential details, where edit and delete already live; there is no bulk delete.
-- The console Approvals page can approve once or deny several pending requests together. Turn on Select, tick rows or use Select all visible, then confirm. Each request is sent through the same per-request approve or deny call as its row button, so the daemon rechecks every one on its own. Bulk never offers timed, session or Always allow grants. After submit the page lists each request as approved, denied, already settled, failed (with the error) or unknown, and nothing uncertain is retried. The row Approve once, Deny and Review controls are unchanged.
-- Experimental protected browser enrollment, off by default (macOS, Chrome and Ego Lite). An agent asks for an enrollment intent with `s-gw browser-enrollment request` or the `sgw_browser_enrollment_request` MCP tool (exact origin, fields, intended use, expiry). Browser enrollment rules or `s-gw browser-enrollment approve` authorize it. A Manifest V3 extension reads the fields in its isolated world and sends them through a native host pinned to the extension ID and an HMAC-authenticated local socket to `s-gw browser-enrollment serve`, which enrolls them in one write and returns only typed, paired handles. Replays, other origins, tabs, frames or documents, duplicates and failed writes return explicit errors and never a handle. An agent with full browser automation can still read what the page renders; see docs/browser-enrollment.md for the residual risks. Existing enrollment and execution workflows are unchanged.
-- `s-gw onepassword import --item <title or id>` imports one item instead of the whole vault, and dry runs mark each candidate `new` or `existing`.
-
-### Changed
-
+- The Overview Agents card shows agents by most recent activity: a request line per agent for 24 hours, 7, 14 or 30 days, request count, change versus the previous period and an Active or Idle state, with agents that had no activity listed below.
+- The Usage Flow diagram orders its nodes to reduce crossing links. Catch-all buckets ("Unknown credential", "Other target") stay at the bottom of their column.
 - The console Agents page (also in the macOS app) now shows each agent as a card with its logo, name, vendor where known, one sentence on what connecting it to s-gw gives, a single plain status chip (Connected, Update available, Not connected, Manual setup, or Needs attention for a conflict) and one action that matches it (Manage, Update, Connect, Set up or Review). Connected and update-available agents come first, then agents found but not connected, then a quieter "Not found on this Mac" group. The header line ("5 connected, 4 need an update") uses the same count as the sidebar badge. Config paths, MCP format, hooks, skill status and the "what is missing" text moved from the card into the connection sheet, which keeps every existing action and detail and now also lists the files s-gw writes.
+- Sidebar badges show the real count with thousands separators instead of capping at 99+, and the Agents count matches the agent cards.
+- The sidebar footer keeps the full version readable, shows a short pending count only when requests are waiting, and shows Loading or Unknown instead of a placeholder version.
 
-### Fixed
+### Approvals
 
-- Re-running `s-gw onepassword import` no longer resets existing 1Password handles. Before, a re-import cleared each matched handle's command allowlist, swapped its env name for the suggested one and reset its output limit. Existing handles now keep their policy unless `--inject-env`, `--allow-command` or `--max-output-bytes` is passed, and the output reports which handles were new and which already existed.
-- Documented the AppArmor settings the Anthropic sandbox needs on Ubuntu 24.04 and 26.04.
-- Approved 1Password reads and `s-gw onepassword import` work again on machines with a local op gate. When the resolved `op` has an executable `op.sgw-real` beside it, s-gw now uses that real CLI for approved executions and for import metadata listing instead of the agent-facing wrapper, which refused s-gw with "Direct 1Password CLI access is blocked by the s-gw op gate." Direct `op` calls and the unapproved `secret add-1password --verify` and `onepassword capture` paths still go through the gate.
+- The Approvals page lists pending requests first with a live count, and every pending row has its own Review, Approve once and Deny buttons. Each click is sent for that single request and the daemon still rechecks that it is pending.
+- The console Approvals page can approve once or deny several pending requests together. Turn on Select, tick rows or use Select all visible, then confirm. Each request is sent through the same per-request approve or deny call as its row button, so the daemon rechecks every one on its own. Bulk never offers timed, session or Always allow grants. After submit the page lists each request as approved, denied, already settled, failed (with the error) or unknown, and nothing uncertain is retried. The row Approve once, Deny and Review controls are unchanged.
+- Pending requests carry a plain-language summary before a decision: who is asking, what will run, which credential by name and type, and where it goes. Programs s-gw does not recognize are labeled "custom script; arguments not interpreted" instead of guessed, and values that follow password or token flags are masked.
 - Approving a request with "Always allow this request scope", or with a timed, until-logout or unlimited grant, now also approves the other pending requests that the new policy or grant covers, with an audit entry for each. Requests from other agents, other credentials, or actions the policy or grant does not match stay pending.
-- Pending requests older than 24 hours (the `s-gw requests cleanup` default) now expire whenever the console, menu bar or app lists requests, so 11-day-old prompts stop coming back. Audit history is kept, and approved requests are still only cleaned by `s-gw requests cleanup`.
-- The menu bar's policy section now reads "Policy: <agent> only", since "Always allow this request scope" covers only the requesting agent whatever the This agent / All agents picker shows.
+- Pending requests older than 24 hours (the `s-gw requests cleanup` default) now expire whenever the console, menu bar or app lists requests, so old prompts stop coming back. Audit history is kept, and approved requests are still only cleaned by `s-gw requests cleanup`.
+
+### Credentials
+
+- Add credential labels every field, marks name and value as required, explains that the handle name is not an account username, and tells password users where the HTTPS Basic username goes. The dialog scrolls inside the window so Create handle stays reachable, and create failures show inline while keeping the draft.
+
+### 1Password
+
+- `s-gw onepassword import --item <title or id>` imports one item instead of the whole vault, and dry runs mark each candidate `new` or `existing`.
+- Re-running `s-gw onepassword import` no longer resets existing 1Password handles. Before, a re-import cleared each matched handle's command allowlist, swapped its env name for the suggested one and reset its output limit. Existing handles now keep their policy unless `--inject-env`, `--allow-command` or `--max-output-bytes` is passed, and the output reports which handles were new and which already existed.
+- Approved 1Password reads and `s-gw onepassword import` work again on machines with a local op gate. When the resolved `op` has an executable `op.sgw-real` beside it, s-gw now uses that real CLI for approved executions and for import metadata listing instead of the agent-facing wrapper, which refused s-gw with "Direct 1Password CLI access is blocked by the s-gw op gate." Direct `op` calls and the unapproved `secret add-1password --verify` and `onepassword capture` paths still go through the gate.
+
+### MCP
+
 - MCP executions that run longer than the client waits for a tool call no longer lose their result. After 45 seconds `sgw_execute_request` and `sgw_run_execution` answer with `running: true` and a `runId`, and the new `sgw_wait_execution` tool returns the sanitized result when the command ends. Before, the client reported "Request timed out" while the command finished unseen.
+
+### Menu bar
+
+- The menu bar helper shows Ready when the store is ready, or Not ready with the first blocker and setup guidance, from the same readiness verdict as `s-gw status`. Status output from older CLIs keeps the previous wording.
+- The menu bar no longer shows Locked from stale cached state when it cannot read the store; a failed status check shows as unavailable instead.
+- The menu bar's policy section now reads "Policy: <agent> only", since "Always allow this request scope" covers only the requesting agent whatever the This agent / All agents picker shows.
+
+### Experimental
+
+- Protected browser enrollment is experimental and off by default (macOS, Chrome and Ego Lite). An agent asks for an enrollment intent with `s-gw browser-enrollment request` or the `sgw_browser_enrollment_request` MCP tool (exact origin, fields, intended use, expiry). Browser enrollment rules or `s-gw browser-enrollment approve` authorize it. A Manifest V3 extension reads the fields in its isolated world and sends them through a native host pinned to the extension ID and an HMAC-authenticated local socket to `s-gw browser-enrollment serve`, which enrolls them in one write and returns only typed, paired handles. Replays, other origins, tabs, frames or documents, duplicates and failed writes return explicit errors and never a handle. An agent with full browser automation can still read what the page renders; see docs/browser-enrollment.md for the residual risks. Existing enrollment and execution workflows are unchanged.
+
+### Windows
+
+- The Windows client remains a preview. The Windows and Linux desktop builds are unsigned CI artifacts and are not supported public downloads; the npm package stays the recommended install on Windows.
+
+### Fixes and docs
+
+- Documented the AppArmor settings the Anthropic sandbox needs on Ubuntu 24.04 and 26.04.
 
 ## 0.1.22 - 2026-10-05
 

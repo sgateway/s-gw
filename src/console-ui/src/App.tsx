@@ -48,6 +48,7 @@ import { toast } from "sonner";
 
 import { SgwLogo } from "@/components/SgwLogo";
 import { AgentIcon } from "@/components/AgentIcon";
+import { AgentActivityPanel, AgentActivityRangeSwitch, useAgentActivityRange } from "@/components/AgentActivityPanel";
 import { ProviderIdentity } from "@/components/ProviderIdentity";
 import { EventFlowDiagram, describeEventFlow, isAgentActivityEvent } from "@/components/ActivityFlowRow";
 import { UsageFlowSankey } from "@/components/UsageFlowSankey";
@@ -1023,11 +1024,17 @@ function OverviewDashboard({
   onResetLayout: () => void;
 }) {
   const [gridRef, gridSize] = useElementSize<HTMLDivElement>();
+  const [agentRange, setAgentRange] = useAgentActivityRange();
 
   const onLayoutChange = (_layout: Layout, allLayouts: Layouts) => {
     const normalized = normalizeLayouts(allLayouts);
     setLayouts(normalized);
     saveLayouts(normalized);
+  };
+
+  const panelActions = (id: PanelId) => {
+    if (id !== "agents") return null;
+    return <AgentActivityRangeSwitch range={agentRange} onChange={setAgentRange} />;
   };
 
   const panelBody = (id: PanelId) => {
@@ -1043,7 +1050,7 @@ function OverviewDashboard({
       case "policy":
         return <PolicyCoveragePanel state={state} setView={setView} />;
       case "agents":
-        return <AgentsPanel state={state} setView={setView} />;
+        return <AgentActivityPanel state={state} range={agentRange} onOpenAgents={() => setView("agents")} />;
       case "activity":
         return <RecentActivityPanel state={state} setView={setView} />;
     }
@@ -1080,7 +1087,7 @@ function OverviewDashboard({
           >
             {panelIds.map((id) => (
               <div key={id}>
-                <DashboardCard panelId={id} layouts={layouts} setLayouts={setLayouts}>
+                <DashboardCard panelId={id} layouts={layouts} setLayouts={setLayouts} actions={panelActions(id)}>
                   {panelBody(id)}
                 </DashboardCard>
               </div>
@@ -1096,11 +1103,13 @@ function DashboardCard({
   panelId,
   layouts,
   setLayouts,
+  actions,
   children
 }: {
   panelId: PanelId;
   layouts: Layouts;
   setLayouts: (layouts: Layouts) => void;
+  actions?: React.ReactNode;
   children: React.ReactNode;
 }) {
   const Icon = panelIcons[panelId];
@@ -1122,7 +1131,8 @@ function DashboardCard({
           <Icon className="h-4 w-4 text-primary" />
           {panelTitles[panelId]}
         </CardTitle>
-        <div className="flex items-center gap-1">
+        <div className="flex min-w-0 items-center gap-1">
+          {actions}
           <GripHorizontal className="h-4 w-4 text-muted-foreground" />
           <DropdownMenu>
             <DropdownMenuTrigger asChild>
@@ -1301,23 +1311,6 @@ function PolicyCoveragePanel({ state, setView }: { state: ConsoleState; setView:
         <div className="text-muted-foreground">Enabled rules</div>
         <Button variant="outline" size="sm" onClick={() => setView("policies")}>Manage policies</Button>
       </div>
-    </div>
-  );
-}
-
-function AgentsPanel({ state, setView }: { state: ConsoleState; setView: (view: ViewId) => void }) {
-  return (
-    <div className="grid gap-2">
-      {state.agents.slice(0, 6).map((agent) => (
-        <div key={agent.id} className="flex items-center justify-between rounded-md border bg-muted/20 px-3 py-2 text-sm">
-          <span className="flex min-w-0 items-center gap-2">
-            <AgentIcon name={agent.name} className="h-6 w-6" />
-            <span className="truncate">{agent.name}</span>
-          </span>
-          <Badge variant="outline">{agent.status}</Badge>
-        </div>
-      ))}
-      <Button variant="link" className="justify-start px-0" onClick={() => setView("agents")}>View agent catalog</Button>
     </div>
   );
 }
