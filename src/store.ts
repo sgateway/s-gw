@@ -24,6 +24,27 @@ import {
 } from "./ledger-recovery.js";
 import { appendLedgerJournal, hasLedgerJournal, readLedgerJournal } from "./ledger-journal.js";
 import { CURRENT_VERSION } from "./version.js";
+import {
+  BrowserEnrollmentError,
+  cleanCapturedValue,
+  clampIntentTtl,
+  expireBrowserEnrollments,
+  isValidStoredIntent,
+  isValidStoredRule,
+  matchingBrowserEnrollmentRule,
+  normalizeBrowserEnrollmentRuleInput,
+  normalizeEnrollmentFields,
+  normalizeEnrollmentOrigin,
+  normalizeIntendedUse,
+  pruneBrowserEnrollments,
+  type AddBrowserEnrollmentRuleInput,
+  type BrowserEnrollmentCapture,
+  type BrowserEnrollmentErrorCode,
+  type BrowserEnrollmentHandle,
+  type BrowserEnrollmentIntent,
+  type BrowserEnrollmentRule,
+  type CreateBrowserEnrollmentInput
+} from "./browser-enrollment.js";
 import { ensureSgwHome, getSgwHome, getSgwLoginSessionId, getSgwRecoveryHome, getStorePath } from "./paths.js";
 import {
   defaultSecretKeychainService,
@@ -1278,6 +1299,208 @@ export class SecretStore {
     });
   }
 
+  // ---- Experimental browser enrollment ----
+
+  async createBrowserEnrollment(
+    input: CreateBrowserEnrollmentInput,
+    agentContext: AgentIdentityContext = {}
+  ): Promise<BrowserEnrollmentIntent> {
+    const origin = normalizeEnrollmentOrigin(input.origin);
+    const fields = normalizeEnrollmentFields(input.fields);
+    const intendedUse = normalizeIntendedUse(input.intendedUse);
+    const ttlMs = clampIntentTtl(input.ttlMs);
+    const agent = requestAgentIdentity(intendedUse, agentContext);
+
+    return this.mutate((store) => {
+      const now = new Date();
+      const nowIso = now.toISOString();
+      const intents = this.browserEnrollmentList(store, nowIso);
+      const intent: BrowserEnrollmentIntent = {
+        id: shortId("benr"),
+        origin,
+        fields,
+        intendedUse,
+        agentName: agent.name,
+        agentSource: agent.source,
+        loginSessionId: currentLoginSessionId(),
+        state: "pending",
+        createdAt: nowIso,
+        updatedAt: nowIso,
+        expiresAt: new Date(now.getTime() + ttlMs).toISOString()
+      };
+
+      const rule = matchingBrowserEnrollmentRule(store.browserEnrollmentRules || [], intent, nowIso);
+      if (rule?.decision === "deny") {
+        intent.state = "denied";
+        intent.decidedAt = nowIso;
+        intent.approvalRuleId = rule.id;
+        intent.error = `Denied by browser enrollment rule ${rule.name}.`;
+      } else if (rule?.decision === "allow") {
+        intent.state = "approved";
+        intent.approvalSource = "policy";
+        intent.approvalRuleId = rule.id;
+        intent.approvedAt = nowIso;
+        intent.decidedAt = nowIso;
+      }
+
+      intents.push(intent);
+      store.browserEnrollments = intents;
+      const decision = intent.state === "denied"
+        ? `denied by rule ${rule?.id}`
+        : (intent.state === "approved" ? `auto-approved by rule ${rule?.id}` : "waiting for approval");
+      store.audit.push(audit(
+        intent.state === "denied"
+          ? "browser_enrollment.denied_by_policy"
+          : (intent.state === "approved" ? "browser_enrollment.auto_approved_by_policy" : "browser_enrollment.requested"),
+        `Browser enrollment ${intent.id} for ${origin} (${fields.map((field) => `${field.name}:${field.type}`).join(", ")}) by ${agent.name}: ${decision}.`,
+        undefined,
+        intent.id
+      ));
+      return structuredClone(intent);
+    });
+  }
+
+  async listBrowserEnrollments(): Promise<BrowserEnrollmentIntent[]> {
+    return this.mutate((store) => structuredClone(this.browserEnrollmentList(store, new Date().toISOString())));
+  }
+
+  async getBrowserEnrollment(id: string): Promise<BrowserEnrollmentIntent> {
+    return this.mutate((store) => {
+      const intent = this.browserEnrollmentList(store, new Date().toISOString()).find((item) => item.id === id);
+      if (!intent) {
+        throw new BrowserEnrollmentError("intent_not_found", `Unknown browser enrollment intent: ${id}`);
+      }
+      return structuredClone(intent);
+    });
+  }
+
+  async decideBrowserEnrollment(id: string, decision: "approve" | "deny" | "cancel"): Promise<BrowserEnrollmentIntent> {
+    return this.mutate((store) => {
+      const nowIso = new Date().toISOString();
+      const intent = this.browserEnrollmentList(store, nowIso).find((item) => item.id === id);
+      if (!intent) {
+        throw new BrowserEnrollmentError("intent_not_found", `Unknown browser enrollment intent: ${id}`);
+      }
+      if (intent.state === "expired") {
+        throw new BrowserEnrollmentError("intent_expired", `Browser enrollment ${id} has expired.`);
+      }
+      const allowedFrom = decision === "approve" ? ["pending"] : ["pending", "approved"];
+      if (!allowedFrom.includes(intent.state)) {
+        throw new BrowserEnrollmentError("intent_not_approved", `Browser enrollment ${id} is ${intent.state}; it cannot be ${decision === "approve" ? "approved" : decision === "deny" ? "denied" : "cancelled"}.`);
+      }
+
+      intent.updatedAt = nowIso;
+      intent.decidedAt = nowIso;
+      if (decision === "approve") {
+        intent.state = "approved";
+        intent.approvalSource = "manual";
+        intent.approvedAt = nowIso;
+      } else if (decision === "deny") {
+        intent.state = "denied";
+        intent.error = "Denied by the operator.";
+      } else {
+        intent.state = "cancelled";
+        intent.error = "Cancelled before capture.";
+      }
+      const eventType = decision === "approve" ? "browser_enrollment.approved" : decision === "deny" ? "browser_enrollment.denied" : "browser_enrollment.cancelled";
+      store.audit.push(audit(eventType, `Browser enrollment ${intent.id} for ${intent.origin}: ${intent.state}.`, undefined, intent.id));
+      return structuredClone(intent);
+    });
+  }
+
+  // Approved, unexpired intents for one exact origin. The broker hands these to the
+  // extension with a fresh nonce; the agent never sees that nonce.
+  async armableBrowserEnrollments(origin: string): Promise<BrowserEnrollmentIntent[]> {
+    return this.mutate((store) => structuredClone(
+      this.browserEnrollmentList(store, new Date().toISOString())
+        .filter((intent) => intent.state === "approved" && intent.origin === origin)
+    ));
+  }
+
+  async listBrowserEnrollmentRules(): Promise<BrowserEnrollmentRule[]> {
+    const store = await this.read();
+    return structuredClone(store.browserEnrollmentRules || []);
+  }
+
+  async addBrowserEnrollmentRule(input: AddBrowserEnrollmentRuleInput): Promise<BrowserEnrollmentRule> {
+    const normalized = normalizeBrowserEnrollmentRuleInput(input);
+    return this.mutate((store) => {
+      const nowIso = new Date().toISOString();
+      const rule: BrowserEnrollmentRule = { id: shortId("berule"), ...normalized, createdAt: nowIso, updatedAt: nowIso };
+      store.browserEnrollmentRules = [...(store.browserEnrollmentRules || []), rule];
+      store.audit.push(audit("browser_enrollment.rule_added", `Added ${rule.decision} browser enrollment rule ${rule.id} for ${rule.origins.join(", ")}.`));
+      return structuredClone(rule);
+    });
+  }
+
+  async deleteBrowserEnrollmentRule(id: string): Promise<BrowserEnrollmentRule> {
+    return this.mutate((store) => {
+      const rules = store.browserEnrollmentRules || [];
+      const found = rules.find((rule) => rule.id === id);
+      if (!found) {
+        throw new Error(`Unknown browser enrollment rule: ${id}`);
+      }
+      const remaining = rules.filter((rule) => rule.id !== id);
+      if (remaining.length) store.browserEnrollmentRules = remaining;
+      else delete store.browserEnrollmentRules;
+      store.audit.push(audit("browser_enrollment.rule_deleted", `Deleted browser enrollment rule ${id}.`));
+      return found;
+    });
+  }
+
+  // Enrolls every field of one intent in a single ledger write, or nothing at all.
+  async completeBrowserEnrollment(
+    intentId: string,
+    binding: { origin: string } & BrowserEnrollmentCapture,
+    values: Record<string, unknown>
+  ): Promise<BrowserEnrollmentHandle[]> {
+    try {
+      return await this.mutate((store) => completeBrowserEnrollmentInStore(store, this.browserEnrollmentList(store, new Date().toISOString()), intentId, binding, values));
+    } catch (error) {
+      const code: BrowserEnrollmentErrorCode = error instanceof BrowserEnrollmentError ? error.code : "store_write_failed";
+      // Never pass an unknown error's text along: it could quote the payload.
+      const safe = error instanceof BrowserEnrollmentError
+        ? error
+        : new BrowserEnrollmentError("store_write_failed", "The credential could not be written to the s-gw store. Nothing was enrolled.");
+      await this.recordBrowserEnrollmentRejection(intentId, code, safe.message).catch(() => undefined);
+      throw safe;
+    }
+  }
+
+  async recordBrowserEnrollmentRejection(intentId: string | undefined, code: BrowserEnrollmentErrorCode, message: string): Promise<void> {
+    await this.mutate((store) => {
+      const nowIso = new Date().toISOString();
+      const intent = intentId ? this.browserEnrollmentList(store, nowIso).find((item) => item.id === intentId) : undefined;
+      // A used-up intent stays used. These codes mean the capture consumed it.
+      const terminal = code === "duplicate_credential" || code === "duplicate_value";
+      if (intent && !["enrolled", "expired", "denied", "cancelled"].includes(intent.state)) {
+        intent.updatedAt = nowIso;
+        intent.lastError = code;
+        if (terminal && intent.state === "approved") {
+          intent.state = "failed";
+          intent.error = message;
+        }
+      }
+      store.audit.push(audit(
+        "browser_enrollment.rejected",
+        `Browser enrollment ${intentId || "(unknown intent)"}${intent ? ` for ${intent.origin}` : ""} rejected: ${code}.`,
+        undefined,
+        intentId
+      ));
+    });
+  }
+
+  private browserEnrollmentList(store: StoreFile, nowIso: string): BrowserEnrollmentIntent[] {
+    const intents = store.browserEnrollments || [];
+    for (const intent of expireBrowserEnrollments(intents, nowIso)) {
+      store.audit.push(audit("browser_enrollment.expired", `Browser enrollment ${intent.id} for ${intent.origin} expired.`, undefined, intent.id));
+    }
+    const kept = pruneBrowserEnrollments(intents, Date.parse(nowIso));
+    if (kept.length) store.browserEnrollments = kept;
+    else delete store.browserEnrollments;
+    return kept;
+  }
+
   async auditLog(): Promise<AuditEvent[]> {
     const store = await this.read();
     return store.audit;
@@ -1769,7 +1992,11 @@ function controlPlaneFingerprint(store: StoreFile): string {
     secrets,
     approvalSettings: store.approvalSettings,
     approvalGrants: grants,
-    approvalPolicyRules: rules
+    approvalPolicyRules: rules,
+    // Only present once someone adds a browser enrollment rule, so existing fingerprints hold.
+    browserEnrollmentRules: store.browserEnrollmentRules?.length
+      ? [...store.browserEnrollmentRules].sort((a, b) => a.id.localeCompare(b.id))
+      : undefined
   };
   return createHash("sha256").update(JSON.stringify(canonicalValue(control))).digest("hex");
 }
@@ -1805,7 +2032,8 @@ function controlPlaneSnapshot(store: StoreFile): StoreFile {
     audit: [],
     approvalSettings: store.approvalSettings,
     approvalGrants: store.approvalGrants,
-    approvalPolicyRules: store.approvalPolicyRules
+    approvalPolicyRules: store.approvalPolicyRules,
+    ...(store.browserEnrollmentRules?.length ? { browserEnrollmentRules: store.browserEnrollmentRules } : {})
   };
 }
 
@@ -2658,8 +2886,18 @@ function normalizeStoreFile(parsed: Partial<StoreFile>): StoreFile {
     approvalGrants: Array.isArray(parsed.approvalGrants)
       ? parsed.approvalGrants.filter(isValidApprovalGrant)
       : [],
-    approvalPolicyRules: storedApprovalPolicyRules(parsed.approvalPolicyRules)
+    approvalPolicyRules: storedApprovalPolicyRules(parsed.approvalPolicyRules),
+    ...storedBrowserEnrollmentState(parsed)
   };
+}
+
+function storedBrowserEnrollmentState(parsed: Partial<StoreFile>): Pick<StoreFile, "browserEnrollments" | "browserEnrollmentRules"> {
+  const out: Pick<StoreFile, "browserEnrollments" | "browserEnrollmentRules"> = {};
+  const intents = Array.isArray(parsed.browserEnrollments) ? parsed.browserEnrollments.filter(isValidStoredIntent) : [];
+  const rules = Array.isArray(parsed.browserEnrollmentRules) ? parsed.browserEnrollmentRules.filter(isValidStoredRule) : [];
+  if (intents.length) out.browserEnrollments = intents;
+  if (rules.length) out.browserEnrollmentRules = rules;
+  return out;
 }
 
 function storedApprovalPolicyRules(value: unknown): ApprovalPolicyRule[] {
@@ -3022,6 +3260,99 @@ interface ExecutionAdmissionContext {
   now: string;
   policyRule?: ApprovalPolicyRule;
   grant?: ApprovalGrant;
+}
+
+function completeBrowserEnrollmentInStore(
+  store: StoreFile,
+  intents: BrowserEnrollmentIntent[],
+  intentId: string,
+  binding: { origin: string } & BrowserEnrollmentCapture,
+  values: Record<string, unknown>
+): BrowserEnrollmentHandle[] {
+  const intent = intents.find((item) => item.id === intentId);
+  if (!intent) {
+    throw new BrowserEnrollmentError("intent_not_found", "No browser enrollment intent matches this capture.");
+  }
+  if (intent.state === "enrolled" || intent.state === "failed") {
+    throw new BrowserEnrollmentError("intent_already_used", `Browser enrollment ${intent.id} was already used; start a new intent to retry.`);
+  }
+  if (intent.state === "expired") {
+    throw new BrowserEnrollmentError("intent_expired", `Browser enrollment ${intent.id} expired before capture.`);
+  }
+  if (intent.state !== "approved") {
+    throw new BrowserEnrollmentError("intent_not_approved", `Browser enrollment ${intent.id} is ${intent.state}, not approved.`);
+  }
+  if (binding.origin !== intent.origin) {
+    throw new BrowserEnrollmentError("origin_mismatch", `Capture origin does not match the origin approved for ${intent.id}.`);
+  }
+  if (binding.frameId !== 0) {
+    throw new BrowserEnrollmentError("unsupported_frame", "Only the top-level frame can be captured in this release.");
+  }
+
+  const payload = values && typeof values === "object" ? values : {};
+  for (const key of Object.keys(payload)) {
+    if (!intent.fields.some((field) => field.name === key)) {
+      throw new BrowserEnrollmentError("unexpected_field", `Capture included a field (${key.slice(0, 40)}) the intent did not ask for.`);
+    }
+  }
+
+  const cleaned: string[] = [];
+  for (const field of intent.fields) {
+    if (!Object.prototype.hasOwnProperty.call(payload, field.name)) {
+      throw new BrowserEnrollmentError("missing_field", `Capture is missing field ${field.name}.`);
+    }
+    cleaned.push(cleanCapturedValue(payload[field.name]));
+  }
+  if (new Set(cleaned).size !== cleaned.length) {
+    throw new BrowserEnrollmentError("duplicate_value", "Two captured fields hold the same value; refusing to pair them.");
+  }
+
+  const fingerprints = cleaned.map((value) => fingerprintSecret(value));
+  for (const fingerprint of fingerprints) {
+    if (store.secrets.some((secret) => secret.fingerprint === fingerprint)) {
+      // Unlike addSecret, never reuse or rename an existing handle here.
+      throw new BrowserEnrollmentError("duplicate_credential", "A captured value is already enrolled in s-gw; nothing was changed.");
+    }
+  }
+
+  const now = new Date().toISOString();
+  const handles: BrowserEnrollmentHandle[] = [];
+  const records: SecretRecord[] = intent.fields.map((field, index) => {
+    const record: SecretRecord = {
+      handle: makeHandle(field.type),
+      name: `${field.name} (${new URL(intent.origin).host}, ${intent.id})`,
+      type: field.type,
+      backend: "local",
+      ruleId: "browser-enrollment",
+      confidence: 1,
+      createdAt: now,
+      updatedAt: now,
+      source: `browser-enrollment:${intent.origin}#${intent.id}`,
+      fingerprint: fingerprints[index],
+      encrypted: encryptSecret(cleaned[index]),
+      // Enrollment does not authorize use: no command is allowed until an operator says so.
+      policy: normalizePolicy({ injectEnv: field.injectEnv, allowedCommands: [] })
+    };
+    handles.push({ field: field.name, handle: record.handle, type: field.type });
+    return record;
+  });
+
+  store.secrets.push(...records);
+  intent.state = "enrolled";
+  intent.updatedAt = now;
+  intent.enrolledAt = now;
+  intent.handles = handles;
+  intent.capture = { tabId: binding.tabId, frameId: binding.frameId, documentId: binding.documentId };
+  delete intent.lastError;
+  for (const item of handles) {
+    store.audit.push(audit(
+      "browser_enrollment.enrolled",
+      `Browser enrollment ${intent.id} from ${intent.origin} enrolled ${item.field} (${item.type}) as ${item.handle}.`,
+      item.handle,
+      intent.id
+    ));
+  }
+  return structuredClone(handles);
 }
 
 function createRequestInStore(
