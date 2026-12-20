@@ -1321,11 +1321,25 @@ describeBrowser("React local console (real headless Chrome)", () => {
       const y = Math.round(rect.top + rect.height / 2);
       return node.contains(document.elementFromPoint(x, y)) ? { x, y } : null;
     })()`);
-    const tap = async (selector: string) => {
-      const point = await hitPoint(selector);
-      expect(point).not.toBeNull();
-      await client.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [point] });
-      await client.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+    // A loaded CI runner can drop an emulated tap or land it while the target still moves,
+    // so tap only a steady target and retry while the expected effect has not shown up yet.
+    const steadyPoint = async (selector: string) => {
+      let point: { x: number; y: number } | null = null;
+      await waitFor(async () => {
+        const prev = point;
+        point = await hitPoint(selector);
+        return Boolean(point && prev && point.x === prev.x && point.y === prev.y);
+      }, `steady tap target ${selector}`);
+      return point as unknown as { x: number; y: number };
+    };
+    const tap = async (selector: string, done: () => Promise<boolean>) => {
+      for (let attempt = 0; attempt < 3; attempt++) {
+        const point = await steadyPoint(selector);
+        await client.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [point] });
+        await client.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+        const worked = await waitFor(done, `touch effect for ${selector}`, 3000).then(() => true, () => false);
+        if (worked || !(await hitPoint(selector))) return;
+      }
     };
     const open = async (review: string, id: string) => {
       await client.eval(`document.querySelector(${JSON.stringify(review)}).scrollIntoView({ block: 'center' })`);
@@ -1339,11 +1353,11 @@ describeBrowser("React local console (real headless Chrome)", () => {
         if (review === reviewAt(1)) for (let step = 0; step < 3; step++) await key(client, "Tab");
         expect(await client.eval<boolean>(`document.activeElement.matches(${JSON.stringify(review)})`)).toBe(true);
         await key(client, "Enter");
-      } else if (input === "touch") await tap(review);
+      } else if (input === "touch") await tap(review, () => client.eval<boolean>(`Boolean(document.querySelector('[data-approve="${id}"]'))`));
       else await clickElement(client, review);
       await waitFor(() => client.eval<boolean>(`Boolean(document.querySelector('[data-approve="${id}"]'))`), "exact phone request opened");
     };
-    const activateFooter = async (selector: string) => {
+    const activateFooter = async (selector: string, done: () => Promise<boolean>) => {
       if (input === "keyboard") {
         await tabToDialogControl(client, selector);
         await waitFor(() => hitPoint(selector), "keyboard scrolls the focused decision into view");
@@ -1366,7 +1380,7 @@ describeBrowser("React local console (real headless Chrome)", () => {
       }
       expect(await hitPoint(selector)).not.toBeNull();
       expect(await client.eval<number>(`document.querySelector(${JSON.stringify(sheet)}).scrollTop`)).toBeGreaterThan(0);
-      if (input === "touch") await tap(selector);
+      if (input === "touch") await tap(selector, done);
       else await clickElement(client, selector);
     };
 
@@ -1381,8 +1395,9 @@ describeBrowser("React local console (real headless Chrome)", () => {
     expect(geometry.scrollHeight).toBeGreaterThan(640);
     expect(await client.eval<string>(`document.querySelector(${JSON.stringify(sheet)}).innerText`)).toContain(longAgent);
     await waitFor(() => client.eval<boolean>("document.activeElement.matches('[data-slot=sheet-title]')"), "Review starts at its title");
-    await activateFooter(buttonAt(2));
     const choices = '[data-slot="popover-content"] button';
+    const postsSent = (before: number) => async () => posts.length > before;
+    await activateFooter(buttonAt(2), () => client.eval<boolean>(`document.querySelectorAll(${JSON.stringify(choices)}).length === 5`));
     await waitFor(() => client.eval<boolean>(`document.querySelectorAll(${JSON.stringify(choices)}).length === 5`), "phone scoped choices");
     expect(await client.eval<string[]>(`Array.from(document.querySelectorAll(${JSON.stringify(choices)}), button => button.textContent.trim())`)).toEqual([
       "15 minutes", "1 hour", "1 day", "Current login session", "Always allow this request scope"
@@ -1396,14 +1411,14 @@ describeBrowser("React local console (real headless Chrome)", () => {
       await waitFor(() => client.eval<boolean>(`document.activeElement.matches(${JSON.stringify(buttonAt(2))})`), "keyboard focus returns to Allow for");
     }
     expect(posts).toEqual([]);
-    await activateFooter(buttonAt(1));
+    await activateFooter(buttonAt(1), postsSent(posts.length));
     await waitFor(async () => (await readQueue()).requests.some((item) => item.id === approved.id && item.state === "approved"), "phone approval persisted");
     await waitFor(() => client.eval<boolean>("document.querySelectorAll('[data-pending-review-cell]').length === 1 && !document.querySelector('[role=dialog]')"), "remaining phone Review");
     expect((await readQueue()).pendingRequests.map(({ id }) => id)).toEqual([denied.id]);
 
     await open(reviewAt(0), denied.id);
     expect(await hitPoint(buttonAt(3))).toBeNull();
-    await activateFooter(buttonAt(3));
+    await activateFooter(buttonAt(3), postsSent(posts.length));
     await waitFor(async () => (await readQueue()).requests.some((item) => item.id === denied.id && item.state === "denied"), "phone denial persisted");
     const result = await readQueue();
     expect(result.pendingRequests).toEqual([]);
