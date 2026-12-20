@@ -133,6 +133,34 @@ export interface RequestRecord {
   deniedAt?: string;
   executedAt?: string;
   error?: string;
+  approvalSummary?: ApprovalSummary;
+}
+
+export interface ApprovalScopePreview {
+  available: boolean;
+  reason?: string;
+  exact: boolean;
+  summary: string;
+  rows: Array<{ label: string; value: string }>;
+}
+
+export interface ApprovalSummary {
+  headline: string;
+  agent: string;
+  action: string;
+  interpreted: boolean;
+  note?: string;
+  details: string;
+  hiddenValues: number;
+  credentials: Array<{ handle: string; name: string; type: string; injectEnv?: string; known: boolean }>;
+  destination: string;
+  destinationKnown: boolean;
+  storedSecretCheck: "checked" | "unavailable";
+  decisions: {
+    approveOnce: string;
+    allowFor: string;
+    alwaysAllow: ApprovalScopePreview;
+  };
 }
 
 export interface AuditEvent {
