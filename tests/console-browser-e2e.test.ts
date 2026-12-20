@@ -2052,6 +2052,73 @@ describeBrowser("React local console (real headless Chrome)", () => {
     expect((await api<{ pendingRequests: unknown[] }>("api/state")).pendingRequests).toHaveLength(10);
   }, 45_000);
 
+  it("keeps the full sidebar footer version readable with an empty or pending queue", async () => {
+    process.env.SGW_MASTER_PASSPHRASE = "synthetic footer version test passphrase";
+    running = await startConsoleServer({ port: 0, agentHomeDir: tmpHome, agentPathEnv: tmpHome });
+    cdp = (await launchChrome("about:blank", true)).cdp;
+    const longVersion = "0.1.22-preview.20261219";
+    // Swap in a long synthetic version so the check covers more than today's short release numbers
+    await cdp.send("Page.addScriptToEvaluateOnNewDocument", { source: `
+      const fetchReal = window.fetch.bind(window);
+      window.fetch = async (input, options) => {
+        const res = await fetchReal(input, options);
+        if (input !== '/api/state' || !res.ok) return res;
+        const body = await res.json();
+        body.version = ${JSON.stringify(longVersion)};
+        return new Response(JSON.stringify(body), { status: res.status, headers: res.headers });
+      };
+    ` });
+    const footer = () => cdp!.eval<{ text: string; clipped: boolean; inside: boolean; queue: string | null; queueClipped: boolean }>(`(() => {
+      const el = document.querySelector('[data-sidebar-version]');
+      const card = el.closest('.sgw-glass-panel').getBoundingClientRect();
+      const box = el.getBoundingClientRect();
+      const queue = document.querySelector('[data-sidebar-approval-count]');
+      return {
+        text: el.textContent,
+        clipped: el.scrollWidth > el.clientWidth || getComputedStyle(el).textOverflow === 'ellipsis',
+        inside: box.left >= card.left && box.right <= card.right && box.width > 0,
+        queue: queue ? queue.textContent : null,
+        queueClipped: queue ? queue.scrollWidth > queue.clientWidth || queue.getBoundingClientRect().right > card.right : false
+      };
+    })()`);
+
+    await cdp.send("Page.navigate", { url: new URL("?native-shell=1", running.url).toString() });
+    await waitFor(async () => (await footer().catch(() => null))?.text === `v${longVersion}`, "footer shows the long version");
+    // 980px is the macOS app's minimum window width
+    for (const width of [980, 1024, 1440]) {
+      await cdp.send("Emulation.setDeviceMetricsOverride", { width, height: 800, deviceScaleFactor: 1, mobile: false });
+      await waitFor(() => cdp!.eval<boolean>(`innerWidth === ${width}`), `${width}px viewport`);
+      const empty = await footer();
+      expect(empty.text).toBe(`v${longVersion}`);
+      expect(empty.clipped).toBe(false);
+      expect(empty.inside).toBe(true);
+      expect(empty.queue).toBeNull();
+    }
+    expect(await cdp.eval<boolean>("document.querySelector('[data-slot=sidebar-footer]').innerText.includes('live queue')")).toBe(false);
+
+    const credential = await api<{ handle: string }>("api/secrets", {
+      name: "Synthetic footer queue",
+      type: "api-token",
+      value: "synthetic-footer-queue-value-1234567890",
+      injectEnv: "SGW_FOOTER_QUEUE_TOKEN",
+      allowedCommands: [process.execPath]
+    });
+    await api("api/requests", {
+      handle: credential.handle, command: process.execPath, args: ["-e", "0"],
+      workingDir: tmpHome, injectEnv: "SGW_FOOTER_QUEUE_TOKEN"
+    });
+    await waitFor(async () => (await footer()).queue === "1 pending", "footer shows the pending count");
+    for (const width of [980, 1440]) {
+      await cdp.send("Emulation.setDeviceMetricsOverride", { width, height: 800, deviceScaleFactor: 1, mobile: false });
+      await waitFor(() => cdp!.eval<boolean>(`innerWidth === ${width}`), `${width}px viewport with a pending request`);
+      const pending = await footer();
+      expect(pending.text).toBe(`v${longVersion}`);
+      expect(pending.clipped).toBe(false);
+      expect(pending.inside).toBe(true);
+      expect(pending.queueClipped).toBe(false);
+    }
+  }, 30_000);
+
   it("distinguishes an unavailable queue, a loaded empty queue and cached rows", async () => {
     process.env.SGW_MASTER_PASSPHRASE = "synthetic approval stale test passphrase";
     running = await startConsoleServer({ port: 0, agentHomeDir: tmpHome, agentPathEnv: tmpHome });
@@ -2069,7 +2136,7 @@ describeBrowser("React local console (real headless Chrome)", () => {
     await cdp.send("Page.navigate", { url: new URL("approvals?native-shell=1", running.url).toString() });
     await waitFor(() => cdp!.eval<boolean>("document.querySelector('[role=alert]')?.innerText.includes('Synthetic queue unavailable')"), "initial queue error");
     expect(await cdp.eval<boolean>("Boolean(document.querySelector('[data-approval-queue-status]'))")).toBe(false);
-    expect(await cdp.eval<string>("document.querySelector('[data-sidebar-approval-count]').textContent")).toBe("Approval count unavailable");
+    expect(await cdp.eval<string>("document.querySelector('[data-sidebar-approval-count]').textContent")).toBe("Unavailable");
     await cdp.eval("window.__failQueuePoll = false");
     await waitFor(() => cdp!.eval<boolean>("document.body.innerText.includes('New requests will appear here for review.')"), "recovered empty queue");
     expect(await cdp.eval<string>("document.querySelector('[data-approval-queue-status]').textContent")).toContain("No pending requests");
@@ -2088,7 +2155,7 @@ describeBrowser("React local console (real headless Chrome)", () => {
     await waitFor(() => cdp!.eval<boolean>(`Boolean(document.querySelector('${review}'))`), "request appears after poll");
     await cdp.eval("window.__failQueuePoll = true");
     await waitFor(() => cdp!.eval<boolean>("document.querySelector('[data-approval-queue-status]')?.textContent.includes('Last loaded')"), "cached queue identified");
-    expect(await cdp.eval<string>("document.querySelector('[data-sidebar-approval-count]').textContent")).toContain("Last loaded");
+    expect(await cdp.eval<string>("document.querySelector('[data-sidebar-approval-count]').textContent")).toBe("1 pendingCached");
     expect(await cdp.eval<boolean>(`Boolean(document.querySelector('${review}'))`)).toBe(true);
     expect(await cdp.eval<string>("document.querySelector('[data-approval-queue-status]').textContent")).toContain("1 pending request");
     await cdp.eval("window.__failQueuePoll = false");
@@ -2130,7 +2197,7 @@ describeBrowser("React local console (real headless Chrome)", () => {
     await cdp.send("Page.navigate", { url: new URL("approvals?queue-demo=1", running.url).toString() });
     await waitFor(() => cdp!.eval<boolean>(`Boolean(window.SGW_CONSOLE_LIVE && document.querySelector('${demoReview}'))`), "live console demo row");
     expect(await cdp.eval<string>("document.querySelector('[data-approval-queue-status]').textContent")).toBe("No pending requests in the live queue · 3 pending demo requests");
-    expect(await cdp.eval<string>("document.querySelector('[data-sidebar-approval-count]').textContent")).toContain("3 pending demo requests");
+    expect(await cdp.eval<string>("document.querySelector('[data-sidebar-approval-count]').textContent")).toBe("3 demo");
     await clickElement(cdp, demoReview);
     await waitFor(() => cdp!.eval<boolean>("document.querySelector('[role=dialog]')?.innerText.includes('Demo requests are read-only')"), "live demo review");
     expect(await cdp.eval<boolean>("Boolean(document.querySelector('[role=dialog] [data-approve]'))")).toBe(false);
