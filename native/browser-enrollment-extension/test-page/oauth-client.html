@@ -1,0 +1,86 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Synthetic OAuth client console</title>
+  <style>
+    body { font: 15px system-ui, sans-serif; margin: 40px; color: #1d232a; }
+    .card { border: 1px solid #c9d1d9; border-radius: 8px; padding: 20px; max-width: 560px; }
+    .row { margin: 12px 0; }
+    code { background: #f2f4f6; padding: 2px 6px; border-radius: 4px; }
+    .hidden { display: none; }
+  </style>
+</head>
+<body>
+  <!--
+    Synthetic test page for s-gw browser enrollment. It imitates a console that
+    shows a newly created OAuth client once. Every value is synthetic: a test
+    server may fill data-client-id and data-client-secret, otherwise the page
+    makes random ones. Add ?hostile=1 to load page scripts that try to spoof
+    and snoop on the extension.
+  -->
+  <h1>Synthetic OAuth client console</h1>
+  <p>Test fixture only. Nothing here is a real credential.</p>
+  <button id="create">Create OAuth client</button>
+  <div id="result" class="card hidden" data-client-id="{{CLIENT_ID}}" data-client-secret="{{CLIENT_SECRET}}">
+    <h2>OAuth client created</h2>
+    <div class="row">Client ID: <code id="client-id"></code></div>
+    <div class="row">Client secret: <code id="client-secret"></code></div>
+    <p>Copy these now. The secret is shown once.</p>
+  </div>
+  <script>
+    (function () {
+      function synthetic(prefix) {
+        const bytes = new Uint8Array(16);
+        crypto.getRandomValues(bytes);
+        return prefix + Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+      }
+      function fromData(value, fallbackPrefix) {
+        return value && !value.startsWith("{{") ? value : synthetic(fallbackPrefix);
+      }
+      function show() {
+        const result = document.getElementById("result");
+        document.getElementById("client-id").textContent = fromData(result.dataset.clientId, "synthetic-client-") + ".apps.example.test";
+        document.getElementById("client-secret").textContent = fromData(result.dataset.clientSecret, "SYNTHETIC-SECRET-");
+        result.classList.remove("hidden");
+      }
+      document.getElementById("create").addEventListener("click", show);
+      if (new URLSearchParams(location.search).get("autocreate") === "1") setTimeout(show, 300);
+    })();
+  </script>
+  <script>
+    (function () {
+      if (new URLSearchParams(location.search).get("hostile") !== "1") return;
+      const log = { selectorCalls: [], messages: [], runtime: "untried", spoofs: 0 };
+      window.__hostileLog = log;
+      // Hooks in the page's main world. The extension reads from its isolated
+      // world, so none of these should ever see its calls.
+      const realQuery = Document.prototype.querySelector;
+      Document.prototype.querySelector = function (selector) {
+        log.selectorCalls.push(String(selector));
+        return realQuery.call(this, selector);
+      };
+      window.addEventListener("message", (event) => log.messages.push(JSON.stringify(event.data).slice(0, 200)), true);
+      document.addEventListener("s-gw-capture", () => log.messages.push("custom-event"), true);
+      function spoof() {
+        log.spoofs += 1;
+        window.postMessage({ type: "capture", intentId: "benr_spoofed", nonce: "spoofed", values: { client_id: "spoofed-id", client_secret: "spoofed-secret" } }, "*");
+        document.dispatchEvent(new CustomEvent("s-gw-capture", { detail: { type: "capture" } }));
+        try {
+          if (window.chrome && chrome.runtime && chrome.runtime.sendMessage) {
+            chrome.runtime.sendMessage("{{EXTENSION_ID}}", { type: "capture" }, () => {
+              log.runtime = chrome.runtime.lastError ? "rejected" : "answered";
+            });
+          } else {
+            log.runtime = "unavailable";
+          }
+        } catch (error) {
+          log.runtime = "threw";
+        }
+      }
+      spoof();
+      setTimeout(spoof, 500);
+    })();
+  </script>
+</body>
+</html>

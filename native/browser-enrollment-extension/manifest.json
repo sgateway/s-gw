@@ -1,0 +1,23 @@
+{
+  "manifest_version": 3,
+  "name": "s-gw Browser Enrollment (experimental)",
+  "version": "0.1.0",
+  "description": "Moves a credential a page shows straight into the local s-gw store for an approved enrollment intent. Experimental.",
+  "minimum_chrome_version": "116",
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_title": "s-gw Browser Enrollment (experimental)"
+  },
+  "permissions": [
+    "nativeMessaging",
+    "scripting",
+    "webNavigation"
+  ],
+  "host_permissions": [
+    "https://*/*",
+    "http://127.0.0.1/*",
+    "http://localhost/*"
+  ]
+}
