@@ -3547,7 +3547,7 @@ function executionAdmissionContext(
   let grant = activeApprovalGrant(store, handle, admittedAction, agent.name, now, loginSessionId);
   if (digestPolicyBlocksAutomatic(store, secret, admittedAction, agent.name, now)) {
     if (policyRule?.decision === "allow") policyRule = undefined;
-    if (!admittedAction.commandSha256) grant = undefined;
+    if (!digestBound(admittedAction)) grant = undefined;
   }
   return { secret, action: admittedAction, agent, loginSessionId, now, policyRule, grant };
 }
@@ -3561,7 +3561,7 @@ function automaticRequestAuthorizationError(
   const guardAgent = request.agentName || requestAgentName(request.reason);
   const digestBlocked = Boolean(guardSecret) && digestPolicyBlocksAutomatic(store, guardSecret!, request.action, guardAgent, nowIso);
   if (request.approvalSource === "grant") {
-    if (digestBlocked && !request.action.commandSha256) {
+    if (digestBlocked && !digestBound(request.action)) {
       return "A digest policy now covers this helper and the request is not bound to its bytes; request approval again.";
     }
     const agentName = request.agentName || requestAgentName(request.reason);
@@ -3611,7 +3611,7 @@ function validatedReusableExecutionRequest(store: StoreFile, permit: ReusableExe
   }
 
   if (digestPolicyBlocksAutomatic(store, secret, action, permit.agentName, now) &&
-      (permit.authorization.kind === "policy" || !action.commandSha256)) {
+      (permit.authorization.kind === "policy" || !digestBound(action))) {
     throw new Error("s-gw digest policy no longer matches this helper; request approval again.");
   }
 
@@ -5016,7 +5016,7 @@ function pinHelperDigest(
   const wanted = ownerPin || action.commandSha256;
 
   let digest = wanted;
-  if (!digest && applicableDigestRules(store, secret, action, agentName, nowIso).length) {
+  if (!digest && applicableDigestRules(store, secret, action, agentName, nowIso).some((rule) => rule.conditions.commandSha256s?.length)) {
     try {
       digest = sha256OfHelper(action.resolvedCommand);
     } catch {
@@ -5069,6 +5069,11 @@ function digestPolicyBlocksAutomatic(
   return !rules.some((rule) => approvalPolicyMatches(rule, secret, action, agentName, bindings));
 }
 
+// A grant keyed on an action with no digest in it cannot vouch for bytes that a digest policy now governs.
+function digestBound(action: CommandAction): boolean {
+  return Boolean(action.commandSha256) || Boolean(action.argPins?.length);
+}
+
 function applicableDigestRules(
   store: StoreFile,
   secret: SecretRecord,
@@ -5079,9 +5084,10 @@ function applicableDigestRules(
   const bindings = policyEnvBindingsForAction(secret.handle, action);
   return (store.approvalPolicyRules || []).filter((rule) => {
     if (!rule.enabled || rule.decision !== "allow" || !isValidApprovalPolicyRule(rule) || (rule.expiresAt && rule.expiresAt <= nowIso)) return false;
-    if (!rule.conditions.commandSha256s?.length) return false;
+    // Any rule that depends on a helper or script digest counts; it is tested with every digest condition removed.
+    if (!rule.conditions.commandSha256s?.length && !rule.conditions.argSha256s?.length) return false;
     return approvalPolicyMatches(
-      { ...rule, conditions: { ...rule.conditions, commandSha256s: [] } },
+      { ...rule, conditions: { ...rule.conditions, commandSha256s: [], argSha256s: [] } },
       secret,
       action,
       agentName,

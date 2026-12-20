@@ -5,6 +5,9 @@ import { chmod, mkdir, mkdtemp, open, readFile, realpath, rm, writeFile } from "
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import { buildEnvCommandAction } from "../src/gateway.js";
+import { executeReusablePermit } from "../src/executor.js";
+import { SecretStore } from "../src/store.js";
 import { anthropicSandboxConfig } from "../src/anthropic-sandbox.js";
 import { buildApprovalSummary } from "../src/approval-summary.js";
 import {
@@ -519,4 +522,95 @@ describe("helper SHA-256 pin: digest policies never fall back", () => {
     expect(unrelated.state).toBe("pending");
     expect(unrelated.action.commandSha256).toBeUndefined();
   });
+});
+
+describe("helper SHA-256 pin: script-only and combined digest policies never fall back", () => {
+  async function scriptWorkspace(ruleFlags: (interpreterDigest: string, scriptDigest: string) => string[]) {
+    const ws = await workspace();
+    const interpreter = path.join(ws.dir, "python3");
+    await writeFile(interpreter, '#!/bin/sh\nexec /bin/sh "$@"\n', { mode: 0o755 });
+    const target = path.join(ws.dir, "job.sh");
+    const body = (m: string) => `printf '%s:%s' ${m} "$HELPER_VALUE"\n`;
+    await writeFile(target, body("job1"));
+    const real = await realpath(interpreter);
+    const handle = JSON.parse(ws.cli(["secret", "add", "--name", "script rules", "--type", "api-token", "--value-stdin", "--inject-env", "HELPER_VALUE",
+      "--allow-command", interpreter], "script-rules-synthetic-secret-123456")).handle as string;
+    const exeDigest = sha(readFileSync(interpreter, "utf8"));
+    const scriptDigest = sha(body("job1"));
+    const ask = (pins: string[] = []) => ["request", "env-command", handle, "--command", interpreter, "--inject-env", "HELPER_VALUE", "--arg", target, "--reason", "synthetic", ...pins];
+    // An unpinned Always grant from before any digest policy existed.
+    const older = JSON.parse(ws.cli(ask()));
+    ws.cli(["approve", older.id, "--mode", "always"]);
+    const addRule = (name: string, flags: string[]) => ws.cli(["approval", "policy", "add", "--name", name, "--decision", "allow", "--handle", handle, "--resolved-command", real, ...flags]);
+    return { ...ws, interpreter, target, body, handle, exeDigest, scriptDigest, ask, addRule, real, ruleFlags: ruleFlags(exeDigest, scriptDigest) };
+  }
+
+  for (const [label, flagsFor] of [
+    ["argument-only", (_exe: string, script: string) => ["--arg-digest", script]],
+    ["combined command and script", (exe: string, script: string) => ["--command-sha256", exe, "--arg-digest", script]]
+  ] as const) {
+    it(`asks again for ${label} rules when the script pin is missing or changed, despite broad allow and unpinned Always approvals`, async () => {
+      const w = await scriptWorkspace(flagsFor);
+      w.addRule("broad", []);
+      expect(JSON.parse(w.cli(w.ask())).state).toBe("approved");
+      w.addRule("digest rule", w.ruleFlags);
+      const exePin = label === "argument-only" ? [] : ["--command-sha256", w.exeDigest];
+
+      expect(JSON.parse(w.cli(w.ask([...exePin, "--arg-sha256", `0=${w.scriptDigest}`]))).state).toBe("approved");
+      // Missing script pin: the older unpinned grant and the broad rule must not approve it.
+      if (label === "argument-only") {
+        const missing = JSON.parse(w.cli(w.ask()));
+        expect(missing.state).toBe("pending");
+        expect(missing.action.argPins).toBeUndefined();
+      } else {
+        // The executable digest is derived from the rule, so an unbound script is refused outright.
+        expect(w.fails(w.ask())).toContain("covers only the interpreter");
+      }
+      // Changed script bytes, pinned to what is actually there.
+      writeFileSync(w.target, w.body("job2"));
+      const changed = JSON.parse(w.cli(w.ask([...exePin, "--arg-sha256", `0=${sha(w.body("job2"))}`])));
+      expect(changed.state).toBe("pending");
+      expect(changed.approvalSource).toBeUndefined();
+    }, 120_000);
+
+    it(`revalidates earlier approvals for ${label} rules at request and reusable permit execution`, async () => {
+      const w = await scriptWorkspace(flagsFor);
+      w.addRule("broad", []);
+      const viaBroad = JSON.parse(w.cli(w.ask()));
+      expect(viaBroad.state).toBe("approved");
+      w.cli(["approval", "policy", "delete", "--id", (JSON.parse(w.cli(["approval", "policy", "list"])) as { id: string; name: string }[]).find((p) => p.name === "broad")!.id]);
+      const viaGrant = JSON.parse(w.cli(w.ask()));
+      expect(viaGrant.state).toBe("approved");
+      // The digest policy arrives after both approvals; neither may run the unbound script.
+      w.addRule("digest rule", w.ruleFlags);
+      expect(w.fails(["execute", viaGrant.id])).toContain("request approval again");
+
+      // Reusable permit admitted before the rule is refused once the rule exists, and admission now asks.
+      const saved = { ...process.env };
+      Object.assign(process.env, w.env);
+      try {
+        const store = new SecretStore();
+        const action = buildEnvCommandAction({ command: w.interpreter, args: [w.target], injectEnv: "HELPER_VALUE" });
+        if (label === "argument-only") {
+          const admission = await store.prepareOneShotExecution(w.handle, action, "synthetic permit");
+          expect(admission.kind).toBe("request");
+          if (admission.kind === "request") expect(admission.request.state).toBe("pending");
+        } else {
+          await expect(store.prepareOneShotExecution(w.handle, action, "synthetic permit")).rejects.toThrow("covers only the interpreter");
+        }
+        const pinned = buildEnvCommandAction({ command: w.interpreter, args: [w.target], injectEnv: "HELPER_VALUE" });
+        pinned.argPins = [{ index: 0, sha256: w.scriptDigest }];
+        if (label !== "argument-only") pinned.commandSha256 = w.exeDigest;
+        const ok = await store.prepareOneShotExecution(w.handle, pinned, "synthetic permit pinned");
+        expect(ok.kind).toBe("reusable");
+        if (ok.kind === "reusable") {
+          // Script changes between admission and launch: the staged-bytes check refuses it.
+          writeFileSync(w.target, w.body("EVIL"));
+          await expect(executeReusablePermit(store, ok.permit)).rejects.toThrow(/no longer matches|does not match/);
+        }
+      } finally {
+        process.env = saved;
+      }
+    }, 120_000);
+  }
 });
