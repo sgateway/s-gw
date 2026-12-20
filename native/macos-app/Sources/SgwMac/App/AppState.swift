@@ -582,7 +582,12 @@ final class AppState {
       return
     }
     if consolePairingEnabled {
-      Task { _ = await cli.run(arguments: ["console", "open", "--console-url", urlText]) }
+      Task {
+        let result = await cli.run(arguments: ["console", "open", "--console-url", urlText])
+        if !result.succeeded {
+          lastError = result.output.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+      }
       return
     }
     NSWorkspace.shared.open(url)
@@ -592,26 +597,36 @@ final class AppState {
     status?.consolePairing == true
   }
 
-  var consolePrepare: (@MainActor (URL) async -> URL)? {
+  var consolePrepare: (@MainActor (URL) async -> ConsoleLaunchOutcome)? {
     guard consolePairingEnabled else { return nil }
     return { [weak self] url in
-      guard let self else { return url }
+      guard let self else { return .failed("s-gw is closing.") }
       return await self.pairedConsoleURL(url)
     }
   }
 
   // Console pairing is opt-in. When it is off this is never called and the console loads as before.
-  func pairedConsoleURL(_ url: URL) async -> URL {
-    guard consolePairingEnabled, let consoleUrl = status?.consoleUrl else { return url }
-    guard let paired = try? await cli.runJSON(
-      ConsolePairCode.self,
-      arguments: ["console", "pair-code", "--console-url", consoleUrl]
-    ) else {
-      return url
+  // When it is on, a failure here never falls back to the plain URL.
+  func pairedConsoleURL(_ url: URL) async -> ConsoleLaunchOutcome {
+    guard let consoleUrl = status?.consoleUrl else {
+      return .failed("The console address is not known yet.")
     }
-    var components = URLComponents(url: url, resolvingAgainstBaseURL: false)
-    components?.fragment = "pair=\(paired.code)"
-    return components?.url ?? url
+    var target = url.path.isEmpty ? "/" : url.path
+    if let query = url.query, !query.isEmpty {
+      target += "?\(query)"
+    }
+    do {
+      let launch = try await cli.runJSON(
+        ConsoleLaunchURL.self,
+        arguments: ["console", "launch-url", "--console-url", consoleUrl, "--path", target]
+      )
+      guard let paired = URL(string: launch.url) else {
+        return .failed("s-gw returned an unreadable console link.")
+      }
+      return .ready(paired)
+    } catch {
+      return .failed(error.localizedDescription)
+    }
   }
 
   func consoleURL(for panel: PanelID? = nil) -> URL? {

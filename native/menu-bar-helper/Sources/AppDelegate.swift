@@ -439,8 +439,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
       args += ["--path", path]
     }
     let finalArgs = args
-    Task.detached {
-      _ = runSgwCli(node: node, cli: cli, repoRoot: root, args: finalArgs)
+    Task { @MainActor [weak self] in
+      let result = await Task.detached {
+        runSgwCli(node: node, cli: cli, repoRoot: root, args: finalArgs)
+      }.value
+      guard !result.ok, let self else { return }
+      // Pairing is on: say why instead of opening the plain console address.
+      let reason = (result.stderr ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+      sendNotification(
+        title: "Could not open the s-gw console",
+        body: reason.isEmpty ? "Restart s-gw with `s-gw stop` and `s-gw start`, then try again." : reason
+      )
     }
   }
 

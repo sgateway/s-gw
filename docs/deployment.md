@@ -331,11 +331,14 @@ s-gw console pairing off    # back to the default
 
 With pairing on:
 
-- A typed or bookmarked console address shows a short page instead of the console. Open the console from the s-gw app, the menu bar, `s-gw console open [--path /approvals]` or `s-gw app open --browser`. Each of these asks the running console for a one-time launch link (valid for two minutes, single use, carried in the URL fragment) and the browser exchanges it for a session cookie (HttpOnly, SameSite=Strict, twelve hours). Restarting the console ends existing sessions.
-- `s-gw console pair-code` prints a code you can paste into that page instead.
-- Codes are handed out over a Unix socket in `~/.s-gw/run/`, a directory only your account can open. Other accounts on the Mac and other machines cannot get one.
-- `/api/health` stays open for the native liveness checks; every other API call needs the session cookie and the per-session token the page receives.
+- A typed or bookmarked console address shows a short page instead of the console. Open the console from the s-gw app, the menu bar, `s-gw console open [--path /approvals]` or `s-gw app open --browser`. Each of these asks the running console for a one-time launch code (valid for two minutes, single use). The browser lands on a bootstrap page that drops the code from the address bar and exchanges it for a session cookie (HttpOnly, SameSite=Strict, twelve hours), even when the browser was already paired. Restarting the console ends existing sessions.
+- On macOS the CLI hands the browser a private redirect file in `~/.s-gw/run/` rather than a URL, so the code never appears in process arguments, which other accounts can list. The console deletes the file once the code is used or expires. Launch errors never print the code.
+- `s-gw console pair-code` and `s-gw console launch-url` print a code or launch link for the caller; treat that output as a secret.
+- Codes are handed out over a Unix socket in `~/.s-gw/run/`, a directory only your account can open. The console refuses to start pairing when any directory above the s-gw home could be changed by another account.
+- `/api/health` stays open for the native liveness checks; every other API call needs the session cookie and the per-session token the page receives. Pairing requests must come from the console page itself (matching `Origin`).
 - The console must listen on 127.0.0.1; `--host` with another address is refused while pairing is on.
+- The setting lives in `~/.s-gw/console-settings.json`. If that file exists but cannot be read or does not hold a plain true or false, the console refuses to start rather than guessing; `s-gw console pairing off` resets it. A missing file means off, so deleting the file turns pairing off at the next restart.
+- Turning pairing on or off takes effect when the console restarts. Until then launches follow what the running console does, and `s-gw console pairing status` shows `active` for a console that is pairing right now. If pairing is on but the running console started without it, the apps and the CLI say to restart instead of opening the unpaired console.
 
 Pairing keeps other OS users, other machines and web pages away from the console. It does not tell your own account's processes apart from you. For that, launch agents in the [Anthropic sandbox](anthropic-sandbox.md). Pairing is available on macOS only for now; on Windows and Linux `s-gw console pairing on` is refused and the console behaves as before.
 

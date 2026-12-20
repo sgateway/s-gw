@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import { existsSync, writeFileSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -45,14 +46,24 @@ async function cli(args: string[]): Promise<Record<string, unknown>> {
 
 describe("console pairing commands with pairing off", () => {
   it("reports pairing off and returns the plain console URL", async () => {
-    expect(await cli(["console", "pairing"])).toEqual({ pairing: false, supported: process.platform === "darwin" });
-    expect(await cli(["console", "launch-url", "--port", "8719"])).toEqual({ url: "http://127.0.0.1:8719/" });
-    expect(await cli(["console", "launch-url", "--port", "8719", "--path", "/approvals"])).toEqual({ url: "http://127.0.0.1:8719/approvals" });
+    expect(await cli(["console", "pairing", "--port", "8719"])).toEqual({ pairing: false, active: false, supported: process.platform === "darwin" });
+    expect(await cli(["console", "launch-url", "--port", "8719"])).toEqual({ url: "http://127.0.0.1:8719/", paired: false });
+    expect(await cli(["console", "launch-url", "--port", "8719", "--path", "/approvals"])).toEqual({ url: "http://127.0.0.1:8719/approvals", paired: false });
   });
 
-  it("leaves status output without a pairing field", async () => {
-    const status = await cli(["status", "--port", "8719"]);
-    expect(status).not.toHaveProperty("consolePairing");
+  it("leaves status and doctor output without a pairing field", async () => {
+    expect(await cli(["status", "--port", "8719"])).not.toHaveProperty("consolePairing");
+    expect(await cli(["doctor", "--port", "8719"])).not.toHaveProperty("consolePairing");
+    expect(existsSync(path.join(tmpHome, "console-settings.json"))).toBe(false);
+  });
+
+  it("refuses to guess when the settings file is unusable, and pairing off resets it", async () => {
+    writeFileSync(path.join(tmpHome, "console-settings.json"), '{"pairing":"true"}');
+    await expect(cli(["console", "launch-url", "--port", "8719"])).rejects.toThrow(/s-gw console pairing off/u);
+    // Status keeps answering for the native apps, and leans toward pairing.
+    expect(await cli(["status", "--port", "8719"])).toMatchObject({ consolePairing: true });
+    expect(await cli(["console", "pairing", "off", "--port", "8719"])).toMatchObject({ pairing: false });
+    expect(await cli(["console", "launch-url", "--port", "8719"])).toEqual({ url: "http://127.0.0.1:8719/", paired: false });
   });
 
   it("refuses to hand out pairing codes", async () => {
@@ -69,24 +80,33 @@ describe("console pairing commands with pairing on", () => {
     expect(await cli(["console", "pairing", "on"])).toMatchObject({ pairing: true });
     expect(await cli(["status", "--port", "8719"])).toMatchObject({ consolePairing: true });
 
+    // Turned on, but nothing paired is running on that port: say so instead of a plain URL.
+    await expect(cli(["console", "launch-url", "--port", "8719"])).rejects.toThrow(/s-gw stop[\s\S]*s-gw start/u);
+
     running = await startConsoleServer({ port: 0 });
     expect(running.token).toBe("");
     const port = new URL(running.url).port;
+    expect(await cli(["console", "pairing", "--port", port])).toMatchObject({ pairing: true, active: true });
 
     const launch = await cli(["console", "launch-url", "--port", port, "--path", "/approvals"]);
+    expect(launch.paired).toBe(true);
     const url = new URL(String(launch.url));
-    expect(url.pathname).toBe("/approvals");
-    const code = /^#pair=([A-Za-z0-9_-]{32})$/u.exec(url.hash)?.[1];
-    expect(code).toBeTruthy();
+    expect(url.pathname).toBe("/pair");
+    const fragment = new URLSearchParams(url.hash.slice(1));
+    expect(fragment.get("to")).toBe("/approvals");
+    const code = fragment.get("code");
+    expect(code).toMatch(/^[A-Za-z0-9_-]{32}$/u);
 
     const paired = await fetch(`${running.url}auth/pair`, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", Origin: running.url.slice(0, -1) },
       body: JSON.stringify({ code })
     });
     expect(paired.status).toBe(200);
 
+    // Turned off while a paired console still runs: launches keep pairing until a restart.
     await writeConsoleSettings(tmpHome, { pairing: false });
-    expect(await cli(["console", "pairing", "status"])).toMatchObject({ pairing: false });
+    expect(await cli(["console", "pairing", "status", "--port", port])).toMatchObject({ pairing: false, active: true });
+    expect(await cli(["console", "launch-url", "--port", port])).toMatchObject({ paired: true });
   });
 });

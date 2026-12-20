@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { spawn } from "node:child_process";
+import { lstatSync } from "node:fs";
 import { randomBytes } from "node:crypto";
 import { stdin } from "node:process";
 import {
@@ -14,9 +15,13 @@ import { getAgentCodeGuardPlan, listAgentProfiles, renderAgentMcpSnippet, resolv
 import { BROWSER_ENROLLMENT_HELP, handleBrowserEnrollmentCommand } from "./browser-enrollment-cli.js";
 import { unknownCommandMessage } from "./command-suggest.js";
 import { startConsoleServer } from "./console-server.js";
+import { openBrowser, openConsoleLaunch, type ConsoleLaunch } from "./browser-launch.js";
 import {
   consolePairingSupported,
-  pairedLaunchUrl,
+  isConsoleTarget,
+  launchUrlFor,
+  PairingSocketMissingError,
+  pairingSocketPath,
   readConsoleSettings,
   requestPairingCode,
   writeConsoleSettings
@@ -215,7 +220,12 @@ async function main(): Promise<void> {
     }
 
     if (!hasFlag(parsed.flags, "no-open")) {
-      await openBrowser(running.mintPairingCode ? pairedLaunchUrl(running.url, running.mintPairingCode()) : running.url);
+      if (running.mintPairingCode) {
+        const minted = running.mintPairingCode(process.platform === "darwin" ? {} : undefined);
+        await openConsoleLaunch({ kind: "paired", minted, url: launchUrlFor(running.url, minted.code) });
+      } else {
+        await openBrowser(running.url);
+      }
     }
 
     process.stdout.write(`s-gw console running at ${running.url}\n`);
@@ -226,9 +236,11 @@ async function main(): Promise<void> {
   }
 
   if (first === "doctor" || first === "status") {
-    const health = packageHealth(numericFlag(parsed.flags, "port", 8718));
-    // Only present when pairing is on, so status output is unchanged for everyone else.
-    printJson(consolePairingOnForStatus() ? { ...health, consolePairing: true } : health);
+    const port = numericFlag(parsed.flags, "port", 8718);
+    const health = packageHealth(port);
+    // Only present when pairing is on or a paired console is running, so status output
+    // is unchanged for everyone else.
+    printJson(consolePairingForStatus(port) ? { ...health, consolePairing: true } : health);
     return;
   }
 
@@ -2306,7 +2318,7 @@ async function handleAppCommand(
     if (hasFlag(flags, "browser")) {
       const service = await ensureBrowserConsole(port);
       await waitForConsoleAuthority(consoleUrl);
-      await openBrowser(await browserLaunchUrl(port, consoleUrl));
+      await openConsoleLaunch(await consoleLaunch(port, consoleUrl));
       printJson({ kind: "web-console", consoleUrl, service });
       return;
     }
@@ -2416,19 +2428,25 @@ async function handleGuardRun(
   process.exitCode = code;
 }
 
-function consolePairingOn(): boolean {
-  return readConsoleSettings(getSgwHome()).pairing;
+function pairingSocketPresent(home: string, port: number): boolean {
+  try {
+    lstatSync(pairingSocketPath(home, port));
+    return true;
+  } catch {
+    return false;
+  }
 }
 
-// Status must keep working for the native apps even if the settings file is damaged;
+// Status has to keep working for the native apps even with a damaged settings file;
 // report pairing as on then, because that is the side the console itself fails closed on.
-function consolePairingOnForStatus(): boolean {
+function consolePairingForStatus(port: number): boolean {
   let home: string;
   try {
     home = getSgwHome();
   } catch {
     return false;
   }
+  if (pairingSocketPresent(home, port)) return true;
   try {
     return readConsoleSettings(home).pairing;
   } catch {
@@ -2436,16 +2454,30 @@ function consolePairingOnForStatus(): boolean {
   }
 }
 
-// The plain console URL unless pairing is on; then a one-time launch link from the running console.
-async function browserLaunchUrl(port: number, consoleUrl: string, pathname?: string): Promise<string> {
-  if (!consolePairingOn()) {
-    if (!pathname) return consoleUrl;
-    const plain = new URL(consoleUrl);
-    plain.pathname = pathname.startsWith("/") ? pathname : `/${pathname}`;
-    return plain.toString();
+function plainConsoleUrl(consoleUrl: string, target?: string): string {
+  if (!target) return consoleUrl;
+  return new URL(target, consoleUrl).toString();
+}
+
+// Goes by what the running console does, not only by the setting: a console started
+// before pairing was turned on still hands out its token, and one started before it
+// was turned off still wants a pairing code.
+async function consoleLaunch(port: number, consoleUrl: string, target?: string): Promise<ConsoleLaunch> {
+  const home = getSgwHome();
+  const wanted = readConsoleSettings(home).pairing;
+  if (!wanted && !pairingSocketPresent(home, port)) {
+    return { kind: "plain", url: plainConsoleUrl(consoleUrl, target) };
   }
-  const code = await requestPairingCode(getSgwHome(), port);
-  return pairedLaunchUrl(consoleUrl, code, pathname);
+  try {
+    const minted = await requestPairingCode(home, port, process.platform === "darwin" ? { launch: { target } } : {});
+    return { kind: "paired", minted, url: launchUrlFor(consoleUrl, minted.code, target) };
+  } catch (error) {
+    // A socket left behind by a paired console that crashed, with pairing now off.
+    if (!wanted && error instanceof PairingSocketMissingError) {
+      return { kind: "plain", url: plainConsoleUrl(consoleUrl, target) };
+    }
+    throw error;
+  }
 }
 
 async function handleConsolePairingCommand(
@@ -2454,44 +2486,65 @@ async function handleConsolePairingCommand(
   flags: Record<string, string | boolean | string[]>
 ): Promise<void> {
   if (action === "pairing") {
-    if (!value || value === "status") {
-      printJson({ pairing: consolePairingOn(), supported: consolePairingSupported() });
-      return;
-    }
-    if (value !== "on" && value !== "off") {
-      throw new Error("Use `s-gw console pairing on`, `off` or `status`.");
-    }
-    if (value === "on" && !consolePairingSupported()) {
-      throw new Error("Console pairing is available on macOS only for now.");
-    }
-    await writeConsoleSettings(getSgwHome(), { pairing: value === "on" });
-    printJson({
-      pairing: value === "on",
-      next: "Restart the console so it picks this up: run `s-gw stop`, then `s-gw start`."
-    });
+    await handlePairingSetting(value, flags);
     return;
   }
 
   const { port, url: consoleUrl } = appConsoleEndpoint(flags);
-  const pathname = getFlag(flags, "path");
-  if (pathname && !/^\/[A-Za-z0-9/_-]*$/u.test(pathname)) {
-    throw new Error("--path must be a console path such as /approvals.");
+  const target = getFlag(flags, "path");
+  if (target && !isConsoleTarget(target)) {
+    throw new Error("--path must be a console path such as /approvals or /approvals?native-shell=1.");
   }
 
   if (action === "pair-code") {
-    if (!consolePairingOn()) throw new Error("Console pairing is off; the console does not use pairing codes.");
-    printJson({ code: await requestPairingCode(getSgwHome(), port), expiresInSeconds: 120 });
+    const home = getSgwHome();
+    if (!readConsoleSettings(home).pairing && !pairingSocketPresent(home, port)) {
+      throw new Error("Console pairing is off; the console does not use pairing codes.");
+    }
+    const minted = await requestPairingCode(home, port);
+    printJson({ code: minted.code, expiresInSeconds: 120 });
     return;
   }
 
-  const url = await browserLaunchUrl(port, consoleUrl, pathname);
   if (action === "launch-url") {
-    printJson({ url });
+    // Printed to the caller on purpose (the macOS app reads it over a pipe); treat it as a secret.
+    const home = getSgwHome();
+    if (!readConsoleSettings(home).pairing && !pairingSocketPresent(home, port)) {
+      printJson({ url: plainConsoleUrl(consoleUrl, target), paired: false });
+      return;
+    }
+    const minted = await requestPairingCode(home, port);
+    printJson({ url: launchUrlFor(consoleUrl, minted.code, target), paired: true });
     return;
   }
 
-  await openBrowser(url);
-  printJson({ kind: "web-console", consoleUrl, paired: consolePairingOn() });
+  const launch = await consoleLaunch(port, consoleUrl, target);
+  await openConsoleLaunch(launch);
+  printJson({ kind: "web-console", consoleUrl, paired: launch.kind === "paired" });
+}
+
+async function handlePairingSetting(value: string | undefined, flags: Record<string, string | boolean | string[]>): Promise<void> {
+  const home = getSgwHome();
+  const port = numericFlag(flags, "port", 8718);
+  const active = pairingSocketPresent(home, port);
+  if (!value || value === "status") {
+    printJson({ pairing: readConsoleSettings(home).pairing, active, supported: consolePairingSupported() });
+    return;
+  }
+  if (value !== "on" && value !== "off") {
+    throw new Error("Use `s-gw console pairing on`, `off` or `status`.");
+  }
+  if (value === "on" && !consolePairingSupported()) {
+    throw new Error("Console pairing is available on macOS only for now.");
+  }
+  const on = value === "on";
+  await writeConsoleSettings(home, { pairing: on });
+  const restartNeeded = on !== active;
+  printJson({
+    pairing: on,
+    active,
+    ...(restartNeeded ? { next: "Restart the console so it picks this up: run `s-gw stop`, then `s-gw start`." } : {})
+  });
 }
 
 async function openPreferredUi(port: number, consoleUrl: string) {
@@ -2511,7 +2564,7 @@ async function openPreferredUi(port: number, consoleUrl: string) {
   } catch {
     const service = await ensureBrowserConsole(port);
     await waitForConsoleAuthority(consoleUrl);
-    await openBrowser(await browserLaunchUrl(port, consoleUrl));
+    await openConsoleLaunch(await consoleLaunch(port, consoleUrl));
     return { kind: "web-console", consoleUrl, service };
   }
 }
@@ -2533,46 +2586,6 @@ function shouldOpenUi(flags: Record<string, string | boolean | string[]>): boole
   if (hasFlag(flags, "no-open-console") || hasFlag(flags, "no-open-app")) return false;
   if (process.platform === "linux" && !process.env.DISPLAY && !process.env.WAYLAND_DISPLAY) return false;
   return true;
-}
-
-async function openBrowser(url: string): Promise<void> {
-  const command = process.platform === "darwin"
-    ? "/usr/bin/open"
-    : process.platform === "win32"
-      ? trustedWindowsSystemExecutableSync("rundll32.exe")
-      : "/usr/bin/xdg-open";
-  const args = process.platform === "win32"
-    ? [`${trustedWindowsSystemExecutableSync("url.dll")},FileProtocolHandler`, url]
-    : [url];
-  const child = spawn(command, args, {
-    detached: true,
-    env: process.platform === "win32" ? windowsSystemEnvironment() : process.env,
-    stdio: "ignore",
-    shell: false
-  });
-  await new Promise<void>((resolve, reject) => {
-    let spawned = false;
-    const timer = setTimeout(() => {
-      if (!spawned) {
-        reject(new Error(`Timed out opening the browser for ${url}`));
-        return;
-      }
-      resolve();
-    }, 3_000);
-    child.once("spawn", () => {
-      spawned = true;
-    });
-    child.once("exit", (code) => {
-      clearTimeout(timer);
-      if (code === 0) resolve();
-      else reject(new Error(`Browser launcher exited with status ${code ?? "unknown"} for ${url}`));
-    });
-    child.once("error", (error) => {
-      clearTimeout(timer);
-      reject(new Error(`Could not open the browser for ${url}: ${error.message}`));
-    });
-  });
-  child.unref();
 }
 
 async function waitForever(): Promise<void> {

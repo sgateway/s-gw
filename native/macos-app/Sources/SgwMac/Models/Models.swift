@@ -359,8 +359,13 @@ struct StatusPayload: Decodable, Hashable {
   var launchAgents: LaunchAgents
 }
 
-struct ConsolePairCode: Decodable {
-  var code: String
+struct ConsoleLaunchURL: Decodable {
+  var url: String
+}
+
+enum ConsoleLaunchOutcome {
+  case ready(URL)
+  case failed(String)
 }
 
 struct SecretPolicy: Decodable, Hashable {

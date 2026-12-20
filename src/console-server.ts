@@ -20,11 +20,13 @@ import { requestAgentName } from "./agent-context.js";
 import { buildCredentialUsage } from "./credential-usage.js";
 import {
   consolePairingSupported,
+  pairingBootstrapPath,
   PairingState,
   readConsoleSettings,
   sameSecret,
   sessionCookie,
-  startPairingSocket
+  startPairingSocket,
+  type MintedCode
 } from "./console-pairing.js";
 import {
   addLocalSecret,
@@ -80,8 +82,8 @@ export interface RunningConsoleServer {
   token: string;
   server: Server;
   close: () => Promise<void>;
-  /** Present only when pairing is on. */
-  mintPairingCode?: () => string;
+  /** Present only when pairing is on. A launch request also gets a redirect file in the private run directory. */
+  mintPairingCode?: (launch?: { target?: string }) => MintedCode;
 }
 
 interface PairingContext {
@@ -224,19 +226,23 @@ export async function startConsoleServer(options: ConsoleServerOptions = {}): Pr
   }
 
   pairing.port = address.port;
+  const pairedUrl = `http://127.0.0.1:${address.port}/`;
   let socket: Awaited<ReturnType<typeof startPairingSocket>>;
   try {
-    socket = await startPairingSocket(path.dirname(store.storePath), address.port, pairing.state);
+    socket = await startPairingSocket(path.dirname(store.storePath), address.port, pairing.state, pairedUrl);
   } catch (error) {
     clearInterval(updateTimer);
     await closeServer(server);
     throw error;
   }
   return {
-    url: `http://127.0.0.1:${address.port}/`,
+    url: pairedUrl,
     token: "",
     server,
-    mintPairingCode: () => pairing.state.mintCode().code,
+    mintPairingCode: (launch) => pairing.state.mintCode(
+      Date.now(),
+      launch ? { dir: path.dirname(socket.path), consoleUrl: pairedUrl, target: launch.target } : undefined
+    ),
     close: async () => {
       clearInterval(updateTimer);
       await socket.close();
@@ -301,7 +307,6 @@ async function handlePairedRequest(
   instanceKey: string,
   pairing: PairingContext
 ): Promise<void> {
-  const origin = `http://127.0.0.1:${pairing.port}`;
   const hostHeader = headerText(req.headers.host);
   if (hostHeader !== `127.0.0.1:${pairing.port}` && hostHeader !== `localhost:${pairing.port}`) {
     throw new HttpError(421, "This console only answers on its own loopback address.");
@@ -309,8 +314,7 @@ async function handlePairedRequest(
 
   const unsafe = req.method !== "GET" && req.method !== "HEAD";
   const requestOrigin = req.headers.origin;
-  if (Array.isArray(requestOrigin)
-    || (requestOrigin && requestOrigin !== origin && requestOrigin !== `http://localhost:${pairing.port}`)) {
+  if (Array.isArray(requestOrigin) || (requestOrigin && requestOrigin !== `http://${hostHeader}`)) {
     throw new HttpError(403, "Requests from other sites are not accepted.");
   }
 
@@ -327,17 +331,35 @@ async function handlePairedRequest(
     if (req.method !== "POST" || url.search) {
       throw new HttpError(405, "Pair with a POST request.");
     }
+    // Browsers always send Origin on a POST fetch; it has to be this very page's origin.
+    if (headerText(req.headers.origin) !== `http://${hostHeader}`) {
+      throw new HttpError(403, "Pairing is only accepted from the console page itself.");
+    }
+    const fetchSite = headerText(req.headers["sec-fetch-site"]);
+    if (fetchSite && fetchSite !== "same-origin") {
+      throw new HttpError(403, "Pairing is only accepted from the console page itself.");
+    }
     const code = await readPairingCode(req);
-    const session = pairing.state.redeem(code);
-    if (!session) {
-      throw new HttpError(401, "This pairing code is invalid or has expired. Open the console again from s-gw.");
+    const result = pairing.state.redeem(code);
+    if (!result.ok) {
+      throw result.reason === "throttled"
+        ? new HttpError(429, "Too many wrong pairing codes. Wait a minute, then open the console again from s-gw.")
+        : new HttpError(401, "This pairing code is invalid or has expired. Open the console again from s-gw.");
     }
     res.writeHead(200, {
       "Content-Type": "application/json; charset=utf-8",
       "Cache-Control": "no-store",
-      "Set-Cookie": sessionCookie(session)
+      "Set-Cookie": sessionCookie(result.session)
     });
     res.end(JSON.stringify({ ok: true }));
+    return;
+  }
+
+  // Launch links always land here, paired browser or not, so the code is spent and
+  // dropped from the address bar every time.
+  if (url.pathname === pairingBootstrapPath) {
+    if (unsafe) throw new HttpError(405, "Only GET is supported here.");
+    servePairingPage(req, res);
     return;
   }
 
@@ -422,16 +444,23 @@ function servePairingPage(req: IncomingMessage, res: ServerResponse): void {
 <p id="error" role="alert"></p></main>
 <script nonce="${nonce}">
 (function () {
+  const params = new URLSearchParams(window.location.hash.slice(1));
+  const fromLink = params.get("code");
+  const target = params.get("to");
+  const onBootstrap = window.location.pathname === "${pairingBootstrapPath}";
+  const next = target && /^\\/[A-Za-z0-9\\/_-]*(?:\\?[A-Za-z0-9=&_.-]*)?$/.test(target) && target.indexOf("//") !== 0
+    ? target
+    : (onBootstrap ? "/" : window.location.pathname + window.location.search);
+  // Drop the code from the address bar and history before anything else happens.
+  history.replaceState(null, "", window.location.pathname + window.location.search);
   async function pair(code) {
     const response = await fetch("/auth/pair", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ code: code }) });
     if (!response.ok) throw new Error("pair failed");
-    window.location.replace(window.location.pathname + window.location.search);
+    window.location.replace(next);
   }
-  const fromLink = /(?:^#|&)pair=([A-Za-z0-9_-]{32})(?:&|$)/.exec(window.location.hash);
-  history.replaceState(null, "", window.location.pathname + window.location.search);
-  if (fromLink) {
+  if (fromLink && /^[A-Za-z0-9_-]{32}$/.test(fromLink)) {
     document.getElementById("status").textContent = "Pairing this browser with s-gw...";
-    pair(fromLink[1]).catch(function () {
+    pair(fromLink).catch(function () {
       document.getElementById("error").textContent = "That link has expired or was already used. Open the console again from s-gw.";
     });
   }
