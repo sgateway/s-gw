@@ -307,6 +307,66 @@ describe("helper SHA-256 pin: interpreter and script targets", () => {
     expect(summary.scriptTargets?.[0]).toMatchObject({ index: 0, sha256: sha(w.body("job2")) });
     expect(summary.helperPinScope).toContain("script argument 0 pinned");
   });
+
+  it("binds the executed script by position in every pin mode and refuses decoys and unsupported forms", async () => {
+    const w = await interpreterWorkspace();
+    const real = await realpath(w.interpreter);
+    const exeDigest = sha(readFileSync(w.interpreter, "utf8"));
+    const same = path.join(w.dir, "same.sh");
+    writeFileSync(same, w.body("job1"));
+    const jobDigest = sha(w.body("job1"));
+    const twoArgs = (pins: string[], extra: string[] = []) => ["request", "env-command", w.handle, "--command", w.interpreter,
+      "--inject-env", "HELPER_VALUE", "--arg", w.target, "--arg", same, ...pins, ...extra];
+
+    // A pin on a decoy argument, even with identical bytes at another index, never covers the executed script.
+    expect(w.fails(twoArgs(["--arg-sha256", `1=${jobDigest}`]))).toContain("covers only the interpreter");
+    expect(w.fails(twoArgs(["--arg-sha256", `1=${jobDigest}`, "--command-sha256", exeDigest]))).toContain("(argument 0)");
+    expect(JSON.parse(w.cli(twoArgs(["--arg-sha256", `0=${jobDigest}`]))).action.argPins[0].index).toBe(0);
+
+    // Owner-derived executable pin.
+    const owner = JSON.parse(w.cli(["secret", "add", "--name", "owner", "--type", "api-token", "--value-stdin", "--inject-env", "HELPER_VALUE",
+      "--allow-command", w.interpreter, "--allow-command-sha256", `${w.interpreter}=${exeDigest}`], "owner-synthetic-secret-value-123456")).handle as string;
+    const ownerReq = (pins: string[]) => ["request", "env-command", owner, "--command", w.interpreter, "--inject-env", "HELPER_VALUE", "--arg", w.target, ...pins];
+    expect(w.fails(ownerReq([]))).toContain("covers only the interpreter");
+    expect(w.fails([...ownerReq(["--arg-sha256", `3=${jobDigest}`])])).toMatch(/does not exist|covers only/);
+    expect(JSON.parse(w.cli(ownerReq(["--arg-sha256", `0=${jobDigest}`]))).action.commandSha256).toBe(exeDigest);
+
+    // Policy-derived executable pin: an interpreter-only digest rule does not approve or pin an unbound script.
+    const policyHandle = JSON.parse(w.cli(["secret", "add", "--name", "policy", "--type", "api-token", "--value-stdin", "--inject-env", "HELPER_VALUE",
+      "--allow-command", w.interpreter], "policy-synthetic-secret-value-123456")).handle as string;
+    w.cli(["approval", "policy", "add", "--name", "interp digest", "--decision", "allow", "--handle", policyHandle, "--resolved-command", real, "--command-sha256", exeDigest]);
+    const policyReq = (pins: string[]) => ["request", "env-command", policyHandle, "--command", w.interpreter, "--inject-env", "HELPER_VALUE", "--arg", w.target, ...pins];
+    expect(w.fails(policyReq([]))).toContain("covers only the interpreter");
+    expect(JSON.parse(w.cli(policyReq(["--arg-sha256", `0=${jobDigest}`]))).state).toBe("pending");
+
+    // Unsupported interpreter forms are refused once any pin applies, and work as before without one.
+    const formReq = (args: string[], pins: string[]) => ["request", "env-command", owner, "--command", w.interpreter, "--inject-env", "HELPER_VALUE", ...args.flatMap((a) => ["--arg", a]), ...pins];
+    for (const args of [["-c", "print(1)"], ["-m", "http.server"], ["-"], ["-X", "dev", w.target], [""]]) {
+      expect(w.fails(formReq(args, [])), args.join(" ")).toMatch(/cannot bind|covers only/);
+    }
+    const plainHandle = w.handle;
+    const plain = JSON.parse(w.cli(["request", "env-command", plainHandle, "--command", w.interpreter, "--inject-env", "HELPER_VALUE", "--arg", "-c", "--arg", "print(1)"]));
+    expect(plain.action.commandSha256).toBeUndefined();
+    expect(plain.state).toBe("pending");
+  });
+
+  it("matches digest policies at the script's own position", async () => {
+    const w = await interpreterWorkspace();
+    const real = await realpath(w.interpreter);
+    const decoy = path.join(w.dir, "decoy.sh");
+    writeFileSync(decoy, w.body("decoy"));
+    const jobDigest = sha(w.body("job1"));
+    const decoyDigest = sha(w.body("decoy"));
+    w.cli(["approval", "policy", "add", "--name", "positional", "--decision", "allow", "--handle", w.handle, "--resolved-command", real,
+      "--command-sha256", sha(readFileSync(w.interpreter, "utf8")), "--arg-digest", jobDigest]);
+    const run = (args: string[], pins: string[]) => ["request", "env-command", w.handle, "--command", w.interpreter, "--inject-env", "HELPER_VALUE",
+      ...args.flatMap((a) => ["--arg", a]), ...pins.flatMap((p) => ["--arg-sha256", p])];
+    expect(JSON.parse(w.cli(run([w.target], [`0=${jobDigest}`]))).state).toBe("approved");
+    // Executed script (index 0) is the decoy; the approved digest is pinned only on the trailing argument.
+    expect(w.fails(run([decoy, w.target], [`1=${jobDigest}`]))).toContain("covers only the interpreter");
+    // Pinning both gives a different digest set, so the rule does not match and approval is needed.
+    expect(JSON.parse(w.cli(run([decoy, w.target], [`0=${decoyDigest}`, `1=${jobDigest}`]))).state).toBe("pending");
+  });
 });
 
 describe("helper SHA-256 pin: Rust core wiring and native models", () => {
@@ -379,5 +439,84 @@ describe("helper SHA-256 pin: staging directory boundary", () => {
     expect(pinnedHelperDir(home).startsWith(`${home}${path.sep}`)).toBe(true);
     expect(config.filesystem.denyWrite).toContain(home);
     expect(config.filesystem.denyRead).toContain(home);
+  });
+});
+
+describe("helper SHA-256 pin: digest policies never fall back", () => {
+  const addPolicy = (cli: (args: string[]) => string, name: string, handle: string, real: string, digest?: string) =>
+    cli(["approval", "policy", "add", "--name", name, "--decision", "allow", "--handle", handle, "--resolved-command", real, ...(digest ? ["--command-sha256", digest] : [])]);
+
+  it("asks again when the approved bytes change despite a broader allow rule and an older unpinned Always grant", async () => {
+    const { helper, cli, addHandle, request } = await workspace();
+    const handle = addHandle([]);
+    const real = await realpath(helper);
+    const older = request(handle);
+    cli(["approve", older.id, "--mode", "always"]);
+    addPolicy(cli, "broad", handle, real);
+    addPolicy(cli, "digest", handle, real, sha(script("v1")));
+    expect(request(handle).state).toBe("approved");
+
+    writeFileSync(helper, script("v2"));
+    const changed = request(handle);
+    expect(changed.state).toBe("pending");
+    expect(changed.action.commandSha256).toBe(sha(script("v2")));
+    expect(changed.approvalSource).toBeUndefined();
+  });
+
+  it("asks again when the targeted file cannot be hashed despite a broader allow rule and an older unpinned Always grant", async () => {
+    const { dir, cli } = await workspace();
+    const big = path.join(dir, "big-helper");
+    const file = await open(big, "w", 0o755);
+    await file.truncate(MAX_PINNED_HELPER_BYTES + 1);
+    await file.close();
+    writeFileSync(big, "#!/bin/sh\n", { flag: "r+" });
+    const handle = JSON.parse(cli(["secret", "add", "--name", "big", "--type", "api-token", "--value-stdin", "--inject-env", "HELPER_VALUE", "--allow-command", big],
+      "big-synthetic-secret-value-123456")).handle as string;
+    const ask = () => JSON.parse(cli(["request", "env-command", handle, "--command", big, "--inject-env", "HELPER_VALUE"]));
+    const older = ask();
+    cli(["approve", older.id, "--mode", "always"]);
+    expect(ask().state).toBe("approved");
+    const real = await realpath(big);
+    addPolicy(cli, "broad", handle, real);
+    addPolicy(cli, "digest", handle, real, "c".repeat(64));
+    const again = ask();
+    expect(again.state).toBe("pending");
+    expect(again.action.commandSha256).toBeUndefined();
+  });
+
+  it("revalidates earlier automatic approvals when a digest policy later covers the helper", async () => {
+    const { helper, cli, fails, addHandle, request } = await workspace();
+    const handle = addHandle([]);
+    const real = await realpath(helper);
+    addPolicy(cli, "broad", handle, real);
+    const viaPolicy = request(handle);
+    expect(viaPolicy.state).toBe("approved");
+    const policies = JSON.parse(cli(["approval", "policy", "list"])) as { id: string; name: string }[];
+    cli(["approval", "policy", "delete", "--id", policies.find((p) => p.name === "broad")!.id]);
+    const older = request(handle);
+    cli(["approve", older.id, "--mode", "always"]);
+    const viaGrant = request(handle);
+    expect(viaGrant.state).toBe("approved");
+    addPolicy(cli, "digest", handle, real, sha(script("v1")));
+    expect(fails(["execute", viaGrant.id])).toContain("request approval again");
+    expect(helper.length).toBeGreaterThan(0);
+    expect(viaPolicy.id).not.toBe(viaGrant.id);
+  });
+
+  it("keeps unrelated commands and satisfied digest policies working", async () => {
+    const { helper, cli, addHandle, request } = await workspace();
+    const handle = addHandle([]);
+    const real = await realpath(helper);
+    addPolicy(cli, "digest", handle, real, sha(script("v1")));
+    const ok = request(handle);
+    expect(ok.state).toBe("approved");
+    expect(ok.action.commandSha256).toBe(sha(script("v1")));
+    expect(JSON.parse(cli(["execute", ok.id])).stdout).toContain("v1:");
+    // addHandle reuses a handle by name, so give the unrelated one its own name.
+    const other = JSON.parse(cli(["secret", "add", "--name", "unrelated", "--type", "api-token", "--value-stdin", "--inject-env", "HELPER_VALUE", "--allow-command", helper],
+      "unrelated-synthetic-secret-value-123456")).handle as string;
+    const unrelated = JSON.parse(cli(["request", "env-command", other, "--command", helper, "--inject-env", "HELPER_VALUE"]));
+    expect(unrelated.state).toBe("pending");
+    expect(unrelated.action.commandSha256).toBeUndefined();
   });
 });

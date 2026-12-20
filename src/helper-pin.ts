@@ -134,3 +134,43 @@ function cachedCopyMatches(target: string, digest: string): boolean {
   }
   return createHash("sha256").update(readFileSync(target)).digest("hex") === digest;
 }
+
+const interpreterNames = /^(python[\d.]*|pypy[\d.]*|node(js)?|deno|bun|ruby|perl|php|lua[\d.]*|Rscript|bash|sh|zsh|dash|ksh|fish|pwsh|env)$/i;
+
+export function isInterpreterCommand(file: string): boolean {
+  return interpreterNames.test(path.basename(file));
+}
+
+// Interpreter options that only tune the run and never change which file executes.
+function harmlessInterpreterFlag(name: string, flag: string): boolean {
+  if (/^(python[\d.]*|pypy[\d.]*)$/i.test(name)) return /^-[uBsSEIOqdvbRP]+$/.test(flag);
+  if (/^(bash|sh|zsh|dash|ksh)$/i.test(name)) return /^-[eux]+$/.test(flag);
+  return false;
+}
+
+// Position of the script an interpreter will actually execute. Forms that run inline code, a module,
+// standard input or another program have no single file to bind, so pinned mode refuses them.
+export function scriptArgumentIndex(file: string, args: string[]): number {
+  const name = path.basename(file);
+  const refuse = (what: string): never => {
+    throw new Error(
+      `Pinned mode cannot bind ${what} for ${name}. Run a script file as the first non-option argument, ` +
+      "without -c, -m, -e, standard input or other interpreter options, or remove the pin."
+    );
+  };
+  if (/^(deno|bun|fish|pwsh|env)$/i.test(name)) return refuse("the program it runs");
+  for (let index = 0; index < args.length; index += 1) {
+    const arg = args[index];
+    if (typeof arg !== "string" || arg === "") return refuse("an empty argument");
+    if (arg === "--") {
+      const next = args[index + 1];
+      return typeof next === "string" && next !== "" ? index + 1 : refuse("a missing script");
+    }
+    if (arg === "-" || arg.startsWith("-")) {
+      if (harmlessInterpreterFlag(name, arg)) continue;
+      return refuse(`option ${arg}`);
+    }
+    return index;
+  }
+  return refuse("a missing script");
+}

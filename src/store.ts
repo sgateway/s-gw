@@ -7,7 +7,7 @@ import { access, chmod, lstat, mkdir, open, readFile, readdir, rename, rm, rmdir
 import path from "node:path";
 import { decryptSecret, encryptSecret, fingerprintSecret, shortId } from "./crypto.js";
 import { agentNameFromReason, requestAgentIdentity, requestAgentName, type AgentIdentity, type AgentIdentityContext } from "./agent-context.js";
-import { normalizeSha256, readHelperBytes, sha256OfHelper } from "./helper-pin.js";
+import { isInterpreterCommand, normalizeSha256, readHelperBytes, scriptArgumentIndex, sha256OfHelper } from "./helper-pin.js";
 import { isAbsoluteCommand, resolveCommandExecutable, verifyPinnedCommand } from "./command-path.js";
 import { normalizeOnePasswordReference, readOnePasswordReference } from "./onepassword.js";
 import {
@@ -3543,8 +3543,12 @@ function executionAdmissionContext(
   assertBoundHandlesAllowed(store, handle, normalizedAction);
   const admittedAction = pinHelperDigest(store, secret, agent.name, now, actionForAdmission(normalizedAction));
   assertCredentialBackedExecutableAllowed(admittedAction);
-  const policyRule = matchingApprovalPolicyRuleForAction(store, secret, admittedAction, agent.name, now);
-  const grant = activeApprovalGrant(store, handle, admittedAction, agent.name, now, loginSessionId);
+  let policyRule = matchingApprovalPolicyRuleForAction(store, secret, admittedAction, agent.name, now);
+  let grant = activeApprovalGrant(store, handle, admittedAction, agent.name, now, loginSessionId);
+  if (digestPolicyBlocksAutomatic(store, secret, admittedAction, agent.name, now)) {
+    if (policyRule?.decision === "allow") policyRule = undefined;
+    if (!admittedAction.commandSha256) grant = undefined;
+  }
   return { secret, action: admittedAction, agent, loginSessionId, now, policyRule, grant };
 }
 
@@ -3553,7 +3557,13 @@ function automaticRequestAuthorizationError(
   request: RequestRecord,
   nowIso: string
 ): string | undefined {
+  const guardSecret = store.secrets.find((item) => item.handle === request.handle);
+  const guardAgent = request.agentName || requestAgentName(request.reason);
+  const digestBlocked = Boolean(guardSecret) && digestPolicyBlocksAutomatic(store, guardSecret!, request.action, guardAgent, nowIso);
   if (request.approvalSource === "grant") {
+    if (digestBlocked && !request.action.commandSha256) {
+      return "A digest policy now covers this helper and the request is not bound to its bytes; request approval again.";
+    }
     const agentName = request.agentName || requestAgentName(request.reason);
     const grant = activeApprovalGrant(store, request.handle, request.action, agentName, nowIso);
     if (!request.approvalGrantId || !grant || grant.id !== request.approvalGrantId) {
@@ -3562,6 +3572,7 @@ function automaticRequestAuthorizationError(
   }
 
   if (request.approvalSource === "policy") {
+    if (digestBlocked) return "A digest policy for this helper no longer matches its bytes; request approval again.";
     const secret = store.secrets.find((item) => item.handle === request.handle);
     const agentName = request.agentName || requestAgentName(request.reason);
     const policyRule = secret
@@ -3597,6 +3608,11 @@ function validatedReusableExecutionRequest(store: StoreFile, permit: ReusableExe
   const policyRule = matchingApprovalPolicyRuleForAction(store, secret, action, permit.agentName, now);
   if (policyRule?.decision === "deny") {
     throw new Error(`Execution is denied by approval policy ${policyRule.name}.`);
+  }
+
+  if (digestPolicyBlocksAutomatic(store, secret, action, permit.agentName, now) &&
+      (permit.authorization.kind === "policy" || !action.commandSha256)) {
+    throw new Error("s-gw digest policy no longer matches this helper; request approval again.");
   }
 
   if (permit.authorization.kind === "policy") {
@@ -4163,6 +4179,14 @@ function approvalPolicyMatches(
     if (conditions.commandSha256s?.length &&
         (!action.commandSha256 || !conditions.commandSha256s.includes(action.commandSha256))) {
       return false;
+    }
+    if (resolved && isInterpreterCommand(resolved) && (conditions.commandSha256s?.length || conditions.argSha256s?.length)) {
+      // The rule must name the script digest, and it is matched at the script's own position.
+      if (!conditions.argSha256s?.length) return false;
+      let scriptIndex = -1;
+      try { scriptIndex = scriptArgumentIndex(resolved, action.args); } catch { return false; }
+      const scriptPin = (action.argPins || []).find((pin) => pin.index === scriptIndex);
+      if (!scriptPin || !conditions.argSha256s.includes(scriptPin.sha256)) return false;
     }
     if (conditions.resolvedCommands?.length &&
         (!resolved || !conditions.resolvedCommands.some((candidate) => samePolicyExecutable(candidate, resolved)))) {
@@ -4992,11 +5016,12 @@ function pinHelperDigest(
   const wanted = ownerPin || action.commandSha256;
 
   let digest = wanted;
-  if (!digest && digestRulesApplicable(store, secret, action, agentName, nowIso)) {
+  if (!digest && applicableDigestRules(store, secret, action, agentName, nowIso).length) {
     try {
       digest = sha256OfHelper(action.resolvedCommand);
     } catch {
-      digest = undefined; // unsupported or oversized here: the digest policy cannot apply, behaviour as before
+      // Left unpinned on purpose: automatic approval is refused for it (see digestPolicyBlocksAutomatic).
+      digest = undefined;
     }
   }
 
@@ -5008,30 +5033,52 @@ function pinHelperDigest(
         `Helper ${action.resolvedCommand} does not match its pinned SHA-256 (pinned ${wanted}, found ${actual}).`
       );
     }
-    pinned = { ...action, commandSha256: wanted || actual };
+    pinned = { ...pinned, commandSha256: wanted || actual };
   }
 
   const argPins = action.argPins?.length ? resolveArgPins(action) : undefined;
   if (argPins) pinned = { ...pinned, argPins };
-  if (wanted && !argPins && interpreterNames.test(path.basename(action.resolvedCommand))) {
-    throw new Error(
-      `A SHA-256 pin on ${path.basename(action.resolvedCommand)} covers only the interpreter, not the script it runs. ` +
-      `Pin the script argument with --arg-sha256 INDEX=SHA256, or remove the executable pin.`
-    );
+  // An interpreter runs whatever script it is given, so the executable digest alone proves nothing about it.
+  // Whichever way the pin arrived (request, owner handle or digest policy), the script actually executed,
+  // found by its position, must carry its own pin; a pin on any other argument does not count.
+  if ((pinned.commandSha256 || argPins) && isInterpreterCommand(action.resolvedCommand)) {
+    const scriptIndex = scriptArgumentIndex(action.resolvedCommand, action.args);
+    if (!argPins?.some((pin) => pin.index === scriptIndex)) {
+      throw new Error(
+        `A SHA-256 pin on ${path.basename(action.resolvedCommand)} covers only the interpreter, not the script it runs (argument ${scriptIndex}). ` +
+        `Pin that script argument with --arg-sha256 ${scriptIndex}=SHA256, or remove the executable pin.`
+      );
+    }
   }
   return pinned;
 }
 
-function digestRulesApplicable(
+// A digest policy that fits the request in every other way but cannot be satisfied (the helper's bytes
+// changed, or they cannot be hashed here) must not let a broader allow rule or an older unpinned grant approve it.
+function digestPolicyBlocksAutomatic(
   store: StoreFile,
   secret: SecretRecord,
   action: CommandAction,
   agentName: string,
   nowIso: string
 ): boolean {
+  if (action.kind !== "env_command") return false;
+  const rules = applicableDigestRules(store, secret, action, agentName, nowIso);
+  if (!rules.length) return false;
   const bindings = policyEnvBindingsForAction(secret.handle, action);
-  return (store.approvalPolicyRules || []).some((rule) => {
-    if (!rule.enabled || !isValidApprovalPolicyRule(rule) || (rule.expiresAt && rule.expiresAt <= nowIso)) return false;
+  return !rules.some((rule) => approvalPolicyMatches(rule, secret, action, agentName, bindings));
+}
+
+function applicableDigestRules(
+  store: StoreFile,
+  secret: SecretRecord,
+  action: CommandAction,
+  agentName: string,
+  nowIso: string
+): ApprovalPolicyRule[] {
+  const bindings = policyEnvBindingsForAction(secret.handle, action);
+  return (store.approvalPolicyRules || []).filter((rule) => {
+    if (!rule.enabled || rule.decision !== "allow" || !isValidApprovalPolicyRule(rule) || (rule.expiresAt && rule.expiresAt <= nowIso)) return false;
     if (!rule.conditions.commandSha256s?.length) return false;
     return approvalPolicyMatches(
       { ...rule, conditions: { ...rule.conditions, commandSha256s: [] } },
@@ -5074,7 +5121,6 @@ export function assertHandlePinsHonored(secret: SecretRecord, action: CommandAct
 }
 
 const maxArgPins = 8;
-const interpreterNames = /^(python[\d.]*|pypy[\d.]*|node(js)?|deno|bun|ruby|perl|php|lua[\d.]*|Rscript|bash|sh|zsh|dash|ksh|fish|pwsh|env)$/i;
 
 function normalizeArgPins(pins: ArgPin[]): ArgPin[] {
   if (!Array.isArray(pins) || pins.length > maxArgPins) {
