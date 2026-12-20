@@ -15,7 +15,7 @@ export const MIN_GENERATE_LENGTH = 8;
 export const MAX_GENERATE_LENGTH = 512;
 
 export function parseGenerateCharset(input: string | undefined): GenerateCharset {
-  const name = input || "alnum";
+  const name = input === undefined ? "alnum" : input;
   if (Object.prototype.hasOwnProperty.call(GENERATE_CHARSETS, name)) {
     return name as GenerateCharset;
   }

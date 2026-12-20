@@ -1,4 +1,5 @@
 import { execFileSync } from "node:child_process";
+import { readFileSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -12,6 +13,8 @@ import {
 
 const repoRoot = process.cwd();
 const tsxCli = path.join(repoRoot, "node_modules", "tsx", "dist", "cli.mjs");
+
+const cleanupDirs: string[] = [];
 
 describe("secret value generation", () => {
   it("returns the requested length using only the chosen charset", () => {
@@ -45,7 +48,7 @@ describe("secret value generation", () => {
 });
 
 describe("s-gw secret generate", () => {
-  const dirs: string[] = [];
+  const dirs: string[] = cleanupDirs;
   afterEach(async () => {
     for (const dir of dirs.splice(0)) {
       await rm(dir, { recursive: true, force: true });
@@ -101,33 +104,98 @@ describe("s-gw secret generate", () => {
     expect(executed.stdout).toBe("shape-ok");
   }, 60_000);
 
-  it("rejects bad lengths and charsets without storing anything", async () => {
-    const dir = await mkdtemp(path.join(os.tmpdir(), "sgw-generate-bad-"));
-    dirs.push(dir);
-    const env = {
-      ...process.env,
-      SGW_HOME: path.join(dir, "home"),
-      SGW_RECOVERY_HOME: path.join(dir, "home-recovery"),
-      SGW_TEST_HOME_ROOT: os.tmpdir(),
-      SGW_TEST_MODE: "1",
-      SGW_DISABLE_KEYCHAIN: "1",
-      SGW_MASTER_PASSPHRASE: "synthetic-generate-test-passphrase-123456"
+  it("rejects omitted values on explicit flags and bad inputs, storing nothing", async () => {
+    const { cli, fails } = await isolatedCli();
+    const attempts: string[][] = [
+      ["--length"], ["--length="], ["--length", "3"], ["--length", "513"], ["--length", "1e2"],
+      ["--charset"], ["--charset="], ["--charset", "nope"],
+      ["--type", "bogus"], ["--type"], ["--inject-env"], ["--inject-env", "1bad"],
+      ["--allow-command"], ["--backend"], ["--backend", "vault"], ["--max-output-bytes", "0"]
+    ];
+    for (const extra of attempts) {
+      const withBackend = extra[0] === "--backend" ? extra : ["--backend", "local", ...extra];
+      expect(fails(["secret", "generate", "--name", "bad", ...withBackend], "s-gw error")).toBe(true);
+    }
+    expect(JSON.parse(cli(["secret", "list"]))).toEqual([]);
+  }, 120_000);
+
+  it("keeps defaults for absent flags and accepts the length boundaries", async () => {
+    const { cli, dir } = await isolatedCli();
+    const probe = path.join(dir, "probe.txt");
+    const shapeOf = (handle: string, name: string) => {
+      const request = JSON.parse(cli([
+        "request", "env-command", handle, "--command", process.execPath, "--inject-env", "GEN_VALUE",
+        "--arg", "-e", "--arg", `require('fs').writeFileSync(${JSON.stringify(probe + name)}, process.env.GEN_VALUE)`,
+        "--reason", "synthetic"
+      ]));
+      cli(["approve", request.id]);
+      cli(["execute", request.id]);
+      return readFileSync(probe + name, "utf8");
     };
-    const attempt = (args: string[]) => {
-      try {
-        execFileSync(process.execPath, [tsxCli, "src/cli.ts", "secret", "generate", "--name", "bad", "--backend", "local", ...args], {
-          cwd: repoRoot, env, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: 30_000
-        });
-        return "";
-      } catch (error) {
-        return String((error as { stderr?: string }).stderr);
-      }
-    };
-    expect(attempt(["--length", "3"])).toContain("--length");
-    expect(attempt(["--charset", "nope"])).toContain("--charset");
-    const listed = JSON.parse(execFileSync(process.execPath, [tsxCli, "src/cli.ts", "secret", "list"], {
-      cwd: repoRoot, env, encoding: "utf8", timeout: 30_000
-    }));
-    expect(listed).toEqual([]);
-  }, 60_000);
+    for (const [name, flags, length] of [["d", [], 32], ["min", ["--length", "8"], 8], ["max", ["--length", "512"], 512]] as const) {
+      const meta = JSON.parse(cli([
+        "secret", "generate", "--name", name, "--backend", "local", "--inject-env", "GEN_VALUE",
+        "--allow-command", process.execPath, ...flags
+      ]));
+      expect(meta.length).toBe(length);
+      expect(meta.charset).toBe("alnum");
+      expect(meta.type).toBe("password");
+      const value = shapeOf(meta.handle, name);
+      expect(value).toHaveLength(length);
+      expect(value).toMatch(/^[A-Za-z0-9]+$/);
+    }
+  }, 120_000);
+
+  it("denies a command that was not allowed and never shows the value in agent-visible output", async () => {
+    const { cli, fails, dir } = await isolatedCli();
+    const probe = path.join(dir, "probe.txt");
+    const generated = cli([
+      "secret", "generate", "--name", "scoped", "--backend", "local", "--inject-env", "GEN_VALUE",
+      "--allow-command", process.execPath
+    ]);
+    const meta = JSON.parse(generated);
+    expect(fails([
+      "request", "env-command", meta.handle, "--command", "/usr/bin/env", "--inject-env", "GEN_VALUE", "--arg", "true"
+    ], "not allowed")).toBeTruthy();
+
+    const request = JSON.parse(cli([
+      "request", "env-command", meta.handle, "--command", process.execPath, "--inject-env", "GEN_VALUE",
+      "--arg", "-e", "--arg", `require('fs').writeFileSync(${JSON.stringify(probe)}, process.env.GEN_VALUE); process.stdout.write(process.env.GEN_VALUE)`,
+      "--reason", "synthetic"
+    ]));
+    const approved = cli(["approve", request.id]);
+    const executed = cli(["execute", request.id]);
+    const value = readFileSync(probe, "utf8");
+    expect(value).toHaveLength(32);
+    for (const visible of [generated, JSON.stringify(request), approved, executed, cli(["requests"]), cli(["secret", "list"])]) {
+      expect(visible.includes(value)).toBe(false);
+    }
+    expect(executed).toContain("<<SGW_SECRET:");
+  }, 120_000);
 });
+
+async function isolatedCli() {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "sgw-generate-cli-"));
+  cleanupDirs.push(dir);
+  const env = {
+    ...process.env,
+    SGW_HOME: path.join(dir, "home"),
+    SGW_RECOVERY_HOME: path.join(dir, "home-recovery"),
+    SGW_TEST_HOME_ROOT: os.tmpdir(),
+    SGW_TEST_MODE: "1",
+    SGW_DISABLE_KEYCHAIN: "1",
+    SGW_MASTER_PASSPHRASE: "synthetic-generate-test-passphrase-123456"
+  };
+  const cli = (args: string[]) => execFileSync(process.execPath, [tsxCli, "src/cli.ts", ...args], {
+    cwd: repoRoot, env, encoding: "utf8", timeout: 30_000
+  });
+  const fails = (args: string[], expected: string) => {
+    try {
+      cli(args);
+      return false;
+    } catch (error) {
+      return String((error as { stderr?: string }).stderr).includes(expected);
+    }
+  };
+  return { cli, fails, dir };
+}

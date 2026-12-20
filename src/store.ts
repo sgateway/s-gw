@@ -60,6 +60,7 @@ import type {
   ApprovalMode,
   ApprovalPolicyActionKind,
   ApprovalPolicyConditions,
+  EncryptedBox,
   ApprovalPolicyDecision,
   ApprovalPolicyRule,
   ApprovalSettings,
@@ -162,6 +163,17 @@ export interface AddOnePasswordReferenceInput {
 
 export interface AddKeychainSecretInput extends AddSecretInput {
   service?: string;
+}
+
+export interface GenerateSecretInput {
+  name: string;
+  type: SecretType;
+  backend: "local" | "keychain";
+  makeValue: () => string;
+  policy?: Partial<SecretPolicy>;
+  source?: string;
+  service?: string;
+  maxAttempts?: number;
 }
 
 export interface SetApprovalSettingsInput {
@@ -477,6 +489,85 @@ export class SecretStore {
       store.audit.push(audit("secret.added", `Added OS credential-store-backed handle for ${record.name}.`, record.handle));
       return record;
     });
+  }
+
+  // Create-only: never reuses or edits an existing handle, so a value collision regenerates instead
+  // of rebinding someone else's record. Inputs are checked before any external credential write, and
+  // the OS credential item is removed again if the ledger write fails.
+  async generateSecret(input: GenerateSecretInput): Promise<SecretRecord> {
+    const name = input.name.trim();
+    if (!name) {
+      throw new Error("A name is required.");
+    }
+    for (const command of input.policy?.allowedCommands ?? []) {
+      normalizeCommandGrant(command);
+    }
+    const policy = normalizePolicy(input.policy);
+    if (!Number.isInteger(policy.maxOutputBytes) || policy.maxOutputBytes < 1) {
+      throw new Error("maxOutputBytes must be a positive whole number.");
+    }
+    const attempts = input.maxAttempts ?? 5;
+
+    let writtenRef: MacKeychainItemRef | undefined;
+    try {
+      return await this.mutate(async (store) => {
+        for (let attempt = 0; attempt < attempts; attempt++) {
+          const value = input.makeValue();
+          if (!value) {
+            throw new Error("Cannot generate an empty secret.");
+          }
+          const fingerprint = fingerprintSecret(value);
+          const handle = makeHandle(input.type);
+          if (store.secrets.some((secret) => secret.fingerprint === fingerprint || secret.handle === handle)) {
+            continue;
+          }
+
+          const now = new Date().toISOString();
+          let encrypted: EncryptedBox;
+          let provider: string | undefined;
+          if (input.backend === "keychain") {
+            const ref: MacKeychainItemRef = {
+              service: input.service || defaultSecretKeychainService(),
+              account: handle,
+              label: keychainSecretLabel(name)
+            };
+            encrypted = encryptSecret(JSON.stringify(keychainRefPayload(ref)));
+            setMacKeychainItem(ref, value);
+            writtenRef = ref;
+            provider = credentialStoreProvider();
+          } else {
+            encrypted = encryptSecret(value);
+          }
+
+          const record: SecretRecord = {
+            handle,
+            name,
+            type: input.type,
+            backend: input.backend,
+            ...(provider ? { provider } : {}),
+            createdAt: now,
+            updatedAt: now,
+            source: input.source || provider,
+            fingerprint,
+            encrypted,
+            policy
+          };
+          store.secrets.push(record);
+          store.audit.push(audit("secret.added", `Generated handle for ${record.name}.`, record.handle));
+          return record;
+        }
+        throw new Error("Could not generate a unique secret value; nothing was stored.");
+      });
+    } catch (error) {
+      if (writtenRef) {
+        try {
+          deleteMacKeychainItem(writtenRef);
+        } catch {
+          // best effort; the original error is the one worth reporting
+        }
+      }
+      throw error;
+    }
   }
 
   async addOnePasswordReference(input: AddOnePasswordReferenceInput): Promise<SecretRecord> {

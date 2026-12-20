@@ -16,7 +16,6 @@ import { unknownCommandMessage } from "./command-suggest.js";
 import { startConsoleServer } from "./console-server.js";
 import { executeApprovedRequest, executeReusablePermit } from "./executor.js";
 import {
-  addLocalSecret,
   buildEnvCommandAction,
   buildSshSessionAction,
   preferredLocalSecretBackend,
@@ -359,21 +358,33 @@ async function main(): Promise<void> {
   }
 
   if (first === "secret" && second === "generate") {
-    const length = parseGenerateLength(getFlag(parsed.flags, "length"));
-    const charset = parseGenerateCharset(getFlag(parsed.flags, "charset"));
-    // The value is generated here and goes straight to the store; only metadata is printed.
-    const record = await addLocalSecret(store, {
+    const length = parseGenerateLength(generateFlag(parsed.flags, "length"));
+    const charset = parseGenerateCharset(generateFlag(parsed.flags, "charset"));
+    const typeFlag = generateFlag(parsed.flags, "type");
+    generateFlag(parsed.flags, "backend");
+    for (const listKey of ["allow-command", "allow-destination"]) {
+      for (const item of hasFlag(parsed.flags, listKey) ? [parsed.flags[listKey]].flat() : []) {
+        if (typeof item !== "string" || !item.trim()) {
+          throw new Error(`--${listKey} requires a value.`);
+        }
+      }
+    }
+    const backend = secretBackendFlag(parsed.flags);
+    const maxOutput = generateFlag(parsed.flags, "max-output-bytes");
+    // The value is generated inside the store call and never leaves it; only metadata is printed.
+    const record = await store.generateSecret({
       name: requireFlag(parsed.flags, "name"),
-      type: secretType(getFlag(parsed.flags, "type") || "password"),
-      value: generateSecretValue(length, charset),
+      type: typeFlag === undefined ? "password" : strictSecretType(typeFlag),
+      backend,
       source: "generated",
+      makeValue: () => generateSecretValue(length, charset),
       policy: {
-        injectEnv: getFlag(parsed.flags, "inject-env"),
+        injectEnv: generateFlag(parsed.flags, "inject-env"),
         allowedCommands: getFlagList(parsed.flags, "allow-command"),
         allowedDestinations: getFlagList(parsed.flags, "allow-destination"),
-        maxOutputBytes: numericFlag(parsed.flags, "max-output-bytes", 16_384)
+        maxOutputBytes: maxOutput === undefined ? 16_384 : Number(maxOutput)
       }
-    }, secretBackendFlag(parsed.flags));
+    });
 
     printJson({
       handle: record.handle,
@@ -976,6 +987,26 @@ function secretType(input: string): SecretType {
   ];
 
   return allowed.includes(input as SecretType) ? (input as SecretType) : "unknown";
+}
+
+// Present flags must carry a value: `--length` or `--charset=` is an error, not a silent default.
+function generateFlag(flags: Record<string, string | boolean | string[]>, key: string): string | undefined {
+  if (!hasFlag(flags, key)) {
+    return undefined;
+  }
+  const value = flags[key];
+  if (typeof value !== "string" || !value.trim()) {
+    throw new Error(`--${key} requires a value.`);
+  }
+  return value.trim();
+}
+
+function strictSecretType(input: string): SecretType {
+  const type = secretType(input);
+  if (type === "unknown" && input !== "unknown") {
+    throw new Error(`--type ${input} is not a supported credential type.`);
+  }
+  return type;
 }
 
 function approvalPolicySecretType(input: string): SecretType {
