@@ -569,19 +569,17 @@ export class SecretStore {
   }
 
   // Runs under the store lock after a failed generate. The ledger's atomic write is the commit point,
-  // and a sealed checkpoint can be published before it and restored by recovery, so the credential
-  // value is deleted only when the handle is absent from the ledger and from every checkpoint.
+  // and a sealed checkpoint can be published before it and restored by recovery, so a credential value
+  // is deleted only when the handle is absent from the ledger and from every recovery candidate.
   private async settleGeneratedSecret(
     pending: { ref?: MacKeychainItemRef; handle: string; value: string },
     cause: unknown
   ): Promise<Error> {
     const causeText = redactValue(errorText(cause), pending.value);
     const safeCause = new Error(causeText);
-    if (!pending.ref) {
-      return new Error(`Generating the secret failed (${causeText}). Nothing was stored.`, { cause: safeCause });
-    }
-    const ref = pending.ref;
-    const where = `service ${ref.service}, account ${ref.account}`;
+    const stored = pending.ref
+      ? ` The credential-store item (service ${pending.ref.service}, account ${pending.ref.account}) was kept.`
+      : "";
 
     let state: "committed" | "recoverable" | "absent" | "unknown";
     try {
@@ -597,28 +595,32 @@ export class SecretStore {
 
     if (state === "committed") {
       return new Error(
-        `Secret ${pending.handle} was saved, but a later store step failed (${causeText}). ` +
-        `The handle and its credential-store item were kept; run s-gw status to check the store.`,
+        `Generating the secret failed (${causeText}), but ${pending.handle} was saved in the store.${stored} ` +
+        `Do not run generate again for it; run s-gw status to check the store.`,
         { cause: safeCause }
       );
     }
     if (state === "recoverable") {
       return new Error(
-        `Generating the secret failed (${causeText}) after a recovery checkpoint that names ${pending.handle} was written. ` +
-        `Store recovery may restore that handle, so its credential-store item (${where}) was kept. Run s-gw status.`,
+        `Generating the secret failed (${causeText}). A recovery copy names ${pending.handle}, so store recovery may restore it.${stored} ` +
+        `Run s-gw status before retrying.`,
         { cause: safeCause }
       );
     }
     if (state === "unknown") {
       return new Error(
-        `Generating the secret failed (${causeText}) and the ledger state could not be verified, so the ` +
-        `credential-store item (${where}) was kept. Run s-gw status, then retry or remove that item.`,
+        `Generating the secret failed (${causeText}) and s-gw could not prove whether ${pending.handle} was saved or is recoverable.${stored} ` +
+        `Run s-gw status to check the store, and wait for it to report ready before retrying.`,
         { cause: safeCause }
       );
     }
 
+    if (!pending.ref) {
+      return new Error(`Generating the secret failed (${causeText}). Nothing was stored; it is safe to retry.`, { cause: safeCause });
+    }
+    const where = `service ${pending.ref.service}, account ${pending.ref.account}`;
     try {
-      deleteMacKeychainItem(ref);
+      deleteMacKeychainItem(pending.ref);
     } catch (cleanupError) {
       return new Error(
         `Generating the secret failed (${causeText}) and the credential-store item (${where}) could not ` +
@@ -627,36 +629,19 @@ export class SecretStore {
       );
     }
     return new Error(
-      `Generating the secret failed (${causeText}). No handle was saved and the credential-store item was removed.`,
+      `Generating the secret failed (${causeText}). No handle was saved and the credential-store item was removed; it is safe to retry.`,
       { cause: safeCause }
     );
   }
 
-  // Any readable checkpoint or backup that names the handle means recovery could bring it back.
-  // Unreadable recovery storage throws so the caller keeps the value.
+  // Uses the same inventory recovery restores from. Anything unreadable, odd or too large to scan
+  // throws, which the caller treats as "cannot prove absence" and keeps the value.
   private async recoveryStateMentions(handle: string): Promise<boolean> {
-    const dirs = [
-      controlPlaneBackupDir(this.home),
-      externalControlPlaneBackupDir(this.home),
-      path.join(this.home, "backups")
-    ];
-    for (const dir of dirs) {
-      let names: string[];
-      try {
-        names = await readdir(dir);
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
-        throw error;
+    const candidates = await listRecoveryCandidates(this.home, { includeLegacyExternal: true, strict: true });
+    for (const candidate of candidates) {
+      if (await fileMentions(candidate.path, handle)) {
+        return true;
       }
-      for (const name of names) {
-        const file = path.join(dir, name);
-        const info = await stat(file);
-        if (!info.isFile() || info.size > 64 * 1024 * 1024) continue;
-        if ((await readFile(file, "utf8")).includes(handle)) return true;
-      }
-    }
-    if ((await readPendingControlState(this.home)) !== undefined) {
-      return true;
     }
     return false;
   }
@@ -2988,7 +2973,7 @@ async function preserveUnavailableStore(
 
 async function listRecoveryCandidates(
   home: string,
-  options: { includeLegacyExternal?: boolean } = {}
+  options: { includeLegacyExternal?: boolean; strict?: boolean } = {}
 ): Promise<RecoveryCandidate[]> {
   const dirs = new Set([
     controlPlaneBackupDir(home),
@@ -3001,7 +2986,11 @@ async function listRecoveryCandidates(
   }
   const candidates: RecoveryCandidate[] = [];
   for (const dir of dirs) {
-    const entries = await readdir(dir).catch(() => []);
+    // strict: an unreadable directory or an odd entry means the inventory is incomplete, so say so.
+    const entries = await readdir(dir).catch((error: NodeJS.ErrnoException) => {
+      if (options.strict && error.code !== "ENOENT" && error.code !== "ENOTDIR") throw error;
+      return [] as string[];
+    });
     for (const entry of entries) {
       if (!entry.endsWith(".json")) {
         continue;
@@ -3010,6 +2999,8 @@ async function listRecoveryCandidates(
       const info = await regularFileInfo(candidatePath);
       if (info) {
         candidates.push({ path: candidatePath, modifiedAtMs: info.mtimeMs });
+      } else if (options.strict) {
+        throw new Error(`Recovery candidate ${candidatePath} is not a regular file.`);
       }
     }
   }
@@ -5288,6 +5279,35 @@ function summarizeSecret(secret: SecretRecord): HandleSummary {
     policy: secret.policy,
     ...(secret.details ? { details: secret.details } : {})
   };
+}
+
+const maxRecoveryScanBytes = 1024 * 1024 * 1024;
+
+// Streams the file in chunks (with overlap) so size alone never makes a candidate "skipped".
+async function fileMentions(filePath: string, needle: string): Promise<boolean> {
+  const handle = await open(filePath, "r");
+  try {
+    const info = await handle.stat();
+    if (!info.isFile() || info.size > maxRecoveryScanBytes) {
+      throw new Error(`Recovery candidate ${filePath} cannot be scanned.`);
+    }
+    const chunk = Buffer.alloc(1024 * 1024);
+    const keep = Buffer.byteLength(needle) - 1;
+    let carry = Buffer.alloc(0);
+    for (;;) {
+      const { bytesRead } = await handle.read(chunk, 0, chunk.length, null);
+      if (bytesRead === 0) {
+        return false;
+      }
+      const window = Buffer.concat([carry, chunk.subarray(0, bytesRead)]);
+      if (window.includes(needle)) {
+        return true;
+      }
+      carry = window.subarray(Math.max(0, window.length - keep));
+    }
+  } finally {
+    await handle.close();
+  }
 }
 
 function redactValue(text: string, value: string): string {

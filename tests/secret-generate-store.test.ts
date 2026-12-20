@@ -1,4 +1,4 @@
-import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, open, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -178,6 +178,7 @@ describe("SecretStore.generateSecret", () => {
     const message = (error as Error).message;
     expect(message).toContain("synthetic ledger write failure");
     expect(message).toContain("credential-store item was removed");
+    expect(message).toContain("safe to retry");
     expect(message.includes(generatedValue)).toBe(false);
     expect(await keychainItems(dbPath)).toEqual([]);
     expect(Buffer.compare(await readFile(ledgerPath), ledgerBefore)).toBe(0);
@@ -196,7 +197,8 @@ describe("SecretStore.generateSecret", () => {
     vi.restoreAllMocks();
 
     const message = (error as Error).message;
-    expect(message).toContain("was saved");
+    expect(message).toContain("was saved in the store");
+    expect(message).toContain("Do not run generate again");
     expect(message).toContain("synthetic post-commit failure");
     expect(message.includes(generatedValue)).toBe(false);
     expect(await keychainItems(dbPath)).toEqual([generatedValue]);
@@ -223,7 +225,8 @@ describe("SecretStore.generateSecret", () => {
     vi.restoreAllMocks();
 
     const message = (error as Error).message;
-    expect(message).toContain("could not be verified");
+    expect(message).toContain("could not prove");
+    expect(message).not.toMatch(/remove (that|the) item|delete that item/);
     expect(message).toContain("com.s-gw.test.generate");
     expect(message.includes(generatedValue)).toBe(false);
     expect(await keychainItems(dbPath)).toEqual([generatedValue]);
@@ -261,7 +264,7 @@ describe("SecretStore.generateSecret", () => {
     }
 
     const message = error.message;
-    expect(message).toContain("recovery checkpoint");
+    expect(message).toContain("A recovery copy names");
     expect(message).toContain("was kept");
     expect(message.includes(generatedValue)).toBe(false);
     expect(await keychainItems(dbPath)).toEqual([generatedValue]);
@@ -295,5 +298,103 @@ describe("SecretStore.generateSecret", () => {
     expect(((error as Error).cause as Error).message.includes(generatedValue)).toBe(false);
     expect(JSON.stringify(await store.listHandles())).toBe(handlesBefore);
     expect(await keychainItems(dbPath)).toEqual([generatedValue]);
+  });
+
+  // Writes a recovery candidate that names the handle just before the ledger write fails.
+  function failAfterPublishing(candidatePath: (store: unknown) => Promise<void>) {
+    return vi.spyOn(SecretStore.prototype as never, "writeUnlocked" as never).mockImplementation((async (store: unknown) => {
+      await candidatePath(store);
+      throw new Error("synthetic ledger write failure");
+    }) as never);
+  }
+
+  it.skipIf(!onMac)("keeps the value when a manual export directory names the handle", async () => {
+    const dbPath = await useFakeKeychain();
+    const { store } = await seededStore();
+    failAfterPublishing(async (draft) => {
+      await mkdir(path.join(tmpHome, "backups", "manual"), { recursive: true });
+      await writeFile(path.join(tmpHome, "backups", "manual", "export.json"), JSON.stringify(draft));
+    });
+    const error = await generateKeychain(store).catch((e: Error) => e);
+    vi.restoreAllMocks();
+    expect((error as Error).message).toContain("A recovery copy names");
+    expect(await keychainItems(dbPath)).toEqual([generatedValue]);
+  });
+
+  it.skipIf(!onMac)("treats an oversized or unreadable recovery candidate as uncertainty and keeps the value", async () => {
+    for (const make of [
+      async () => {
+        await mkdir(path.join(tmpHome, "backups", "manual"), { recursive: true });
+        const huge = await open(path.join(tmpHome, "backups", "manual", "huge.json"), "w");
+        await huge.truncate(1024 * 1024 * 1024 + 1); // sparse, no real disk use
+        await huge.close();
+      },
+      async () => {
+        await mkdir(path.join(tmpHome, "backups", "manual"), { recursive: true });
+        await symlink("/nonexistent-target", path.join(tmpHome, "backups", "manual", "odd.json"));
+      },
+      async () => {
+        const dir = path.join(tmpHome, "backups", "manual");
+        await mkdir(dir, { recursive: true });
+        await chmod(dir, 0o000);
+      }
+    ]) {
+      const dbPath = await useFakeKeychain();
+      const { store } = await seededStore();
+      await make();
+      vi.spyOn(SecretStore.prototype as never, "writeUnlocked" as never).mockRejectedValue(new Error("synthetic ledger write failure") as never);
+      const error = await generateKeychain(store).catch((e: Error) => e);
+      vi.restoreAllMocks();
+      await chmod(path.join(tmpHome, "backups", "manual"), 0o700).catch(() => undefined);
+      const message = (error as Error).message;
+      expect(message).toContain("could not prove");
+      expect(message.includes(generatedValue)).toBe(false);
+      expect(await keychainItems(dbPath)).toEqual([generatedValue]);
+      await rm(tmpHome, { recursive: true, force: true });
+      await rm(`${tmpHome}-recovery`, { recursive: true, force: true });
+      await mkdir(tmpHome, { recursive: true });
+    }
+  });
+
+  it.skipIf(!onMac)("scans a large unrelated candidate fully and still cleans up, ignoring a stale pending marker", async () => {
+    const dbPath = await useFakeKeychain();
+    const { store } = await seededStore();
+    await mkdir(path.join(tmpHome, "backups", "manual"), { recursive: true });
+    const big = await open(path.join(tmpHome, "backups", "manual", "big.json"), "w");
+    await big.truncate(70 * 1024 * 1024); // sparse, reads back as zeros
+    await big.close();
+    await writeFile(path.join(tmpHome, ".store-control.pending.json"), JSON.stringify({
+      version: 1, nextFingerprint: "a".repeat(64), createdAt: new Date().toISOString()
+    }));
+    vi.spyOn(SecretStore.prototype as never, "writeUnlocked" as never).mockRejectedValue(new Error("synthetic ledger write failure") as never);
+    const error = await generateKeychain(store).catch((e: Error) => e);
+    vi.restoreAllMocks();
+    const message = (error as Error).message;
+    expect(message).toContain("credential-store item was removed");
+    expect(message).not.toContain("recovery copy");
+    expect(await keychainItems(dbPath)).toEqual([]);
+  });
+
+  it("reports commit-aware outcomes for the local backend", async () => {
+    const { store } = await seededStore();
+    const local = () => store.generateSecret({ name: "local gen", type: "password", backend: "local", makeValue: () => generatedValue });
+
+    vi.spyOn(SecretStore.prototype as never, "writeUnlocked" as never).mockRejectedValue(new Error("synthetic ledger write failure") as never);
+    let message = ((await local().catch((e: Error) => e)) as Error).message;
+    vi.restoreAllMocks();
+    expect(message).toContain("Nothing was stored; it is safe to retry");
+    expect(message.includes(generatedValue)).toBe(false);
+
+    const original = (SecretStore.prototype as unknown as Record<string, (...a: unknown[]) => Promise<void>>).writeUnlocked;
+    vi.spyOn(SecretStore.prototype as never, "writeUnlocked" as never).mockImplementation((async function (this: unknown, ...args: unknown[]) {
+      await original.apply(this, args);
+      throw new Error(`synthetic post-commit failure echoing ${generatedValue}`);
+    }) as never);
+    message = ((await local().catch((e: Error) => e)) as Error).message;
+    vi.restoreAllMocks();
+    expect(message).toContain("was saved in the store");
+    expect(message).toContain("Do not run generate again");
+    expect(message.includes(generatedValue)).toBe(false);
+    expect((await store.listHandles()).filter((h) => h.name === "local gen")).toHaveLength(1);
   });
 });
