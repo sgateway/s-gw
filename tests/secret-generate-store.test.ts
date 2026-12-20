@@ -429,6 +429,7 @@ describe("SecretStore.generateSecret", () => {
       (p) => JSON.stringify({ ...p, fingerprint: "c".repeat(64) }),
       (p) => JSON.stringify({ ...p, checkpoint: "checkpoint-0000000000001-x-" + "d".repeat(64) + ".json" })
     ];
+
     for (const make of cases) {
       const out = await generateWithHead(async (pointer) => make(pointer));
       expect(out.message).toContain("could not prove");
@@ -437,6 +438,16 @@ describe("SecretStore.generateSecret", () => {
       await rm(`${tmpHome}-recovery`, { recursive: true, force: true });
       await mkdir(tmpHome, { recursive: true });
     }
+  });
+
+  it.skipIf(!onMac)("keeps the value when the named checkpoint's contents do not match its fingerprint", async () => {
+    const out = await generateWithHead(async (pointer, dir) => {
+      const fake = `checkpoint-0000000000002-forged-${"e".repeat(64)}.json`;
+      await writeFile(path.join(dir, fake), await readFile(path.join(dir, pointer.checkpoint)));
+      return JSON.stringify({ version: 1, checkpoint: fake, fingerprint: "e".repeat(64) });
+    });
+    expect(out.message).toContain("could not prove");
+    expect(out.items).toEqual([generatedValue]);
   });
 
   it.skipIf(!onMac)("checks a valid ledger placed at the exact external head path", async () => {

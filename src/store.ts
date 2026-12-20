@@ -5306,8 +5306,8 @@ async function candidateHasHandle(filePath: string, handle: string, headPointer:
   return parsed.secrets.some((secret) => secret.handle === handle);
 }
 
-// A pointer is only ignored when it is pointer-only and names a real sealed checkpoint in its own
-// directory whose filename digest equals the declared fingerprint; anything else stays uncertain.
+// A pointer is only ignored when it is pointer-only and names a sealed checkpoint in its own
+// directory whose actual content fingerprint (verifiedSealedControlPlaneCheckpoint) equals the declared one; anything else stays uncertain.
 async function isVerifiedHeadPointer(raw: string, dir: string): Promise<boolean> {
   try {
     const value = JSON.parse(raw) as Record<string, unknown>;
@@ -5317,7 +5317,7 @@ async function isVerifiedHeadPointer(raw: string, dir: string): Promise<boolean>
     if (typeof value.checkpoint !== "string" || typeof value.fingerprint !== "string") {
       return false;
     }
-    const checkpoint = await sealedControlPlaneCheckpoint(dir, value.checkpoint);
+    const checkpoint = await verifiedSealedControlPlaneCheckpoint(dir, value.checkpoint);
     return Boolean(checkpoint) && checkpoint!.fingerprint === value.fingerprint;
   } catch {
     return false;
