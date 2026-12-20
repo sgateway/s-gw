@@ -60,6 +60,7 @@ import type {
   ApprovalMode,
   ApprovalPolicyActionKind,
   ApprovalPolicyConditions,
+  EncryptedBox,
   ApprovalPolicyDecision,
   ApprovalPolicyRule,
   ApprovalSettings,
@@ -162,6 +163,17 @@ export interface AddOnePasswordReferenceInput {
 
 export interface AddKeychainSecretInput extends AddSecretInput {
   service?: string;
+}
+
+export interface GenerateSecretInput {
+  name: string;
+  type: SecretType;
+  backend: "local" | "keychain";
+  makeValue: () => string;
+  policy?: Partial<SecretPolicy>;
+  source?: string;
+  service?: string;
+  maxAttempts?: number;
 }
 
 export interface SetApprovalSettingsInput {
@@ -310,7 +322,11 @@ interface PendingStoreControlState {
 interface RecoveryCandidate {
   path: string;
   modifiedAtMs: number;
+  // What the inventory saw at this path, so a later read can notice that the path now names something else.
+  identity?: FileIdentity;
 }
+
+interface FileIdentity { dev: number; ino: number; mtimeMs: number }
 
 interface StoreRevision {
   storeText?: string;
@@ -477,6 +493,162 @@ export class SecretStore {
       store.audit.push(audit("secret.added", `Added OS credential-store-backed handle for ${record.name}.`, record.handle));
       return record;
     });
+  }
+
+  // Create-only: never reuses or edits an existing handle, so a value collision regenerates instead
+  // of rebinding someone else's record. Inputs are checked before any external credential write, and
+  // the OS credential item is removed again if the ledger write fails.
+  async generateSecret(input: GenerateSecretInput): Promise<SecretRecord> {
+    const name = input.name.trim();
+    if (!name) {
+      throw new Error("A name is required.");
+    }
+    for (const command of input.policy?.allowedCommands ?? []) {
+      normalizeCommandGrant(command);
+    }
+    const policy = normalizePolicy(input.policy);
+    if (!Number.isInteger(policy.maxOutputBytes) || policy.maxOutputBytes < 1) {
+      throw new Error("maxOutputBytes must be a positive whole number.");
+    }
+    const attempts = input.maxAttempts ?? 5;
+
+    // The value and the item this operation intends to create are recorded before the helper runs,
+    // because a helper can store the item and still report failure, and its error text can echo the value.
+    let pending: { ref?: MacKeychainItemRef; handle: string; value: string } | undefined;
+    return this.mutate(async (store) => {
+      for (let attempt = 0; attempt < attempts; attempt++) {
+        const value = input.makeValue();
+        if (!value) {
+          throw new Error("Cannot generate an empty secret.");
+        }
+        const fingerprint = fingerprintSecret(value);
+        const handle = makeHandle(input.type);
+        if (store.secrets.some((secret) => secret.fingerprint === fingerprint || secret.handle === handle)) {
+          continue;
+        }
+
+        const now = new Date().toISOString();
+        let encrypted: EncryptedBox;
+        let provider: string | undefined;
+        pending = { handle, value };
+        if (input.backend === "keychain") {
+          const ref: MacKeychainItemRef = {
+            service: input.service || defaultSecretKeychainService(),
+            account: handle,
+            label: keychainSecretLabel(name)
+          };
+          encrypted = encryptSecret(JSON.stringify(keychainRefPayload(ref)));
+          pending = { ref, handle, value };
+          setMacKeychainItem(ref, value);
+          provider = credentialStoreProvider();
+        } else {
+          encrypted = encryptSecret(value);
+        }
+
+        const record: SecretRecord = {
+          handle,
+          name,
+          type: input.type,
+          backend: input.backend,
+          ...(provider ? { provider } : {}),
+          createdAt: now,
+          updatedAt: now,
+          source: input.source || provider,
+          fingerprint,
+          encrypted,
+          policy
+        };
+        store.secrets.push(record);
+        store.audit.push(audit("secret.added", `Generated handle for ${record.name}.`, record.handle));
+        return record;
+      }
+      throw new Error("Could not generate a unique secret value; nothing was stored.");
+    }, async (cause) => {
+      // Every failure leaves through here so no raw error text can carry the generated value.
+      if (!pending) {
+        return undefined;
+      }
+      return this.settleGeneratedSecret(pending, cause);
+    });
+  }
+
+  // Runs under the store lock after a failed generate. The ledger's atomic write is the commit point,
+  // and a sealed checkpoint can be published before it and restored by recovery, so a credential value
+  // is deleted only when the handle is absent from the ledger and from every recovery candidate.
+  private async settleGeneratedSecret(
+    pending: { ref?: MacKeychainItemRef; handle: string; value: string },
+    cause: unknown
+  ): Promise<Error> {
+    const causeText = redactValue(errorText(cause), pending.value);
+    const safeCause = new Error(causeText);
+    const stored = pending.ref
+      ? ` The credential-store item (service ${pending.ref.service}, account ${pending.ref.account}) was kept.`
+      : "";
+
+    let state: "committed" | "recoverable" | "absent" | "unknown";
+    try {
+      const current = await this.readUnlocked();
+      if (current.secrets.some((secret) => secret.handle === pending.handle)) {
+        state = "committed";
+      } else {
+        state = (await this.recoveryStateMentions(pending.handle)) ? "recoverable" : "absent";
+      }
+    } catch {
+      state = "unknown";
+    }
+
+    if (state === "committed") {
+      return new Error(
+        `Generating the secret failed (${causeText}), but ${pending.handle} was saved in the store.${stored} ` +
+        `Do not run generate again for it; check s-gw secret list.`,
+        { cause: safeCause }
+      );
+    }
+    if (state === "recoverable") {
+      return new Error(
+        `Generating the secret failed (${causeText}). A recovery copy names ${pending.handle}, so store recovery may restore it.${stored} ` +
+        `Confirm the store's recovery state before retrying.`,
+        { cause: safeCause }
+      );
+    }
+    if (state === "unknown") {
+      return new Error(
+        `Generating the secret failed (${causeText}) and s-gw could not prove whether ${pending.handle} was saved or is recoverable.${stored} ` +
+        `Verify the authoritative store state, or get recovery help, before retrying; do not run generate again until then.`,
+        { cause: safeCause }
+      );
+    }
+
+    if (!pending.ref) {
+      return new Error(`Generating the secret failed (${causeText}). Nothing was stored; it is safe to retry.`, { cause: safeCause });
+    }
+    const where = `service ${pending.ref.service}, account ${pending.ref.account}`;
+    try {
+      deleteMacKeychainItem(pending.ref);
+    } catch (cleanupError) {
+      return new Error(
+        `Generating the secret failed (${causeText}) and the credential-store item (${where}) could not ` +
+        `be removed (${redactValue(errorText(cleanupError), pending.value)}). No handle was saved; delete that item manually.`,
+        { cause: safeCause }
+      );
+    }
+    return new Error(
+      `Generating the secret failed (${causeText}). No handle was saved and the credential-store item was removed; it is safe to retry.`,
+      { cause: safeCause }
+    );
+  }
+
+  // Uses the same inventory recovery restores from. Anything unreadable, unparsable, odd or too large
+  // throws, which the caller treats as "cannot prove absence" and keeps the value.
+  private async recoveryStateMentions(handle: string): Promise<boolean> {
+    const candidates = await listRecoveryCandidates(this.home, { includeLegacyExternal: true, strict: true });
+    const headPointer = path.join(externalControlPlaneBackupDir(this.home), "head.json");
+    for (const candidate of candidates) {
+      if (await candidateHasHandle(candidate.path, handle, headPointer, candidate.identity)) {
+        return true;
+      }
+    }
+    return false;
   }
 
   async addOnePasswordReference(input: AddOnePasswordReferenceInput): Promise<SecretRecord> {
@@ -1646,17 +1818,27 @@ export class SecretStore {
     await appendLedgerJournal(this.home, store, previous).catch(() => undefined);
   }
 
-  private async mutate<T>(updater: (store: StoreFile) => T | Promise<T>): Promise<T> {
+  // onFailure runs while the store lock is still held, so it can inspect the ledger without a
+  // concurrent writer. It may return a replacement error to throw instead of the original.
+  private async mutate<T>(
+    updater: (store: StoreFile) => T | Promise<T>,
+    onFailure?: (error: unknown) => Promise<Error | void>
+  ): Promise<T> {
     await ensureSgwHome(this.home);
     return this.withStoreLock(async (lock) => {
       const store = await this.loadOrRecoverUnlocked(lock);
       const revision = await captureStoreRevision(this.home, this.storePath);
       const before = serializeStore(store);
-      const result = await updater(store);
-      if (serializeStore(store) !== before) {
-        await this.writeUnlocked(store, revision, lock);
+      try {
+        const result = await updater(store);
+        if (serializeStore(store) !== before) {
+          await this.writeUnlocked(store, revision, lock);
+        }
+        return result;
+      } catch (error) {
+        const replacement = onFailure ? await onFailure(error) : undefined;
+        throw replacement || error;
       }
-      return result;
     });
   }
 
@@ -2796,7 +2978,7 @@ async function preserveUnavailableStore(
 
 async function listRecoveryCandidates(
   home: string,
-  options: { includeLegacyExternal?: boolean } = {}
+  options: { includeLegacyExternal?: boolean; strict?: boolean } = {}
 ): Promise<RecoveryCandidate[]> {
   const dirs = new Set([
     controlPlaneBackupDir(home),
@@ -2809,7 +2991,11 @@ async function listRecoveryCandidates(
   }
   const candidates: RecoveryCandidate[] = [];
   for (const dir of dirs) {
-    const entries = await readdir(dir).catch(() => []);
+    // strict: an unreadable directory or an odd entry means the inventory is incomplete, so say so.
+    const entries = await readdir(dir).catch((error: NodeJS.ErrnoException) => {
+      if (options.strict && error.code !== "ENOENT" && error.code !== "ENOTDIR") throw error;
+      return [] as string[];
+    });
     for (const entry of entries) {
       if (!entry.endsWith(".json")) {
         continue;
@@ -2817,16 +3003,18 @@ async function listRecoveryCandidates(
       const candidatePath = path.join(dir, entry);
       const info = await regularFileInfo(candidatePath);
       if (info) {
-        candidates.push({ path: candidatePath, modifiedAtMs: info.mtimeMs });
+        candidates.push({ path: candidatePath, modifiedAtMs: info.mtimeMs, identity: info });
+      } else if (options.strict) {
+        throw new Error(`Recovery candidate ${candidatePath} is not a regular file.`);
       }
     }
   }
   return candidates.sort((a, b) => b.modifiedAtMs - a.modifiedAtMs);
 }
 
-async function regularFileInfo(filePath: string): Promise<{ mtimeMs: number } | undefined> {
+async function regularFileInfo(filePath: string): Promise<FileIdentity | undefined> {
   const info = await lstat(filePath).catch(() => undefined);
-  return info?.isFile() ? { mtimeMs: Number(info.mtimeMs) } : undefined;
+  return info?.isFile() ? { dev: Number(info.dev), ino: Number(info.ino), mtimeMs: Number(info.mtimeMs) } : undefined;
 }
 
 async function fileExists(filePath: string): Promise<boolean> {
@@ -5096,6 +5284,89 @@ function summarizeSecret(secret: SecretRecord): HandleSummary {
     policy: secret.policy,
     ...(secret.details ? { details: secret.details } : {})
   };
+}
+
+const maxRecoveryParseBytes = 64 * 1024 * 1024;
+
+// Recovery restores from parsed ledgers, so membership is decided on the parsed handles, not raw bytes
+// (an escaped handle is the same handle). Anything that cannot be parsed or is too big is uncertainty.
+// Reads a recovery candidate from one descriptor opened without following a final symlink. The descriptor's type, size and
+// timestamps must agree with what the inventory recorded for the path, and must not change across the read; the path must still
+// name the same file afterwards. Any mismatch is uncertainty. This is a consistency check under the store lock, not a way to
+// detect a change made after the last check.
+export async function readRecoveryCandidate(filePath: string, expected?: FileIdentity): Promise<string> {
+  const cannotCheck = (why: string) => new Error(`Recovery candidate ${filePath} cannot be checked (${why}).`);
+  // O_NONBLOCK keeps a FIFO from hanging the open; O_NOFOLLOW refuses a path swapped for a symlink (both are 0 where unsupported).
+  const file = await open(filePath, constants.O_RDONLY | constants.O_NONBLOCK | (constants.O_NOFOLLOW ?? 0));
+  try {
+    const before = await file.stat();
+    if (!before.isFile() || before.size > maxRecoveryParseBytes) throw cannotCheck("not a regular file or too large");
+    if (expected && (Number(before.dev) !== expected.dev || Number(before.ino) !== expected.ino || Number(before.mtimeMs) !== expected.mtimeMs)) {
+      throw cannotCheck("it is not the file the inventory listed");
+    }
+    // One byte past the size seen on this descriptor: a file that grew is uncertain, never silently truncated.
+    const buffer = Buffer.alloc(before.size + 1);
+    let filled = 0;
+    while (filled < buffer.length) {
+      const { bytesRead } = await file.read(buffer, filled, buffer.length - filled, filled);
+      if (bytesRead === 0) break;
+      filled += bytesRead;
+    }
+    const after = await file.stat();
+    if (filled !== before.size || after.size !== before.size || Number(after.mtimeMs) !== Number(before.mtimeMs) || Number(after.ino) !== Number(before.ino)) {
+      throw cannotCheck("it changed while it was read");
+    }
+    const named = await lstat(filePath).catch(() => undefined);
+    if (!named?.isFile() || Number(named.dev) !== Number(before.dev) || Number(named.ino) !== Number(before.ino)) {
+      throw cannotCheck("the path no longer names the file that was read");
+    }
+    return buffer.subarray(0, filled).toString("utf8");
+  } finally {
+    await file.close();
+  }
+}
+
+async function candidateHasHandle(filePath: string, handle: string, headPointer: string, expected?: FileIdentity): Promise<boolean> {
+  // One opened descriptor decides identity, size and content, so the file cannot be swapped between the check and the read.
+  const raw = await readRecoveryCandidate(filePath, expected);
+  let parsed: StoreFile;
+  try {
+    parsed = parseStoreFile(raw, filePath);
+  } catch (error) {
+    // Anything restoration could accept as a ledger is parsed as one first. Only the store's own
+    // external head pointer, at its exact path and with the pointer-only shape, is exempt.
+    if (path.resolve(filePath) === path.resolve(headPointer) && await isVerifiedHeadPointer(raw, path.dirname(headPointer))) {
+      return false;
+    }
+    throw error;
+  }
+  return parsed.secrets.some((secret) => secret.handle === handle);
+}
+
+// A pointer is only ignored when it is pointer-only and names a sealed checkpoint in its own
+// directory whose actual content fingerprint (verifiedSealedControlPlaneCheckpoint) equals the declared one; anything else stays uncertain.
+async function isVerifiedHeadPointer(raw: string, dir: string): Promise<boolean> {
+  try {
+    const value = JSON.parse(raw) as Record<string, unknown>;
+    if (Object.keys(value).sort().join(",") !== "checkpoint,fingerprint,version" || value.version !== 1) {
+      return false;
+    }
+    if (typeof value.checkpoint !== "string" || typeof value.fingerprint !== "string") {
+      return false;
+    }
+    const checkpoint = await verifiedSealedControlPlaneCheckpoint(dir, value.checkpoint);
+    return Boolean(checkpoint) && checkpoint!.fingerprint === value.fingerprint;
+  } catch {
+    return false;
+  }
+}
+
+function redactValue(text: string, value: string): string {
+  return value ? text.split(value).join("[redacted]") : text;
+}
+
+function errorText(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
 }
 
 function makeHandle(type: SecretType): string {

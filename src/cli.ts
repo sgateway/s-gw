@@ -23,6 +23,7 @@ import {
   scanTextToOnePassword,
   type LocalSecretBackend
 } from "./gateway.js";
+import { generateSecretValue, parseGenerateCharset, parseGenerateLength } from "./secret-generate.js";
 import { anthropicSandboxReadiness } from "./anthropic-sandbox.js";
 import type { GuardRunOptions } from "./guard.js";
 import { guardStatus, prepareGuardedRun, runGuardedAgent } from "./guard.js";
@@ -95,6 +96,8 @@ import type {
 interface ParsedArgs {
   command: string[];
   flags: Record<string, string | boolean | string[]>;
+  // Value flags that appeared with no value, which `flags` alone cannot tell apart once repeated.
+  valueless: Set<string>;
 }
 
 async function main(): Promise<void> {
@@ -351,6 +354,52 @@ async function main(): Promise<void> {
       handle: record.handle,
       name: record.name,
       type: record.type,
+      policy: record.policy
+    });
+    return;
+  }
+
+  if (first === "secret" && second === "generate") {
+    const length = parseGenerateLength(generateFlag(parsed.flags, "length"));
+    const charset = parseGenerateCharset(generateFlag(parsed.flags, "charset"));
+    const typeFlag = generateFlag(parsed.flags, "type");
+    for (const key of ["backend", "allow-command", "allow-destination", "inject-env", "max-output-bytes", "type", "length", "charset", "name"]) {
+      if (parsed.valueless.has(key)) {
+        throw new Error(`--${key} requires a value.`);
+      }
+    }
+    generateFlag(parsed.flags, "backend");
+    for (const listKey of ["allow-command", "allow-destination"]) {
+      for (const item of getFlagList(parsed.flags, listKey)) {
+        if (!item.trim()) {
+          throw new Error(`--${listKey} requires a value.`);
+        }
+      }
+    }
+    const backend = secretBackendFlag(parsed.flags);
+    const maxOutput = generateFlag(parsed.flags, "max-output-bytes");
+    // The value is generated inside the store call and never leaves it; only metadata is printed.
+    const record = await store.generateSecret({
+      name: requireFlag(parsed.flags, "name"),
+      type: typeFlag === undefined ? "password" : strictSecretType(typeFlag),
+      backend,
+      source: "generated",
+      makeValue: () => generateSecretValue(length, charset),
+      policy: {
+        injectEnv: generateFlag(parsed.flags, "inject-env"),
+        allowedCommands: getFlagList(parsed.flags, "allow-command"),
+        allowedDestinations: getFlagList(parsed.flags, "allow-destination"),
+        maxOutputBytes: maxOutput === undefined ? 16_384 : Number(maxOutput)
+      }
+    });
+
+    printJson({
+      handle: record.handle,
+      name: record.name,
+      type: record.type,
+      backend: record.backend,
+      length,
+      charset,
       policy: record.policy
     });
     return;
@@ -647,6 +696,7 @@ async function main(): Promise<void> {
 function parseArgs(args: string[]): ParsedArgs {
   const command: string[] = [];
   const flags: Record<string, string | boolean | string[]> = {};
+  const valueless = new Set<string>();
   for (let i = 0; i < args.length; i += 1) {
     const item = args[i];
     if (item === "--") {
@@ -674,6 +724,7 @@ function parseArgs(args: string[]): ParsedArgs {
     }
 
     if (!next || next.startsWith("--")) {
+      if (flagTakesValue(key)) valueless.add(key);
       addFlag(flags, key, true);
       continue;
     }
@@ -682,7 +733,7 @@ function parseArgs(args: string[]): ParsedArgs {
     i += 1;
   }
 
-  return { command, flags };
+  return { command, flags, valueless };
 }
 
 const valueFlags = new Set([
@@ -699,6 +750,7 @@ const valueFlags = new Set([
   "arg",
   "args-json",
   "backend",
+  "charset",
   "command",
   "console-url",
   "count",
@@ -714,6 +766,7 @@ const valueFlags = new Set([
   "id",
   "inject-env",
   "kind",
+  "length",
   "limit",
   "manifest-dir",
   "max-output-bytes",
@@ -943,6 +996,26 @@ function secretType(input: string): SecretType {
   ];
 
   return allowed.includes(input as SecretType) ? (input as SecretType) : "unknown";
+}
+
+// Present flags must carry a value: `--length` or `--charset=` is an error, not a silent default.
+function generateFlag(flags: Record<string, string | boolean | string[]>, key: string): string | undefined {
+  if (!hasFlag(flags, key)) {
+    return undefined;
+  }
+  const value = flags[key];
+  if (typeof value !== "string" || !value.trim()) {
+    throw new Error(`--${key} requires a value.`);
+  }
+  return value.trim();
+}
+
+function strictSecretType(input: string): SecretType {
+  const type = secretType(input);
+  if (type === "unknown" && input !== "unknown") {
+    throw new Error(`--type ${input} is not a supported credential type.`);
+  }
+  return type;
 }
 
 function approvalPolicySecretType(input: string): SecretType {
@@ -2543,6 +2616,7 @@ Commands:
   s-gw unlock keychain delete
   s-gw unlock keychain repair
   s-gw secret add --name NAME --type api-token --value-stdin --inject-env ENV --allow-command CMD
+  s-gw secret generate --name NAME [--length 32] [--charset alnum|alnum-symbols|hex|digits|base64url] [--type password] [--backend keychain|local] --inject-env ENV --allow-command CMD
   s-gw secret add-keychain --name NAME --type api-token --value-stdin --inject-env ENV --allow-command CMD [--service SERVICE]
   s-gw secret add-1password --name NAME --type api-token --ref op://vault/item/field --inject-env ENV --allow-command CMD [--verify]
   s-gw secret list
