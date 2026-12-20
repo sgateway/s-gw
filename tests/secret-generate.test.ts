@@ -1,6 +1,6 @@
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
-import { mkdtemp, rm } from "node:fs/promises";
+import { chmod, mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -174,6 +174,53 @@ describe("s-gw secret generate", () => {
     expect(executed).toContain("<<SGW_SECRET:");
   }, 120_000);
 });
+
+describe("s-gw secret generate helper failures", () => {
+  it.skipIf(process.platform !== "darwin")("never prints the generated value when the helper echoes it and fails", async () => {
+    const { dir, env, tsx } = await isolatedCliEnv();
+    const db = path.join(dir, "fake-keychain.json");
+    const helper = path.join(dir, "fake-helper");
+    await writeFile(helper, `#!/usr/bin/env node
+const fs = require("fs");
+const db = ${JSON.stringify(db)};
+const arg = (n) => { const i = process.argv.indexOf(n); return i < 0 ? "" : process.argv[i + 1] || ""; };
+const key = arg("--service") + "\\u0000" + arg("--account");
+const read = () => { try { return JSON.parse(fs.readFileSync(db, "utf8")); } catch { return {}; } };
+const cmd = process.argv[2];
+if (cmd === "get") { const all = read(); if (!(key in all)) process.exit(44); process.stdout.write(all[key] + "\\n"); }
+else if (cmd === "set") { const v = fs.readFileSync(0, "utf8"); const all = read(); all[key] = v; fs.writeFileSync(db, JSON.stringify(all)); fs.writeFileSync(db + ".last", v); process.stderr.write("partial write of " + v + "\\n"); process.exit(72); }
+else if (cmd === "delete") { const all = read(); delete all[key]; fs.writeFileSync(db, JSON.stringify(all)); }
+else process.exit(2);
+`);
+    await chmod(helper, 0o755);
+    const childEnv = { ...env, SGW_KEYCHAIN_HELPER: helper, SGW_SECRET_KEYCHAIN_SERVICE: "com.s-gw.test.cli" };
+    delete (childEnv as Record<string, string | undefined>).SGW_DISABLE_KEYCHAIN;
+    const result = spawnSync(process.execPath, [tsx, "src/cli.ts", "secret", "generate", "--name", "echoing", "--backend", "keychain"], {
+      cwd: repoRoot, env: childEnv, encoding: "utf8", timeout: 30_000
+    });
+    expect(result.status).not.toBe(0);
+    const value = readFileSync(`${db}.last`, "utf8");
+    expect(value).toHaveLength(32);
+    expect(`${result.stdout}${result.stderr}`.includes(value)).toBe(false);
+    expect(result.stderr).toContain("[redacted]");
+    expect(JSON.parse(readFileSync(db, "utf8"))).toEqual({});
+  }, 60_000);
+});
+
+async function isolatedCliEnv() {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "sgw-generate-fail-"));
+  cleanupDirs.push(dir);
+  const env = {
+    ...process.env,
+    SGW_HOME: path.join(dir, "home"),
+    SGW_RECOVERY_HOME: path.join(dir, "home-recovery"),
+    SGW_TEST_HOME_ROOT: os.tmpdir(),
+    SGW_TEST_MODE: "1",
+    SGW_DISABLE_KEYCHAIN: "1",
+    SGW_MASTER_PASSPHRASE: "synthetic-generate-test-passphrase-123456"
+  };
+  return { dir, env, tsx: tsxCli };
+}
 
 async function isolatedCli() {
   const dir = await mkdtemp(path.join(os.tmpdir(), "sgw-generate-cli-"));

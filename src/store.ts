@@ -508,9 +508,9 @@ export class SecretStore {
     }
     const attempts = input.maxAttempts ?? 5;
 
-    // The item this operation intends to create is recorded before the helper runs, because a helper
-    // can store the item and still report failure.
-    let pending: { ref: MacKeychainItemRef; handle: string; value: string } | undefined;
+    // The value and the item this operation intends to create are recorded before the helper runs,
+    // because a helper can store the item and still report failure, and its error text can echo the value.
+    let pending: { ref?: MacKeychainItemRef; handle: string; value: string } | undefined;
     return this.mutate(async (store) => {
       for (let attempt = 0; attempt < attempts; attempt++) {
         const value = input.makeValue();
@@ -526,6 +526,7 @@ export class SecretStore {
         const now = new Date().toISOString();
         let encrypted: EncryptedBox;
         let provider: string | undefined;
+        pending = { handle, value };
         if (input.backend === "keychain") {
           const ref: MacKeychainItemRef = {
             service: input.service || defaultSecretKeychainService(),
@@ -559,39 +560,56 @@ export class SecretStore {
       }
       throw new Error("Could not generate a unique secret value; nothing was stored.");
     }, async (cause) => {
+      // Every failure leaves through here so no raw error text can carry the generated value.
       if (!pending) {
         return undefined;
       }
-      return this.settleGeneratedKeychainItem(pending, cause);
+      return this.settleGeneratedSecret(pending, cause);
     });
   }
 
   // Runs under the store lock after a failed generate. The ledger's atomic write is the commit point,
-  // and later control-state steps can still fail, so only an item whose handle is definitely absent
-  // from the ledger is deleted; a committed or unreadable ledger keeps its credential value.
-  private async settleGeneratedKeychainItem(
-    pending: { ref: MacKeychainItemRef; handle: string; value: string },
+  // and a sealed checkpoint can be published before it and restored by recovery, so the credential
+  // value is deleted only when the handle is absent from the ledger and from every checkpoint.
+  private async settleGeneratedSecret(
+    pending: { ref?: MacKeychainItemRef; handle: string; value: string },
     cause: unknown
-  ): Promise<Error | undefined> {
-    const where = `service ${pending.ref.service}, account ${pending.ref.account}`;
+  ): Promise<Error> {
     const causeText = redactValue(errorText(cause), pending.value);
     const safeCause = new Error(causeText);
-    let committed: boolean | undefined;
+    if (!pending.ref) {
+      return new Error(`Generating the secret failed (${causeText}). Nothing was stored.`, { cause: safeCause });
+    }
+    const ref = pending.ref;
+    const where = `service ${ref.service}, account ${ref.account}`;
+
+    let state: "committed" | "recoverable" | "absent" | "unknown";
     try {
       const current = await this.readUnlocked();
-      committed = current.secrets.some((secret) => secret.handle === pending.handle);
+      if (current.secrets.some((secret) => secret.handle === pending.handle)) {
+        state = "committed";
+      } else {
+        state = (await this.recoveryStateMentions(pending.handle)) ? "recoverable" : "absent";
+      }
     } catch {
-      committed = undefined;
+      state = "unknown";
     }
 
-    if (committed === true) {
+    if (state === "committed") {
       return new Error(
         `Secret ${pending.handle} was saved, but a later store step failed (${causeText}). ` +
         `The handle and its credential-store item were kept; run s-gw status to check the store.`,
         { cause: safeCause }
       );
     }
-    if (committed === undefined) {
+    if (state === "recoverable") {
+      return new Error(
+        `Generating the secret failed (${causeText}) after a recovery checkpoint that names ${pending.handle} was written. ` +
+        `Store recovery may restore that handle, so its credential-store item (${where}) was kept. Run s-gw status.`,
+        { cause: safeCause }
+      );
+    }
+    if (state === "unknown") {
       return new Error(
         `Generating the secret failed (${causeText}) and the ledger state could not be verified, so the ` +
         `credential-store item (${where}) was kept. Run s-gw status, then retry or remove that item.`,
@@ -600,7 +618,7 @@ export class SecretStore {
     }
 
     try {
-      deleteMacKeychainItem(pending.ref);
+      deleteMacKeychainItem(ref);
     } catch (cleanupError) {
       return new Error(
         `Generating the secret failed (${causeText}) and the credential-store item (${where}) could not ` +
@@ -608,7 +626,39 @@ export class SecretStore {
         { cause: safeCause }
       );
     }
-    return undefined;
+    return new Error(
+      `Generating the secret failed (${causeText}). No handle was saved and the credential-store item was removed.`,
+      { cause: safeCause }
+    );
+  }
+
+  // Any readable checkpoint or backup that names the handle means recovery could bring it back.
+  // Unreadable recovery storage throws so the caller keeps the value.
+  private async recoveryStateMentions(handle: string): Promise<boolean> {
+    const dirs = [
+      controlPlaneBackupDir(this.home),
+      externalControlPlaneBackupDir(this.home),
+      path.join(this.home, "backups")
+    ];
+    for (const dir of dirs) {
+      let names: string[];
+      try {
+        names = await readdir(dir);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
+        throw error;
+      }
+      for (const name of names) {
+        const file = path.join(dir, name);
+        const info = await stat(file);
+        if (!info.isFile() || info.size > 64 * 1024 * 1024) continue;
+        if ((await readFile(file, "utf8")).includes(handle)) return true;
+      }
+    }
+    if ((await readPendingControlState(this.home)) !== undefined) {
+      return true;
+    }
+    return false;
   }
 
   async addOnePasswordReference(input: AddOnePasswordReferenceInput): Promise<SecretRecord> {

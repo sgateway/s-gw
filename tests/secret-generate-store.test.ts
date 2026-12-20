@@ -1,4 +1,4 @@
-import { chmod, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -40,7 +40,7 @@ if (cmd === "get") { const all = read(); if (!(key in all)) process.exit(44); pr
 else if (cmd === "set") {
   if (fs.existsSync(db + ".fail-set")) process.exit(70);
   const all = read(); all[key] = fs.readFileSync(0, "utf8"); fs.writeFileSync(db, JSON.stringify(all));
-  if (fs.existsSync(db + ".fail-after-set")) process.exit(72);
+  if (fs.existsSync(db + ".fail-after-set")) { fs.writeFileSync(db + ".last-value", all[key]); process.stderr.write("partial write of " + all[key] + "\\n"); process.exit(72); }
 } else if (cmd === "delete") { if (fs.existsSync(db + ".fail-delete")) process.exit(71); const all = read(); delete all[key]; fs.writeFileSync(db, JSON.stringify(all)); }
 else process.exit(2);
 `);
@@ -175,7 +175,10 @@ describe("SecretStore.generateSecret", () => {
     expect(writes).toHaveBeenCalled();
     vi.restoreAllMocks();
 
-    expect((error as Error).message).toBe("synthetic ledger write failure");
+    const message = (error as Error).message;
+    expect(message).toContain("synthetic ledger write failure");
+    expect(message).toContain("credential-store item was removed");
+    expect(message.includes(generatedValue)).toBe(false);
     expect(await keychainItems(dbPath)).toEqual([]);
     expect(Buffer.compare(await readFile(ledgerPath), ledgerBefore)).toBe(0);
     expect(JSON.stringify(await store.listHandles())).toBe(handlesBefore);
@@ -232,10 +235,45 @@ describe("SecretStore.generateSecret", () => {
     await writeFile(`${dbPath}.fail-after-set`, "1");
     const error = await generateKeychain(store).catch((e: Error) => e);
     expect(error).toBeInstanceOf(Error);
-    expect((error as Error).message.includes(generatedValue)).toBe(false);
+    const message = (error as Error).message;
+    expect(message).toContain("partial write of [redacted]");
+    expect(message.includes(generatedValue)).toBe(false);
+    expect(((error as Error).cause as Error).message.includes(generatedValue)).toBe(false);
+    expect(await readFile(`${dbPath}.last-value`, "utf8")).toBe(generatedValue);
     expect(await keychainItems(dbPath)).toEqual([]);
     expect(Buffer.compare(await readFile(ledgerPath), ledgerBefore)).toBe(0);
     expect(JSON.stringify(await store.listHandles())).toBe(handlesBefore);
+  });
+
+  it.skipIf(!onMac)("keeps the value when a recovery checkpoint was published before the ledger rename", async () => {
+    const dbPath = await useFakeKeychain();
+    const { store } = await seededStore();
+    // The checkpoint and pending control state are written before the pre-write backup, so a
+    // read-only backups directory fails the write after publication and before the ledger rename.
+    const backups = path.join(tmpHome, "backups");
+    await mkdir(backups, { recursive: true });
+    await chmod(backups, 0o500);
+    let error: Error;
+    try {
+      error = await generateKeychain(store).then(() => new Error("unexpected success"), (e: Error) => e);
+    } finally {
+      await chmod(backups, 0o700);
+    }
+
+    const message = error.message;
+    expect(message).toContain("recovery checkpoint");
+    expect(message).toContain("was kept");
+    expect(message.includes(generatedValue)).toBe(false);
+    expect(await keychainItems(dbPath)).toEqual([generatedValue]);
+
+    // Whether recovery restores the handle or not, the value was never deleted from under it.
+    const reopened = new SecretStore();
+    const handles = await reopened.listHandles();
+    const restored = handles.find((h) => h.name === "rolled back");
+    if (restored) {
+      expect(await keychainItems(dbPath)).toEqual([generatedValue]);
+    }
+    expect(handles.some((h) => h.name === "existing")).toBe(true);
   });
 
   it.skipIf(!onMac)("reports the exact leftover item, without the value, when the rollback itself fails", async () => {
