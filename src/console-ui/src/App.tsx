@@ -168,7 +168,7 @@ import {
 } from "@/lib/layout";
 import { credentialBackendLabel, credentialProviderPresentation } from "@/lib/credential-presentation";
 import { addDemoData, DEMO_DATA_STORAGE_KEY } from "@/lib/demo-data";
-import { agentMissingParts, agentSetupTitle, agentStateCounts } from "@/lib/agent-status";
+import { agentBlurb, agentCardView, agentMissingParts, agentStateCounts, agentSummaryText, agentVendor, sortAgentsForCards } from "@/lib/agent-status";
 import {
   canBulkDecide,
   pruneSelection,
@@ -809,7 +809,7 @@ function ConsoleSidebar({
   };
   const itemCountTitle = (id: ViewId) => {
     if (!state || id !== "agents") return undefined;
-    return agentSetupTitle(agentStateCounts(state.agents));
+    return agentSummaryText(state.agents);
   };
 
   return (
@@ -883,7 +883,7 @@ function ConsoleSidebar({
                         </span>
                       </SidebarMenuButton>
                       {count > 0 ? (
-                        <SidebarMenuBadge className="right-2 top-3 bg-sidebar-primary/16 text-sidebar-primary" aria-label={itemCountTitle(item.id)}>
+                        <SidebarMenuBadge className="right-2 top-3 bg-sidebar-primary/16 text-sidebar-primary" aria-label={itemCountTitle(item.id)} data-nav-count={item.id}>
                           {item.id === "approvals" ? "Live " : ""}{badgeCount(count)}
                         </SidebarMenuBadge>
                       ) : null}
@@ -2363,57 +2363,32 @@ function PolicyStatusControl({
 
 function AgentsView({ state, search, onDone }: { state: ConsoleState; search: string; onDone: () => Promise<void> }) {
   const [selectedAgent, setSelectedAgent] = React.useState<AgentSummary | null>(null);
-  const rows = filterText(state.agents, search, (agent) => `${agent.name} ${agent.id} ${agent.status} ${agent.integration.state}`);
-  const counts = agentStateCounts(state.agents);
-  const hookAware = state.agents.filter((agent) => agent.hooks.supported).length;
+  const rows = sortAgentsForCards(filterText(state.agents, search, (agent) => {
+    const view = agentCardView(agent.integration.state);
+    return `${agent.name} ${agent.id} ${agent.status} ${agent.integration.state} ${view.chip ?? "not found"} ${agentVendor(agent.id) ?? ""}`;
+  }));
+  const found = rows.filter((agent) => agentCardView(agent.integration.state).group < 2);
+  const notFound = rows.filter((agent) => agentCardView(agent.integration.state).group === 2);
 
   return (
-    <PageFrame title="Agents" description="Connect coding agents to s-gw, copy verified configuration, and inspect supported protection surfaces.">
-      <div className="mb-4 flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
-        <Badge variant="outline">{state.agents.length} profiles</Badge>
-        <Badge variant="outline" data-agent-count="installed">{counts.installed} installed</Badge>
-        <Badge variant="outline" data-agent-count="partial">{counts.partial} partial</Badge>
-        <Badge variant="outline">{hookAware} hook-aware</Badge>
-      </div>
-      <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-3">
-        {rows.map((agent) => (
-          <Card key={agent.id} className="flex min-h-[184px] flex-col">
-            <CardHeader className="pb-3">
-              <div className="flex items-start justify-between gap-3">
-                <CardTitle className="flex min-w-0 items-center gap-2 text-base">
-                  <AgentIcon name={agent.name} className="h-9 w-9 shrink-0" />
-                  <span className="truncate">{agent.name}</span>
-                </CardTitle>
-                <AgentIntegrationBadge state={agent.integration.state} />
-              </div>
-              <CardDescription className="truncate font-mono text-xs">
-                {agent.integration.mcp.path || agent.mcp.configPaths[0] || "No MCP configuration path"}
-              </CardDescription>
-            </CardHeader>
-            <CardContent className="mt-auto space-y-3">
-              {agent.integration.state === "partial" ? (
-                <p className="text-xs text-amber-700 dark:text-amber-300" data-agent-missing={agent.id}>
-                  Missing: {agentMissingParts(agent.integration).join(" ")}
-                </p>
-              ) : null}
-              <div className="flex flex-wrap gap-1.5">
-                <Badge variant="secondary">MCP {agent.mcp.supported ? agent.mcp.format.toUpperCase() : "unavailable"}</Badge>
-                <Badge variant="secondary">Hooks {agent.hooks.supported ? agent.hooks.kind : "none"}</Badge>
-                {agent.skills.supported ? <Badge variant="secondary">Skills</Badge> : null}
-              </div>
-              <Button
-                variant={agent.integration.state === "conflict" ? "destructive" : "outline"}
-                size="sm"
-                className="w-full"
-                onClick={() => setSelectedAgent(agent)}
-                data-agent-mcp={agent.id}
-              >
-                {agent.integration.state === "installed" ? "Manage connection" : agent.integration.state === "manual" ? "Manual setup" : agent.integration.state === "conflict" ? "Review conflict" : "Connection details"}
-              </Button>
-            </CardContent>
-          </Card>
-        ))}
-      </div>
+    <PageFrame title="Agents" description="Connect coding agents to s-gw so they use credential handles instead of raw secrets.">
+      <p className="text-sm font-medium" data-agent-summary>{agentSummaryText(state.agents)}</p>
+      {found.length > 0 ? (
+        <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-3" data-agent-group="found">
+          {found.map((agent) => <AgentCard key={agent.id} agent={agent} onOpen={setSelectedAgent} />)}
+        </div>
+      ) : null}
+      {notFound.length > 0 ? (
+        <section className="space-y-3 pt-4" data-agent-group="not-found">
+          <div>
+            <h2 className="text-sm font-semibold text-muted-foreground">Not found on this Mac</h2>
+            <p className="text-xs text-muted-foreground">Open one to see how to set it up before you install it.</p>
+          </div>
+          <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-3">
+            {notFound.map((agent) => <AgentCard key={agent.id} agent={agent} onOpen={setSelectedAgent} quiet />)}
+          </div>
+        </section>
+      ) : null}
       <AgentConfigurationSheet
         agent={selectedAgent}
         onDone={onDone}
@@ -2423,15 +2398,71 @@ function AgentsView({ state, search, onDone }: { state: ConsoleState; search: st
   );
 }
 
+function AgentCard({ agent, onOpen, quiet = false }: { agent: AgentSummary; onOpen: (agent: AgentSummary) => void; quiet?: boolean }) {
+  const view = agentCardView(agent.integration.state);
+  const vendor = agentVendor(agent.id);
+  // Connect and Update are the next step, so they get the filled button
+  const primary = view.status === "not-connected" || view.status === "update";
+
+  return (
+    <Card
+      className={cn("flex min-h-[176px] flex-col", quiet && "bg-card/50 opacity-80 hover:opacity-100")}
+      data-agent-card={agent.id}
+      data-agent-status={view.status}
+    >
+      <CardHeader className="pb-2">
+        <div className="flex min-w-0 items-center gap-3">
+          <AgentIcon name={agent.name} className="h-10 w-10 shrink-0" />
+          <div className="min-w-0">
+            <CardTitle className="truncate text-base" title={agent.name}>{agent.name}</CardTitle>
+            {vendor ? <CardDescription className="text-xs">By {vendor}</CardDescription> : null}
+          </div>
+        </div>
+      </CardHeader>
+      <CardContent className="flex flex-1 flex-col gap-3">
+        <p className="text-sm text-muted-foreground">{agentBlurb(agent)}</p>
+        <div className="mt-auto flex flex-wrap items-center justify-between gap-2">
+          <AgentStatusChip agent={agent} />
+          <Button
+            variant={view.status === "attention" ? "destructive" : primary ? "default" : "outline"}
+            size="sm"
+            className="ml-auto"
+            onClick={() => onOpen(agent)}
+            data-agent-mcp={agent.id}
+            data-agent-action={view.action}
+            aria-label={`${view.action} ${agent.name}`}
+          >
+            {view.action}
+          </Button>
+        </div>
+      </CardContent>
+    </Card>
+  );
+}
+
+function AgentStatusChip({ agent }: { agent: AgentSummary }) {
+  const view = agentCardView(agent.integration.state);
+  if (!view.chip) return null;
+  const tone = view.status === "connected"
+    ? "text-emerald-700 dark:text-emerald-300"
+    : view.status === "update"
+      ? "text-sky-700 dark:text-sky-300"
+      : view.status === "attention"
+        ? "text-destructive"
+        : "text-muted-foreground";
+  return (
+    <Badge variant={view.status === "attention" ? "destructive" : "outline"} className={tone} data-agent-chip={view.status}>
+      {view.status === "connected" ? <CheckCircle2 aria-hidden="true" /> : null}
+      {view.status === "update" ? <RefreshCw aria-hidden="true" /> : null}
+      {view.status === "attention" ? <AlertTriangle aria-hidden="true" /> : null}
+      {view.chip}
+    </Badge>
+  );
+}
+
 function AgentSupportBadge({ status }: { status: string }) {
   const label = status === "supported" ? "Supported" : status === "manual" ? "Manual setup" : titleCase(status);
   return <Badge variant={status === "supported" ? "outline" : "secondary"}>{label}</Badge>;
-}
-
-function AgentIntegrationBadge({ state }: { state: AgentSummary["integration"]["state"] }) {
-  const label = state === "not-detected" ? "Not detected" : titleCase(state);
-  const variant = state === "conflict" ? "destructive" : state === "installed" ? "outline" : "secondary";
-  return <Badge variant={variant}>{label}</Badge>;
 }
 
 function AgentConfigurationSheet({
@@ -2488,7 +2519,7 @@ function AgentConfigurationSheet({
           <SheetTitle className="flex items-center gap-3">
             <AgentIcon name={agent.name} className="h-10 w-10" />
             <span>{agent.name}</span>
-            <AgentIntegrationBadge state={agent.integration.state} />
+            <AgentStatusChip agent={agent} />
           </SheetTitle>
           <SheetDescription>
             Configure s-gw locally for this agent. Raw credentials remain outside the agent configuration.
@@ -2508,7 +2539,7 @@ function AgentConfigurationSheet({
                 {canInstall ? (
                   <Button size="sm" disabled={busy} onClick={() => void updateConnection("install")} data-agent-install={agent.id}>
                     {busy ? <Loader2 className="h-4 w-4 animate-spin" /> : <ShieldCheck className="h-4 w-4" />}
-                    Connect
+                    {agent.integration.state === "partial" ? "Update" : "Connect"}
                   </Button>
                 ) : null}
                 {canUninstall ? (
@@ -2519,10 +2550,20 @@ function AgentConfigurationSheet({
                 ) : null}
               </div>
             </div>
+            {agent.integration.state === "partial" ? (
+              <p className="text-xs text-muted-foreground" data-agent-missing={agent.id}>
+                To update: {agentMissingParts(agent.integration).join(" ")}
+              </p>
+            ) : null}
             <div className="grid gap-2 text-sm sm:grid-cols-2">
+              <AgentCapability label="Integration state" value={agent.integration.state === "not-detected" ? "Not detected" : titleCase(agent.integration.state)} />
               <AgentCapability label="MCP registration" value={titleCase(agent.integration.mcp.state)} />
               <AgentCapability label="s-gw skill" value={titleCase(agent.integration.skill.state)} />
             </div>
+            <AgentPathList
+              label="s-gw writes to"
+              paths={[agent.integration.mcp.path, agent.integration.skill.path].filter((item): item is string => Boolean(item))}
+            />
             {agent.integration.reason ? <p className="text-xs text-amber-700 dark:text-amber-300">{agent.integration.reason}</p> : null}
           </section>
 
@@ -2530,6 +2571,7 @@ function AgentConfigurationSheet({
             <AgentCapability label="MCP" value={agent.mcp.supported ? `${agent.mcp.format.toUpperCase()} · ${agent.mcp.writeMode}` : "Not available"} />
             <AgentCapability label="Profile support" value={agent.status === "supported" ? "Supported" : titleCase(agent.status)} />
             <AgentCapability label="Guard mode" value="Available" />
+            <AgentCapability label="Skills" value={agent.skills.supported ? "Supported" : "Not available"} />
             <AgentCapability label="Hooks" value={agent.hooks.supported ? `${agent.hooks.kind} · ${agent.hooks.events.length} events` : "Not available"} />
             <AgentCapability label="CodeGuard" value={agent.codeGuard.supported ? titleCase(agent.codeGuard.route) : "Not available"} />
           </section>
