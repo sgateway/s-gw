@@ -6,6 +6,8 @@ import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { startConsoleServer, type RunningConsoleServer } from "../src/console-server.js";
 import { ReleaseChecker } from "../src/update-check.js";
+import { buildHttpRequestAction } from "../src/http-action.js";
+import { SecretStore } from "../src/store.js";
 import { sampleState } from "../src/console-ui/src/lib/sample-data.js";
 
 const CHROME_CANDIDATES = [
@@ -2775,6 +2777,8 @@ describeBrowser("React local console (real headless Chrome)", () => {
     await cdp.eval(`(() => {
       const button = [...document.querySelectorAll('button')]
         .find((item) => item.textContent?.trim().startsWith('Allow for'));
+      // the summary can push the footer below the fold, so bring it on screen like a user would
+      button?.scrollIntoView({ block: "center" });
       button?.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
       return Boolean(button);
     })()`);
@@ -3631,6 +3635,106 @@ describeBrowser("React local console (real headless Chrome)", () => {
     }, "menubar request approved");
     expect(launched.approvePostCount()).toBe(1);
   }, 30_000);
+
+  it("shows the plain-language summary and the Always allow scope before a decision", async () => {
+    process.env.SGW_MASTER_PASSPHRASE = "synthetic approval summary browser passphrase";
+    const shots = process.env.SGW_APPROVAL_SUMMARY_SHOTS;
+    const script = path.join(tmpHome, "deployctl");
+    writeFileSync(script, "#!/bin/sh\nexit 0\n");
+    chmodSync(script, 0o755);
+    const store = new SecretStore();
+    const storedValue = ["synthetic", "browser", "summary", "value", "4hx8"].join("-");
+    const secret = await store.addSecret({
+      name: "Synthetic GitHub token", type: "api-token", value: storedValue,
+      policy: { allowedCommands: [script, process.execPath, "s-gw:https-request"], allowedDestinations: ["api.github.com:443"] }
+    });
+    const unknown = await store.createRequest(secret.handle, {
+      kind: "env_command", command: script, args: ["ship", "--token", "flag-hidden-value", storedValue], injectEnv: "DEPLOY_TOKEN", timeoutMs: 30_000
+    }, "synthetic unknown", { agentName: "Codex", env: {} });
+    const http = await store.createRequest(secret.handle, buildHttpRequestAction({
+      url: "https://api.github.com/repos/sgateway/s-gw/pulls", method: "POST", headers: { "content-type": "application/json" }, body: "{}", auth: { kind: "bearer" }
+    }), "synthetic http", { agentName: "Claude", env: {} });
+    const node = await store.createRequest(secret.handle, {
+      kind: "env_command", command: process.execPath, args: ["scripts/release.mjs", "--channel", "beta"], injectEnv: "GITHUB_TOKEN", timeoutMs: 30_000
+    }, "synthetic node", { agentName: "Claude", env: {} });
+    for (const created of [unknown, http, node]) expect(created.state).toBe("pending");
+
+    running = await startConsoleServer({ port: 0, agentHomeDir: tmpHome, agentPathEnv: tmpHome });
+    const launched = await launchChrome("about:blank", true);
+    cdp = launched.cdp;
+    await cdp.send("Emulation.setDeviceMetricsOverride", { width: 1280, height: 900, deviceScaleFactor: 1, mobile: false });
+    const shoot = async (name: string) => {
+      if (!shots) return;
+      const { data } = await cdp!.send("Page.captureScreenshot", { format: "png" }) as { data: string };
+      writeFileSync(path.join(shots, `${name}.png`), Buffer.from(data, "base64"));
+    };
+    await cdp.send("Page.navigate", { url: new URL("approvals", running.url).toString() });
+    await waitFor(() => cdp!.eval<boolean>("document.querySelectorAll('[data-approval-summary-line]').length === 3"), "three summary lines");
+    const lines = await cdp.eval<string[]>("[...document.querySelectorAll('[data-approval-summary-line]')].map((el) => el.textContent)");
+    expect(lines).toEqual(expect.arrayContaining([
+      "run deployctl (custom script; arguments not interpreted)",
+      "send POST to api.github.com/repos/sgateway/s-gw/pulls",
+      expect.stringMatching(/^run the node script release\.mjs/)
+    ]));
+    await shoot("approvals-queue");
+
+    const openRow = async (text: string) => {
+      await cdp!.eval(`(() => {
+        const row = [...document.querySelectorAll('tbody tr')].find((tr) => tr.textContent.includes(${JSON.stringify(text)}));
+        row.querySelector('[data-review-request]').setAttribute('data-summary-target', '');
+        return true;
+      })()`);
+      await clickElement(cdp!, "[data-summary-target]");
+      await waitFor(() => cdp!.eval<boolean>("Boolean(document.querySelector('[role=dialog] [data-approval-summary]'))"), `summary for ${text}`);
+    };
+    const closeSheet = async () => {
+      await key(cdp!, "Escape");
+      await waitFor(() => cdp!.eval<boolean>("!document.querySelector('[role=dialog]')"), "sheet closed");
+      await cdp!.eval("document.querySelector('[data-summary-target]')?.removeAttribute('data-summary-target')");
+    };
+
+    await openRow("run deployctl");
+    const unknownText = await cdp.eval<string>("document.querySelector('[role=dialog] [data-approval-summary]').innerText");
+    expect(unknownText).toContain("Synthetic GitHub token (api-token) as DEPLOY_TOKEN");
+    expect(unknownText).toContain("Arguments (2 sensitive values hidden)");
+    expect(unknownText).not.toContain("deployctl ship");
+    await cdp.eval("document.querySelector('[role=dialog] [data-approval-summary-arguments] summary').click()");
+    await waitFor(() => cdp!.eval<boolean>("document.querySelector('[data-approval-summary-arguments]').open"), "arguments expanded");
+    expect(await cdp.eval<string>("document.querySelector('[data-approval-summary-arguments]').innerText")).toContain("deployctl ship --token [value after sensitive flag] [matches stored secret]");
+    expect(await cdp.eval<boolean>("Boolean(document.querySelector('[role=dialog] [data-approval-summary-unknown]'))")).toBe(true);
+    expect(await cdp.eval<string>("document.querySelector('[role=dialog] [data-slot=sheet-description]').textContent")).toBe("Codex wants to run deployctl (custom script; arguments not interpreted)");
+    expect(await cdp.eval<string>("document.querySelector('[data-always-allow-scope]').dataset.alwaysAllowScope")).toBe("broad");
+    expect(await cdp.eval<string>("document.querySelector('[data-always-allow-scope]').innerText")).toContain("any arguments");
+    await shoot("approval-unknown-script");
+    await cdp.eval("document.querySelector('[data-decision-coverage-details]').open = true");
+    const coverage = await cdp.eval<string>("document.querySelector('[data-decision-coverage]').innerText");
+    expect(coverage).toContain("Runs this exact request one time");
+    expect(coverage).toContain(script);
+    expect(coverage).toContain("any arguments");
+    const dialogText = await cdp.eval<string>("document.querySelector('[role=dialog]').innerText");
+    expect(dialogText).not.toContain(storedValue);
+    expect(dialogText).not.toContain("flag-hidden-value");
+    await cdp.eval("document.querySelector('[data-decision-coverage]').scrollIntoView({ block: 'start' })");
+    await shoot("approval-unknown-script-scope");
+    await closeSheet();
+
+    await openRow("send POST to api.github.com");
+    expect(await cdp.eval<string>("document.querySelector('[role=dialog] [data-slot=sheet-description]').textContent")).toBe("Claude wants to send POST to api.github.com/repos/sgateway/s-gw/pulls");
+    await shoot("approval-http-summary");
+    expect(await cdp.eval<string>("document.querySelector('[data-always-allow-scope]').dataset.alwaysAllowScope")).toBe("exact");
+    expect(await cdp.eval<string>("document.querySelector('[data-always-allow-scope]').innerText")).toContain("only this exact request");
+    await cdp.eval("document.querySelector('[data-decision-coverage-details]').open = true");
+    expect(await cdp.eval<string>("document.querySelector('[data-decision-coverage]').innerText")).toContain("only this exact method, URL, headers and body");
+    await cdp.eval("document.querySelector('[data-decision-coverage]').scrollIntoView({ block: 'center' })");
+    await shoot("approval-http-scope");
+    await closeSheet();
+
+    // The scope shown is the scope created.
+    const result = await api<{ created: boolean; rule: { conditions: { commands: string[]; agents: string[] } } }>(`api/requests/${unknown.id}/approve-policy`, {});
+    expect(result.created).toBe(true);
+    expect(result.rule.conditions.commands).toEqual([script]);
+    expect(launched.approvePostCount()).toBe(0);
+  }, 45_000);
 });
 
 async function launchChrome(url: string, browserOptions: boolean | string[] = false): Promise<{ cdp: Cdp; approvePostCount: () => number }> {
