@@ -334,6 +334,92 @@ describe("local console server", () => {
     expect(csv).not.toContain("console-e2e-secret-value");
   });
 
+  it("saves linked template handles with non-secret details and keeps plain handles unchanged", async () => {
+    running = await startConsoleServer({ port: 0 });
+
+    const plain = await fetchJson("api/secrets", {
+      method: "POST",
+      body: { name: "plain-console", type: "api-token", value: "console-plain-secret-value-1234567890" }
+    });
+    expect(plain).not.toHaveProperty("details");
+
+    const first = await fetchJson("api/secrets", {
+      method: "POST",
+      body: {
+        name: "Synthetic deploy Access key ID",
+        type: "access-key",
+        value: "console-template-id-value-1234567890",
+        injectEnv: "AWS_ACCESS_KEY_ID",
+        allowedCommands: ["aws"],
+        details: {
+          item: "Synthetic deploy",
+          field: "Access key ID",
+          fields: [{ label: "Region", kind: "text", value: "us-west-2", env: "AWS_REGION" }],
+          expiresAt: "2027-03-31",
+          notes: "synthetic note",
+          tags: ["prod", "prod", "aws"]
+        }
+      }
+    });
+    const second = await fetchJson("api/secrets", {
+      method: "POST",
+      body: {
+        name: "Synthetic deploy Secret access key",
+        type: "access-key",
+        value: "console-template-secret-value-1234567890",
+        injectEnv: "AWS_SECRET_ACCESS_KEY",
+        allowedCommands: ["aws"],
+        details: { item: "Synthetic deploy", field: "Secret access key", linkedTo: first.handle, expiresAt: "2027-03-31" }
+      }
+    });
+    expect(first.details).toEqual({
+      item: "Synthetic deploy",
+      field: "Access key ID",
+      fields: [{ label: "Region", kind: "text", value: "us-west-2", env: "AWS_REGION" }],
+      expiresAt: "2027-03-31",
+      notes: "synthetic note",
+      tags: ["prod", "aws"]
+    });
+    expect(second.details.linkedTo).toBe(first.handle);
+
+    const state = await fetchJson("api/state");
+    const byHandle = new Map(state.handles.map((handle: { handle: string }) => [handle.handle, handle]));
+    expect(byHandle.get(plain.handle)).not.toHaveProperty("details");
+    expect((byHandle.get(first.handle) as { details: unknown }).details).toEqual(first.details);
+    expect(JSON.stringify(state)).not.toContain("console-template-secret-value");
+
+    for (const details of [
+      { fields: [{ label: "Region", kind: "secret", value: "x" }] },
+      { fields: [{ label: "", kind: "text", value: "x" }] },
+      { fields: [{ label: "Region", kind: "text", value: "x", env: "1BAD" }] },
+      { expiresAt: "next week" },
+      { tags: "prod" },
+      "not-an-object"
+    ]) {
+      const response = await fetch(consoleUrl("api/secrets"), {
+        method: "POST",
+        headers: authHeaders(),
+        body: JSON.stringify({ name: "bad-details", type: "api-token", value: "console-bad-details-value-1234567890", details })
+      });
+      expect(response.status, JSON.stringify(details)).toBe(400);
+    }
+    const after = await fetchJson("api/state");
+    expect(after.handles.some((handle: { name: string }) => handle.name === "bad-details")).toBe(false);
+  });
+
+  it("requires a single 1Password item for console linking", async () => {
+    running = await startConsoleServer({ port: 0 });
+    for (const route of ["api/onepassword/preview", "api/onepassword/import"]) {
+      const response = await fetch(consoleUrl(route), {
+        method: "POST",
+        headers: authHeaders(),
+        body: JSON.stringify({ vault: "Dev", item: "   " })
+      });
+      expect(response.status).toBe(400);
+      expect((await response.json()).error).toBe("item is required.");
+    }
+  });
+
   it("deletes a credential through the HTTP console API", async () => {
     running = await startConsoleServer({ port: 0 });
 

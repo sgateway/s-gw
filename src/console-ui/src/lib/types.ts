@@ -91,6 +91,18 @@ export interface HandleSummary {
   source?: string;
   fingerprint: string;
   policy: SecretPolicy;
+  details?: HandleDetails;
+}
+
+// Non-secret metadata saved by the Add credential templates. Agents can read it.
+export interface HandleDetails {
+  item?: string;
+  field?: string;
+  linkedTo?: string;
+  fields?: Array<{ label: string; kind: string; value: string; env?: string }>;
+  expiresAt?: string;
+  notes?: string;
+  tags?: string[];
 }
 
 export interface ProviderSummary {

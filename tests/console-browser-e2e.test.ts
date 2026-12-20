@@ -78,7 +78,8 @@ describeBrowser("React local console (real headless Chrome)", () => {
       const commandField = 'input[placeholder^="Allowed command,"]';
       const valueField = 'textarea[placeholder="Credential value"]';
       const create = "[data-add-credential-create]";
-      const discard = '[data-slot=dialog-footer] button:not([data-add-credential-create])';
+      const discard = "[data-add-credential-discard]";
+      const back = "[data-add-credential-back]";
       const close = "[data-slot=dialog-close]";
       const errorMessage = "Synthetic Create failure";
       const name = "Synthetic test credential";
@@ -106,7 +107,7 @@ describeBrowser("React local console (real headless Chrome)", () => {
       await client.eval(`document.querySelector(${JSON.stringify(trigger)}).focus()`);
       await pressCredentialKey(client, "Enter", 13);
       await waitFor(() => client.eval<boolean>(`Boolean(document.querySelector('${dialog}'))`), "keyboard opens Add credential");
-      await waitFor(() => focusIs(`${dialog} ${nameField}`), "initial name focus");
+      await openSingleValueForm(client, `${dialog} ${nameField}`);
       expect(await client.eval<boolean>(`document.querySelector('${dialog} ${create}').disabled`)).toBe(true);
       await insert(name);
       expect(await client.eval<boolean>(`document.querySelector('${dialog} ${create}').disabled`)).toBe(true);
@@ -157,6 +158,7 @@ describeBrowser("React local console (real headless Chrome)", () => {
       await tabTo(create);
       expect(await centerIsHittable(`${dialog} ${create}`)).toBe(true);
       await tabTo(discard);
+      await tabTo(back);
       await tabTo(close);
       expect(await centerIsHittable(`${dialog} ${close}`)).toBe(true);
       await pressCredentialKey(client, "Tab", 9);
@@ -167,7 +169,8 @@ describeBrowser("React local console (real headless Chrome)", () => {
           const { left, top } = (${scroller}).getBoundingClientRect();
           return { x: left + 8, y: top + 12 };
         })()`);
-        await client.send("Input.dispatchMouseEvent", { type: "mouseWheel", ...rect, deltaX: 0, deltaY: 600 });
+        // the footer also holds Back, so Create sits lower than one 600 px wheel step at this height
+        await client.send("Input.dispatchMouseEvent", { type: "mouseWheel", ...rect, deltaX: 0, deltaY: 1200 });
         await waitFor(() => client.eval<boolean>(`(${scroller}).scrollTop > 0`), "wheel scrolls dialog");
         expect(await centerIsHittable(`${dialog} ${create}`)).toBe(true);
       }
@@ -247,7 +250,7 @@ describeBrowser("React local console (real headless Chrome)", () => {
           const { left, top } = (${scroller}).getBoundingClientRect();
           return { x: left + 8, y: top + 12 };
         })()`);
-        await client.send("Input.dispatchMouseEvent", { type: "mouseWheel", ...wheelTarget, deltaX: 0, deltaY: 600 });
+        await client.send("Input.dispatchMouseEvent", { type: "mouseWheel", ...wheelTarget, deltaX: 0, deltaY: 1200 });
         await waitFor(() => centerIsHittable(`${dialog} ${create}`), "pointer can reach Create after scrolling");
       }
       await clickElement(client, `${dialog} ${create}`);
@@ -591,7 +594,7 @@ describeBrowser("React local console (real headless Chrome)", () => {
       const client = await launchAddCredentialChrome();
       const fixture = await mockAddCredentialConsole(client, nativeShell, height);
       const form = credentialFixtureControls(client, nativeShell);
-      const discard = `${form.dialog} [data-slot=dialog-footer] button:not([data-add-credential-create])`;
+      const discard = `${form.dialog} [data-add-credential-discard]`;
       const warningAssociated = () => client.eval<boolean>(`(() => {
         const submit = document.querySelector(${JSON.stringify(form.create)});
         const warning = document.getElementById(submit?.getAttribute('aria-describedby'));
@@ -747,7 +750,7 @@ describeBrowser("React local console (real headless Chrome)", () => {
       const client = await launchAddCredentialChrome();
       const fixture = await mockAddCredentialConsole(client, nativeShell, 200);
       const form = credentialFixtureControls(client, nativeShell);
-      const discard = `${form.dialog} [data-slot=dialog-footer] button:not([data-add-credential-create])`;
+      const discard = `${form.dialog} [data-add-credential-discard]`;
       await form.open();
       await form.enter(form.name, "example handle");
       await form.enter(form.value, "example value");
@@ -3729,6 +3732,103 @@ describeBrowser("React local console (real headless Chrome)", () => {
     expect(await cdp.eval<string>("document.querySelector('[data-credential-sort=\"name\"]').closest('th').getAttribute('aria-sort')")).toBe("descending");
   }, 45_000);
 
+  it("pastes an AWS-shaped key, adds a custom Secret field, saves linked handles and lists them", async () => {
+    process.env.SGW_MASTER_PASSPHRASE = "browser react passphrase";
+    running = await startConsoleServer({ port: 0 });
+    // assembled at runtime so the source holds nothing that looks like a key
+    const fakeKeyId = ["AK", "IA", "SYNTHETIC", "0".repeat(7)].join("");
+    const fakeSecret = ["synthetic", "-secret-", "x".repeat(24)].join("");
+    const fakeSession = ["synthetic", "-session-", "y".repeat(16)].join("");
+    const dialog = "[data-slot=dialog-content]";
+    const launched = await launchChrome("about:blank");
+    cdp = launched.cdp;
+    const client = cdp;
+    const bodies: Array<Record<string, any>> = [];
+    await client.send("Fetch.enable", { patterns: [{ urlPattern: "*/api/secrets", requestStage: "Request" }] });
+    client.on((message) => {
+      if (message.method !== "Fetch.requestPaused") return;
+      const { requestId, request } = message.params as { requestId: string; request: { method: string; postData?: string } };
+      if (request.method !== "POST") {
+        void client.send("Fetch.continueRequest", { requestId });
+        return;
+      }
+      const body = JSON.parse(request.postData ?? "{}");
+      bodies.push(body);
+      // the test daemon has no OS credential store, so keep these handles in the local store
+      const postData = Buffer.from(JSON.stringify({ ...body, backend: "local" })).toString("base64");
+      void client.send("Fetch.continueRequest", { requestId, postData });
+    });
+    await client.send("Page.navigate", { url: new URL("credentials", running.url).toString() });
+
+    const trigger = ".sgw-topbar [data-slot=dialog-trigger]";
+    await waitFor(() => client.eval<boolean>(`Boolean(document.querySelector(${JSON.stringify(trigger)}))`), "Add credential trigger");
+    await clickElement(client, trigger);
+    await waitFor(() => client.eval<boolean>(`document.activeElement === document.querySelector('${dialog} [data-add-credential-paste]')`), "paste target focused");
+    await client.eval(`(() => {
+      const data = new DataTransfer();
+      data.setData("text/plain", ${JSON.stringify(fakeKeyId)});
+      document.querySelector('${dialog} [data-add-credential-paste]').dispatchEvent(new ClipboardEvent("paste", { clipboardData: data, bubbles: true, cancelable: true }));
+    })()`);
+    await waitFor(() => client.eval<boolean>(`Boolean(document.querySelector('${dialog} [data-add-credential-step=template]'))`), "template step");
+    expect(await client.eval<string>(`document.querySelector('${dialog} [role=status]')?.textContent || ''`)).toContain("Detected AWS access key");
+    expect(await client.eval<string>(`document.querySelector('${dialog} [data-focus-target=title]').value`)).toBe("AWS access key");
+    expect(await client.eval<string[]>(`[...document.querySelectorAll('${dialog} [data-field-env]')].map((input) => input.value)`))
+      .toEqual(["AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_REGION"]);
+    // the pasted value only lives in its input, never in visible text
+    expect(await client.eval<boolean>(`document.body.innerText.includes(${JSON.stringify(fakeKeyId)})`)).toBe(false);
+    expect(await client.eval<boolean>(`document.querySelector('${dialog} [data-add-credential-save]').disabled`)).toBe(true);
+
+    const focusLabelled = (label: string) => client.eval(`(() => {
+      const target = [...document.querySelectorAll('${dialog} label')].find((node) => node.textContent.trim() === ${JSON.stringify(label)});
+      const input = document.getElementById(target.htmlFor);
+      input.focus();
+      input.select?.();
+    })()`);
+    await focusLabelled("Secret access key");
+    await client.send("Input.insertText", { text: fakeSecret });
+
+    await clickElement(client, `${dialog} [data-add-field=secret]`);
+    await waitFor(() => client.eval<boolean>(`document.querySelectorAll('${dialog} [data-add-credential-field]').length === 4
+      && document.activeElement === [...document.querySelectorAll('${dialog} [data-field-value]')].at(-1)`), "new Secret field focused");
+    await client.send("Input.insertText", { text: fakeSession });
+    await client.eval(`(() => { const input = [...document.querySelectorAll('${dialog} [data-field-label]')].at(-1); input.focus(); input.select(); })()`);
+    await client.send("Input.insertText", { text: "Session token" });
+    await client.eval(`[...document.querySelectorAll('${dialog} [data-field-env]')].at(-1).focus()`);
+    await client.send("Input.insertText", { text: "AWS_SESSION_TOKEN" });
+    expect(await client.eval<string>(`[...document.querySelectorAll('${dialog} [data-field-value]')].at(-1).type`)).toBe("password");
+
+    await waitFor(() => client.eval<boolean>(`!document.querySelector('${dialog} [data-add-credential-save]').disabled`), "Save enabled");
+    await clickElement(client, `${dialog} [data-add-credential-save]`);
+    await waitFor(() => client.eval<boolean>(`Boolean(document.querySelector('${dialog} [data-add-credential-step=saved]'))`), "saved step");
+
+    expect(bodies.map((body) => [body.name, body.type, body.injectEnv, body.allowedCommands])).toEqual([
+      ["AWS access key Access key ID", "access-key", "AWS_ACCESS_KEY_ID", ["aws"]],
+      ["AWS access key Secret access key", "access-key", "AWS_SECRET_ACCESS_KEY", ["aws"]],
+      ["AWS access key Session token", "api-token", "AWS_SESSION_TOKEN", ["aws"]]
+    ]);
+    const saved = await client.eval<string[]>(`[...document.querySelectorAll('${dialog} [data-saved-handle]')].map((node) => node.textContent.trim())`);
+    expect(saved).toHaveLength(3);
+    expect(bodies[0]!.details).toEqual({ item: "AWS access key", field: "Access key ID" });
+    expect(bodies[1]!.details).toEqual({ item: "AWS access key", field: "Secret access key", linkedTo: saved[0] });
+    expect(bodies[2]!.details).toEqual({ item: "AWS access key", field: "Session token", linkedTo: saved[0] });
+    const savedText = await client.eval<string>("document.body.innerText");
+    for (const value of [fakeKeyId, fakeSecret, fakeSession]) expect(savedText.includes(value)).toBe(false);
+    expect(await client.eval<string>(`document.querySelector('${dialog} [data-add-credential-hint]').textContent`))
+      .toBe('Use the s-gw handle "AWS access key" to run aws commands.');
+
+    await clickElement(client, `${dialog} [data-add-credential-rule]`);
+    await waitFor(() => client.eval<boolean>(`[...document.querySelectorAll('${dialog} input')].some((input) => input.value === "AWS access key approval")`), "prefilled policy form");
+    await key(client, "Escape");
+    await waitFor(() => client.eval<boolean>(`!document.querySelector('${dialog}')`), "policy form closed");
+
+    await waitFor(async () => {
+      const names = await credentialNames(client);
+      return ["AWS access key Access key ID", "AWS access key Secret access key", "AWS access key Session token"].every((name) => names.includes(name));
+    }, "new handles listed on the Credentials page");
+    const state = await api<{ handles: Array<{ handle: string; details?: { linkedTo?: string } }> }>("api/state");
+    expect(state.handles.filter((handle) => handle.details?.linkedTo === saved[0]).map((handle) => handle.handle).sort()).toEqual([saved[1], saved[2]].sort());
+  }, 60_000);
+
   it("uses one policy status control and toggles its state", async () => {
     process.env.SGW_MASTER_PASSPHRASE = "browser react passphrase";
     running = await startConsoleServer({ port: 0 });
@@ -4013,6 +4113,18 @@ async function launchChromeOnce(url: string, browserOptions: boolean | string[])
   return { cdp: client, approvePostCount: () => approvePosts };
 }
 
+// The dialog opens on the template picker; the classic single-value form is one keypress away
+// and stays selected for later opens of the same draft.
+async function openSingleValueForm(client: Cdp, nameSelector: string): Promise<void> {
+  const classic = "[data-slot=dialog-content] [data-add-credential-classic]";
+  await waitFor(() => client.eval<boolean>(`document.activeElement === document.querySelector(${JSON.stringify(nameSelector)})
+    || document.activeElement === document.querySelector("[data-slot=dialog-content] [data-add-credential-paste]")`), "Add credential opens with focus");
+  if (await client.eval<boolean>(`document.activeElement === document.querySelector(${JSON.stringify(nameSelector)})`)) return;
+  await client.eval(`document.querySelector(${JSON.stringify(classic)}).focus()`);
+  await pressCredentialKey(client, "Enter", 13);
+  await waitFor(() => client.eval<boolean>(`document.activeElement === document.querySelector(${JSON.stringify(nameSelector)})`), "focus Name in the single-value form");
+}
+
 async function pressCredentialKey(client: Cdp, key: string, windowsVirtualKeyCode: number): Promise<void> {
   const event = { key, code: key, windowsVirtualKeyCode };
   await client.send("Input.dispatchKeyEvent", key === "Enter"
@@ -4049,7 +4161,7 @@ function credentialFixtureControls(client: Cdp, nativeShell: boolean) {
       await waitFor(() => client.eval<boolean>(`Boolean(document.querySelector('${trigger}'))`), "Add credential trigger");
       await client.eval(`document.querySelector('${trigger}').focus()`);
       await pressCredentialKey(client, "Enter", 13);
-      await waitFor(() => focused(name), "focus Name after Add credential");
+      await openSingleValueForm(client, name);
     },
     async enter(selector: string, text: string) {
       await client.eval(`(() => {
