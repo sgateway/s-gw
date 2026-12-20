@@ -4,6 +4,7 @@ import { chmodSync, closeSync, constants, fstatSync, openSync, readFileSync, sym
 import { chmod, mkdir, mkdtemp, open, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 import { buildEnvCommandAction } from "../src/gateway.js";
 import { executeReusablePermit } from "../src/executor.js";
@@ -125,6 +126,28 @@ describe("helper SHA-256 pin: staging", () => {
     try { expect(fstatSync(fd).mode & 0o022).toBe(0); } finally { closeSync(fd); }
   });
 
+  posixIt("refuses a helper replaced by a FIFO after approval in bounded time, in hashing and in staging", async () => {
+    const { dir, helper } = await workspace();
+    const home = path.join(dir, "stage-home");
+    await mkdir(home, { mode: 0o700 });
+    const digest = sha(script("v1"));
+    stagePinnedHelper(home, helper, digest); // approved and cached while still a regular file
+    unlinkSync(helper);
+    execFileSync("mkfifo", [helper]);
+    // Run in a child with a hard timeout: an open that blocks on the FIFO would hit it and fail the test instead of hanging the suite.
+    const probe = path.join(dir, "probe.mts");
+    const module = pathToFileURL(path.join(repoRoot, "src", "helper-pin.ts")).href;
+    await writeFile(probe, `import { sha256OfHelper, stagePinnedHelper } from ${JSON.stringify(module)};
+const [mode, home, helper, digest] = process.argv.slice(2);
+try { if (mode === "hash") sha256OfHelper(helper); else stagePinnedHelper(home, helper, digest); console.log("NO_ERROR"); }
+catch (error) { console.log("REFUSED:" + (error as Error).message); }
+`);
+    const run = (mode: string) => execFileSync(process.execPath, [tsxCli, probe, mode, home, helper, digest],
+      { encoding: "utf8", timeout: 20_000, killSignal: "SIGKILL" }).trim();
+    expect(run("hash")).toMatch(/^REFUSED:.*regular file/);
+    expect(run("stage")).toMatch(/^REFUSED:.*regular file/);
+  }, 60_000);
+
   posixIt("refuses symlinked, oversized and malformed inputs and fails closed on Windows", async () => {
     const { dir, helper } = await workspace();
     const home = path.join(dir, "stage-home");
@@ -154,14 +177,18 @@ describe("helper SHA-256 pin: platform-neutral rules", () => {
   });
 
   // On Windows the pin stays refused and unpinned requests behave as before, using the real node.exe as a native executable.
-  it.runIf(process.platform === "win32")("refuses a pin and leaves an unpinned request unchanged on Windows", async () => {
+  it.runIf(process.platform === "win32")("runs an unpinned request unchanged and refuses a pin with the unsupported-pin error on Windows", async () => {
     const { cli, fails } = await workspace();
     const node = process.execPath;
     const handle = JSON.parse(cli(["secret", "add", "--name", "win node", "--type", "api-token", "--value-stdin", "--inject-env", "HELPER_VALUE", "--allow-command", node],
       "win-synthetic-secret-value-123456")).handle as string;
-    const base = ["request", "env-command", handle, "--command", node, "--inject-env", "HELPER_VALUE", "--arg", "-v", "--reason", "synthetic"];
-    expect(JSON.parse(cli(base)).action.commandSha256).toBeUndefined();
-    expect(fails([...base, "--command-sha256", sha("x")])).not.toBe("");
+    const base = ["request", "env-command", handle, "--command", node, "--inject-env", "HELPER_VALUE",
+      "--arg", "-e", "--arg", "process.stdout.write('win-ok')", "--reason", "synthetic"];
+    const unpinned = JSON.parse(cli(base));
+    expect(unpinned.action.commandSha256).toBeUndefined();
+    cli(["approve", unpinned.id]);
+    expect(JSON.parse(cli(["execute", unpinned.id])).stdout).toContain("win-ok");
+    expect(fails([...base, "--command-sha256", sha("x")])).toContain("Helper SHA-256 pinning is not supported on Windows yet");
   });
 });
 

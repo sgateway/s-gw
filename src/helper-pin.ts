@@ -36,8 +36,10 @@ export function assertPinnedHelperSupported(platform: NodeJS.Platform = process.
 }
 
 // Reads the file through one descriptor so the size check, the bytes and the digest all describe the same file.
+// O_NOFOLLOW refuses a final symlink and O_NONBLOCK keeps a FIFO swapped in at the path from hanging the open
+// (the fstat below then refuses it); both are 0 where the platform lacks them, and pinning is refused on Windows anyway.
 export function readHelperBytes(file: string): { bytes: Buffer; sha256: string } {
-  const fd = openSync(file, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+  const fd = openSync(file, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
   try {
     const stat = fstatSync(fd);
     if (!stat.isFile()) {
