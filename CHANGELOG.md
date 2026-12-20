@@ -11,6 +11,7 @@ Notable changes to s-gw are documented here. The project follows [Semantic Versi
 
 ### Added
 
+- The console has a Credential Usage page (also in the macOS app) that shows, for each credential, when it was last used, how many recorded uses it has, and which agents and commands used it. It lists never used and idle handles first, with an adjustable idle cutoff (30 days by default). When a credential is older than the retained request and audit history, it reads "No use recorded since <date>" instead of "Never used". Rows open the existing credential details, where edit and delete already live; there is no bulk delete.
 - `s-gw onepassword import --item <title or id>` imports one item instead of the whole vault, and dry runs mark each candidate `new` or `existing`.
 
 ### Fixed

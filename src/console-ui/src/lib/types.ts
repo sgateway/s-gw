@@ -44,6 +44,8 @@ export interface ConsoleState {
   approvalGrants: ApprovalGrantRecord[];
   approvalPolicyRules: ApprovalPolicyRuleRecord[];
   usageFlow: UsageFlow;
+  // Older daemons and sample data do not send this.
+  credentialUsage?: CredentialUsageReport;
   credentials: ProviderSummary[];
   requests: RequestRecord[];
   pendingRequests: RequestRecord[];
@@ -329,4 +331,29 @@ declare global {
     SGW_CONSOLE_TOKEN?: string;
     SGW_CONSOLE_LIVE?: boolean;
   }
+}
+
+export interface UsageTally {
+  name: string;
+  count: number;
+}
+
+export interface CredentialUsageRecord {
+  handle: string;
+  useCount: number;
+  lastUsedAt: string | null;
+  firstUsedAt: string | null;
+  requestCount: number;
+  lastRequestedAt: string | null;
+  agents: UsageTally[];
+  commands: UsageTally[];
+  recordedSince: string | null;
+  historyCoversLifetime: boolean;
+}
+
+export interface CredentialUsageReport {
+  generatedAt: string;
+  historyStartsAt: string | null;
+  recordedUses: number;
+  credentials: CredentialUsageRecord[];
 }

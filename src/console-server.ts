@@ -15,6 +15,7 @@ import {
 } from "./agent-install.js";
 import { executeApprovedRequest } from "./executor.js";
 import { requestAgentName } from "./agent-context.js";
+import { buildCredentialUsage } from "./credential-usage.js";
 import {
   addLocalSecret,
   buildEnvCommandAction,
@@ -465,6 +466,7 @@ async function buildState(store: SecretStore, update: UpdateCheckResult | null, 
   const unlock = unlockStatus();
   const readiness = readinessForUnlock(unlock.activeSource !== "none");
   const usageFlow = buildUsageFlow(requests, handles);
+  const credentialUsage = buildCredentialUsage(handles, requests, audit);
   const mcp = consoleMcpSnippet(agentOptions);
 
   return {
@@ -489,6 +491,7 @@ async function buildState(store: SecretStore, update: UpdateCheckResult | null, 
     approvalGrants,
     approvalPolicyRules,
     usageFlow,
+    credentialUsage,
     credentials: groupHandles(handles),
     requests: sortRequests(requests),
     pendingRequests: sortRequests(pending),

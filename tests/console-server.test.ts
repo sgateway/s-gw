@@ -757,6 +757,51 @@ describe("local console server", () => {
     expect(JSON.stringify(state.usageFlow)).not.toContain("usage-flow-secret-value");
   });
 
+  it("reports per-credential usage and unused handles in the console state", async () => {
+    running = await startConsoleServer({ port: 0 });
+
+    const used = await fetchJson("api/secrets", {
+      method: "POST",
+      body: {
+        name: "usage-used-token",
+        type: "api-token",
+        value: "usage-used-secret-value-1234567890",
+        injectEnv: "SGW_USAGE_USED_TOKEN",
+        allowedCommands: [process.execPath]
+      }
+    });
+    const idle = await fetchJson("api/secrets", {
+      method: "POST",
+      body: { name: "usage-idle-token", type: "api-token", value: "usage-idle-secret-value-1234567890" }
+    });
+    const request = await fetchJson("api/requests", {
+      method: "POST",
+      body: {
+        handle: used.handle,
+        command: process.execPath,
+        args: ["-e", "process.exit(0)"],
+        injectEnv: "SGW_USAGE_USED_TOKEN",
+        reason: "Usage report",
+        agentName: "Codex"
+      }
+    });
+    await fetchJson(`api/requests/${request.id}/approve`, { method: "POST", body: {} });
+    await fetchJson(`api/requests/${request.id}/execute`, { method: "POST", body: {} });
+
+    const state = await fetchJson("api/state");
+    const byHandle = new Map(state.credentialUsage.credentials.map((row: { handle: string }) => [row.handle, row]));
+    expect(state.credentialUsage.historyStartsAt).toEqual(expect.any(String));
+    expect(byHandle.get(used.handle)).toMatchObject({
+      useCount: 1,
+      lastUsedAt: expect.any(String),
+      agents: [{ name: "Codex", count: 1 }],
+      commands: [{ name: path.basename(process.execPath), count: 1 }],
+      historyCoversLifetime: true
+    });
+    expect(byHandle.get(idle.handle)).toMatchObject({ useCount: 0, lastUsedAt: null, historyCoversLifetime: true });
+    expect(JSON.stringify(state.credentialUsage)).not.toContain("secret-value");
+  });
+
   it("shows real SSH destinations without treating shell text as a host", async () => {
     running = await startConsoleServer({ port: 0 });
     const toolDir = path.join(tmpHome, "usage-flow-tools");
