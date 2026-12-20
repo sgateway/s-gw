@@ -2569,6 +2569,25 @@ describeBrowser("React local console (real headless Chrome)", () => {
       () => cdp!.eval<boolean>('Boolean(document.querySelector(\'[data-agent-mcp="codex"]\'))'),
       "Codex MCP action"
     );
+    // found on this Mac but not set up: plain chip, Connect action, nothing counted yet
+    const before = await cdp.eval<{ status: string; chip: string; action: string; summary: string; badge: string | null; quiet: string[] }>(`(() => {
+      const card = document.querySelector('[data-agent-card="codex"]');
+      return {
+        status: card.dataset.agentStatus,
+        chip: card.querySelector('[data-agent-chip]')?.textContent ?? '',
+        action: card.querySelector('[data-agent-mcp]').textContent,
+        summary: document.querySelector('[data-agent-summary]').textContent,
+        badge: document.querySelector('[data-nav-count="agents"]')?.textContent ?? null,
+        quiet: Array.from(document.querySelectorAll('[data-agent-group="not-found"] [data-agent-card]')).map((el) => el.dataset.agentStatus)
+      };
+    })()`);
+    expect(before.status).toBe("not-connected");
+    expect(before.chip).toBe("Not connected");
+    expect(before.action).toBe("Connect");
+    expect(before.summary).toBe("No agents connected yet");
+    expect(before.badge).toBeNull();
+    expect(before.quiet.length).toBeGreaterThan(0);
+    expect(new Set(before.quiet)).toEqual(new Set(["not-found"]));
     const actionPoint = await cdp.eval<{ x: number; y: number }>(`(() => {
       const rect = document.querySelector('[data-agent-mcp="codex"]').getBoundingClientRect();
       return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
@@ -2599,6 +2618,25 @@ describeBrowser("React local console (real headless Chrome)", () => {
       () => cdp!.eval<boolean>('!document.querySelector(\'[data-agent-detail="codex"]\')'),
       "Codex sheet closes after install"
     );
+    await waitFor(
+      () => cdp!.eval<boolean>(`document.querySelector('[data-agent-card="codex"]')?.dataset.agentStatus === 'connected'`),
+      "Codex card shows Connected"
+    );
+    const after = await cdp.eval<{ chip: string; action: string; summary: string; badge: string | null; connectedCards: number }>(`(() => {
+      const card = document.querySelector('[data-agent-card="codex"]');
+      return {
+        chip: card.querySelector('[data-agent-chip]').textContent,
+        action: card.querySelector('[data-agent-mcp]').textContent,
+        summary: document.querySelector('[data-agent-summary]').textContent,
+        badge: document.querySelector('[data-nav-count="agents"]')?.textContent ?? null,
+        connectedCards: document.querySelectorAll('[data-agent-status="connected"], [data-agent-status="update"]').length
+      };
+    })()`);
+    expect(after.chip).toBe("Connected");
+    expect(after.action).toBe("Manage");
+    expect(after.connectedCards).toBe(1);
+    expect(after.summary).toBe("1 connected");
+    expect(after.badge).toBe("1");
     await cdp.send("Input.dispatchMouseEvent", { type: "mousePressed", x: actionPoint.x, y: actionPoint.y, button: "left", clickCount: 1 });
     await cdp.send("Input.dispatchMouseEvent", { type: "mouseReleased", x: actionPoint.x, y: actionPoint.y, button: "left", clickCount: 1 });
     await waitFor(
