@@ -1324,9 +1324,24 @@ describeBrowser("React local console (real headless Chrome)", () => {
       const y = Math.round(rect.top + rect.height / 2);
       return node.contains(document.elementFromPoint(x, y)) ? { x, y } : null;
     })()`);
-    // A loaded CI runner can drop an emulated tap or land it while the target still moves,
-    // so tap only a steady target and retry while the expected effect has not shown up yet.
+    // A swipe keeps flinging after its touchend. The sheet is clamped at its end by then, so the
+    // target already reads as steady while the gesture is still live, and a tap in that window can
+    // be eaten as the fling stop. scrollend is the real "gesture over" signal, so wait for it.
+    if (input === "touch") await client.eval(`(() => {
+      const touch = window.__phoneTouch = { scrolling: false, tap: null };
+      document.addEventListener("scroll", () => { touch.scrolling = true; }, true);
+      document.addEventListener("scrollend", () => { touch.scrolling = false; }, true);
+      document.addEventListener("touchend", () => { if (touch.tap) touch.tap.touchends++; }, true);
+      document.addEventListener("click", (event) => {
+        const tap = touch.tap;
+        if (!tap) return;
+        const node = event.target instanceof Element ? event.target : null;
+        if (node?.closest(tap.selector)) tap.clicks++;
+        else tap.missed.push(node ? node.tagName + " " + (node.textContent || "").trim().slice(0, 40) : String(event.target));
+      }, true);
+    })()`);
     const steadyPoint = async (selector: string) => {
+      await waitFor(() => client.eval<boolean>("!window.__phoneTouch.scrolling"), `scrolling to end before tapping ${selector}`);
       let point: { x: number; y: number } | null = null;
       await waitFor(async () => {
         const prev = point;
@@ -1335,14 +1350,25 @@ describeBrowser("React local console (real headless Chrome)", () => {
       }, `steady tap target ${selector}`);
       return point as unknown as { x: number; y: number };
     };
+    type TapRecord = { touchends: number; clicks: number; missed: string[] };
+    const tapRecord = () => client.eval<TapRecord>("window.__phoneTouch.tap");
+    // Footer targets like Allow for are toggles, so tap again only when the page saw no click at
+    // all; once the target got its click, wait for the effect instead of undoing it.
     const tap = async (selector: string, done: () => Promise<boolean>) => {
+      await client.eval(`window.__phoneTouch.tap = { selector: ${JSON.stringify(selector)}, touchends: 0, clicks: 0, missed: [] }`);
       for (let attempt = 0; attempt < 3; attempt++) {
         const point = await steadyPoint(selector);
+        if ((await tapRecord()).clicks) break;
         await client.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [point] });
         await client.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
-        const worked = await waitFor(done, `touch effect for ${selector}`, 3000).then(() => true, () => false);
-        if (worked || !(await hitPoint(selector))) return;
+        const clicked = await waitFor(async () => (await tapRecord()).clicks > 0, `click from tapping ${selector}`, 3000).then(() => true, () => false);
+        if (clicked) break;
+        const record = await tapRecord();
+        if (record.missed.length) throw new Error(`tap on ${selector} clicked something else: ${JSON.stringify(record)}`);
       }
+      const record = await tapRecord();
+      if (record.clicks !== 1) throw new Error(`expected one click from tapping ${selector}: ${JSON.stringify(record)}`);
+      await waitFor(done, `touch effect for ${selector}`);
     };
     const open = async (review: string, id: string) => {
       await client.eval(`document.querySelector(${JSON.stringify(review)}).scrollIntoView({ block: 'center' })`);
