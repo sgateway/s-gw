@@ -1,3 +1,4 @@
+import { stagePinnedHelper } from "./helper-pin.js";
 import { runOwnedHttpRequest, type OwnedHttpOptions } from "./http-executor.js";
 import { createHash } from "node:crypto";
 import { accessSync, constants, existsSync, readFileSync } from "node:fs";
@@ -6,6 +7,7 @@ import { fileURLToPath } from "node:url";
 import { verifyPinnedCommand } from "./command-path.js";
 import {
   assertActionAllowed,
+  assertHandlePinsHonored,
   type ExecutionLaunch,
   type ReusableExecutionPermit,
   type SecretStore
@@ -57,7 +59,7 @@ export async function executeReusablePermit(
   try {
     return await store.launchReusableExecution(permit, (request) => {
       const launch = launchReusableEnvCommand(
-        request,
+        withArgs(request, prepared.args),
         prepared.command,
         prepared.secretRecord,
         prepared.secretValue,
@@ -74,7 +76,7 @@ export async function executeReusablePermit(
 
     return store.launchReusableExecution(permit, (request) => {
       return startTypeScriptEnvCommand(
-        request,
+        withArgs(request, prepared.args),
         prepared.command,
         prepared.secretRecord,
         prepared.secretValue,
@@ -84,11 +86,33 @@ export async function executeReusablePermit(
   }
 }
 
-function commandForExecution(request: RequestRecord): string {
+interface StagedCommand {
+  command: string;
+  args: string[];
+}
+
+function commandForExecution(request: RequestRecord, home: string): StagedCommand {
   if (request.action.kind !== "env_command") {
     throw new Error("Pinned command validation only supports environment-command actions.");
   }
-  return verifyPinnedCommand(request.action.command, request.action.resolvedCommand);
+  const pinned = verifyPinnedCommand(request.action.command, request.action.resolvedCommand);
+  // Digest-pinned parts run from s-gw's private copy of the exact bytes that matched the approved
+  // digest, so replacing the approved path after this check cannot change what is spawned.
+  const command = request.action.commandSha256
+    ? stagePinnedHelper(home, pinned, request.action.commandSha256)
+    : pinned;
+  const args = [...request.action.args];
+  for (const pin of request.action.argPins || []) {
+    if (!pin.path || typeof args[pin.index] !== "string") {
+      throw new Error(`Pinned argument ${pin.index} is missing its approved file. Create a new request.`);
+    }
+    args[pin.index] = stagePinnedHelper(home, pin.path, pin.sha256);
+  }
+  return { command, args };
+}
+
+function withArgs(request: RequestRecord, args: string[]): RequestRecord {
+  return request.action.argPins?.length ? { ...request, action: { ...request.action, args } } : request;
 }
 
 async function executeRequest(
@@ -97,11 +121,13 @@ async function executeRequest(
   options: ExecutionOptions,
   executionOptions: { cacheOnePassword?: boolean } = {}
 ): Promise<ExecutionSummary> {
-  const command = request.action.kind === "env_command"
-    ? commandForExecution(request)
+  const staged = request.action.kind === "env_command"
+    ? commandForExecution(request, store.home)
     : undefined;
+  const command = staged?.command;
   const secretRecord = await store.getSecretRecord(request.handle);
   assertActionAllowed(secretRecord, request.action);
+  assertHandlePinsHonored(secretRecord, request.action);
   if (request.action.kind === "ssh_session") {
     assertSshCredentialSupported(secretRecord);
   }
@@ -116,23 +142,25 @@ async function executeRequest(
     return runOwnedSshSession(request, secretRecord, secretValue, store.home, options.operationsOnly || request.action.owned ? () => store.assertOwnedRequestAuthorized(request.id) : undefined);
   }
   const extraSecrets = await resolveExtraSecrets(store, request, executionOptions);
-  return runEnvCommand(request, command!, secretRecord, secretValue, extraSecrets, options);
+  return runEnvCommand(withArgs(request, staged!.args), command!, secretRecord, secretValue, extraSecrets, options);
 }
 
 interface PreparedEnvExecution {
   command: string;
+  args: string[];
   secretRecord: SecretRecord;
   secretValue: string;
   extraSecrets: ResolvedEnvSecret[];
 }
 
 async function prepareEnvExecution(store: SecretStore, request: RequestRecord): Promise<PreparedEnvExecution> {
-  const command = commandForExecution(request);
+  const { command, args } = commandForExecution(request, store.home);
   const secretRecord = await store.getSecretRecord(request.handle);
   assertActionAllowed(secretRecord, request.action);
+  assertHandlePinsHonored(secretRecord, request.action);
   const secretValue = await store.revealSecretForLocalUse(request.handle, request);
   const extraSecrets = await resolveExtraSecrets(store, request);
-  return { command, secretRecord, secretValue, extraSecrets };
+  return { command, args, secretRecord, secretValue, extraSecrets };
 }
 
 async function runEnvCommand(
@@ -553,6 +581,7 @@ async function resolveExtraSecrets(
       injectEnv: binding.injectEnv,
       env: []
     });
+    assertHandlePinsHonored(secret, request.action);
     out.push({
       handle: binding.handle,
       injectEnv: binding.injectEnv,
