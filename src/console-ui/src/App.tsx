@@ -167,6 +167,7 @@ import {
 } from "@/lib/layout";
 import { credentialBackendLabel, credentialProviderPresentation } from "@/lib/credential-presentation";
 import { addDemoData, DEMO_DATA_STORAGE_KEY } from "@/lib/demo-data";
+import { agentMissingParts, agentSetupTitle, agentStateCounts } from "@/lib/agent-status";
 import { findShadowingPolicyRule, policyAllowsAnyEnvCommand } from "../../policy-order";
 import {
   badgeCount,
@@ -790,8 +791,13 @@ function ConsoleSidebar({
     if (!state) return 0;
     if (id === "approvals") return !stale && isLiveConsole() ? state.pendingRequests.length : 0;
     if (id === "credentials") return state.metrics.localSecrets;
-    if (id === "agents") return state.metrics.activeAgents;
+    // count from the same card states the Agents page shows, so the badge always matches it
+    if (id === "agents") return agentStateCounts(state.agents).setUp;
     return 0;
+  };
+  const itemCountTitle = (id: ViewId) => {
+    if (!state || id !== "agents") return undefined;
+    return agentSetupTitle(agentStateCounts(state.agents));
   };
 
   return (
@@ -865,7 +871,7 @@ function ConsoleSidebar({
                         </span>
                       </SidebarMenuButton>
                       {count > 0 ? (
-                        <SidebarMenuBadge className="right-2 top-3 bg-sidebar-primary/16 text-sidebar-primary">
+                        <SidebarMenuBadge className="right-2 top-3 bg-sidebar-primary/16 text-sidebar-primary" aria-label={itemCountTitle(item.id)}>
                           {item.id === "approvals" ? "Live " : ""}{badgeCount(count)}
                         </SidebarMenuBadge>
                       ) : null}
@@ -2109,14 +2115,15 @@ function PolicyStatusControl({
 function AgentsView({ state, search, onDone }: { state: ConsoleState; search: string; onDone: () => Promise<void> }) {
   const [selectedAgent, setSelectedAgent] = React.useState<AgentSummary | null>(null);
   const rows = filterText(state.agents, search, (agent) => `${agent.name} ${agent.id} ${agent.status} ${agent.integration.state}`);
-  const connected = state.agents.filter((agent) => agent.integration.mcp.state === "installed" || agent.integration.mcp.state === "existing").length;
+  const counts = agentStateCounts(state.agents);
   const hookAware = state.agents.filter((agent) => agent.hooks.supported).length;
 
   return (
     <PageFrame title="Agents" description="Connect coding agents to s-gw, copy verified configuration, and inspect supported protection surfaces.">
       <div className="mb-4 flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
         <Badge variant="outline">{state.agents.length} profiles</Badge>
-        <Badge variant="outline">{connected} connected</Badge>
+        <Badge variant="outline" data-agent-count="installed">{counts.installed} installed</Badge>
+        <Badge variant="outline" data-agent-count="partial">{counts.partial} partial</Badge>
         <Badge variant="outline">{hookAware} hook-aware</Badge>
       </div>
       <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-3">
@@ -2135,6 +2142,11 @@ function AgentsView({ state, search, onDone }: { state: ConsoleState; search: st
               </CardDescription>
             </CardHeader>
             <CardContent className="mt-auto space-y-3">
+              {agent.integration.state === "partial" ? (
+                <p className="text-xs text-amber-700 dark:text-amber-300" data-agent-missing={agent.id}>
+                  Missing: {agentMissingParts(agent.integration).join(" ")}
+                </p>
+              ) : null}
               <div className="flex flex-wrap gap-1.5">
                 <Badge variant="secondary">MCP {agent.mcp.supported ? agent.mcp.format.toUpperCase() : "unavailable"}</Badge>
                 <Badge variant="secondary">Hooks {agent.hooks.supported ? agent.hooks.kind : "none"}</Badge>

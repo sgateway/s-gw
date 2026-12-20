@@ -480,7 +480,8 @@ async function buildState(store: SecretStore, update: UpdateCheckResult | null, 
     metrics: {
       localSecrets: handles.length,
       pendingApprovals: pending.length,
-      activeAgents: integrations.filter((item) => item.mcp.state === "installed" || item.mcp.state === "existing").length,
+      // same states the Agents cards show (Installed or Partial), not just "has an MCP entry"
+      activeAgents: integrations.filter((item) => item.state === "installed" || item.state === "partial").length,
       highRiskFindings: highRisk.length
     },
     handles,

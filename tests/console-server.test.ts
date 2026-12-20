@@ -1,4 +1,4 @@
-import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -168,6 +168,37 @@ describe("local console server", () => {
     const disconnected = await fetchJson("api/agents/codex/uninstall", { method: "POST", body: {} });
     expect(disconnected.result.changed).toBe(true);
     expect(readFileSync(configPath, "utf8")).not.toContain("mcp_servers.s-gw");
+  });
+
+  it("counts active agents from the same Installed and Partial states the cards show", async () => {
+    const binDir = path.join(tmpHome, "bin");
+    mkdirSync(binDir, { recursive: true });
+    const commandPath = path.join(binDir, process.platform === "win32" ? "codex.cmd" : "codex");
+    writeFileSync(commandPath, process.platform === "win32" ? "@exit /b 0\r\n" : "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+    if (process.platform !== "win32") chmodSync(commandPath, 0o755);
+    const mcpPath = path.join(binDir, process.platform === "win32" ? "s-gw-mcp.cmd" : "s-gw-mcp");
+    writeFileSync(mcpPath, process.platform === "win32" ? "@exit /b 0\r\n" : "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+    if (process.platform !== "win32") chmodSync(mcpPath, 0o755);
+
+    running = await startConsoleServer({ port: 0, agentHomeDir: tmpHome, agentPathEnv: binDir });
+    await fetchJson("api/agents/codex/install", { method: "POST", body: {} });
+    const skillPath = path.join(tmpHome, ".codex", "skills", "s-gw", "SKILL.md");
+
+    // skill gone, MCP still registered: the card says Partial and it still counts
+    rmSync(skillPath);
+    const partial = await fetchJson("api/state");
+    const partialCodex = partial.agents.find((agent: { id: string }) => agent.id === "codex").integration;
+    expect(partialCodex.state).toBe("partial");
+    expect(partialCodex.skill.state).toBe("missing");
+    expect(partial.metrics.activeAgents).toBe(1);
+
+    // user edited the skill: the card says Conflict, so it is not counted as set up
+    writeFileSync(skillPath, "edited by hand\n");
+    const conflict = await fetchJson("api/state");
+    const conflictCodex = conflict.agents.find((agent: { id: string }) => agent.id === "codex").integration;
+    expect(conflictCodex.state).toBe("conflict");
+    expect(conflictCodex.mcp.state).toBe("installed");
+    expect(conflict.metrics.activeAgents).toBe(0);
   });
 
   it("keeps the console available when agent ownership metadata is malformed", async () => {
