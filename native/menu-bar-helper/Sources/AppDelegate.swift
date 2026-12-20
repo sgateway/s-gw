@@ -387,6 +387,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
 
   private func openAppAction(_ route: HelperRoute) {
     guard let appURL, FileManager.default.fileExists(atPath: appURL.path) else {
+      if cachedStatus?.consolePairing == true {
+        openPairedConsole(path: "/\(route.rawValue)")
+        return
+      }
       NSWorkspace.shared.open(consoleURL(for: route))
       return
     }
@@ -418,7 +422,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
   }
 
   private func openConsoleAction() {
+    if cachedStatus?.consolePairing == true {
+      openPairedConsole(path: nil)
+      return
+    }
     NSWorkspace.shared.open(consoleURL)
+  }
+
+  // With console pairing on, the CLI asks the running console for a one-time launch link.
+  private func openPairedConsole(path: String?) {
+    let node = nodePath
+    let cli = cliPath
+    let root = repoRoot
+    var args = ["console", "open", "--console-url", consoleURL.absoluteString]
+    if let path {
+      args += ["--path", path]
+    }
+    let finalArgs = args
+    Task.detached {
+      _ = runSgwCli(node: node, cli: cli, repoRoot: root, args: finalArgs)
+    }
   }
 
   private func showTestNotificationAction() {

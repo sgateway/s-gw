@@ -205,7 +205,8 @@ describe("native desktop launch contract", () => {
     expect(openAction).toContain('hasFlag(flags, "browser")');
     expect(openAction).toContain("ensureBrowserConsole(port)");
     expect(openAction).toContain("waitForConsoleAuthority(consoleUrl)");
-    expect(openAction).toContain("openBrowser(consoleUrl)");
+    // The plain console URL unless opt-in console pairing is on.
+    expect(openAction).toContain("openBrowser(await browserLaunchUrl(port, consoleUrl))");
     expect(windowsAndLinuxLaunch).toContain("openDesktopApp({ port, consoleUrl })");
     expect(windowsAndLinuxLaunch).not.toMatch(/ensureBrowserConsole|openBrowser|openWindowsClient|web-console|windows-client/u);
   });
