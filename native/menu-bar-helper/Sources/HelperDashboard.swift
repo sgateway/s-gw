@@ -21,7 +21,7 @@ struct HelperMenuDashboard: View {
 
       ScrollView {
         VStack(alignment: .leading, spacing: 12) {
-          if !model.state.isReady || !unlockSourceKnown || model.state.statusCheckFailed {
+          if !model.state.daemonRunning || readiness.storeAlert != nil {
             readinessAlert
           }
           if let request = model.state.pending.first {
@@ -194,9 +194,10 @@ struct HelperMenuDashboard: View {
 
         HealthBadge(
           title: "Credential store",
-          ready: unlockSourceConfigured && !model.state.statusCheckFailed,
-          detail: unlockSourceDetail,
-          neutral: unlockSourceConfigured && !model.state.statusCheckFailed
+          ready: readiness.storeReady,
+          detail: readiness.storeDetail,
+          caption: readiness.storeCaption,
+          neutral: readiness.storeNeutral
         ) { actions.openApp(.settings) }
 
         HealthBadge(
@@ -281,10 +282,10 @@ struct HelperMenuDashboard: View {
             .font(.system(size: 11))
             .foregroundStyle(.secondary)
         }
-        if model.state.statusCheckFailed || !unlockSourceConfigured {
-          Text(unlockSourceDetail)
+        if let alert = readiness.storeAlert {
+          Text(alert.title)
             .font(.system(size: 12, weight: .semibold))
-          Text("Refresh status or open Settings to check the unlock source.")
+          Text(alert.detail)
             .font(.system(size: 11))
             .foregroundStyle(.secondary)
         }
@@ -374,43 +375,19 @@ struct HelperMenuDashboard: View {
     .background(color.opacity(0.09), in: RoundedRectangle(cornerRadius: 7))
   }
 
-  private var headerDetail: String {
-    if !model.state.daemonRunning { return "Local daemon offline" }
-    if model.state.statusCheckFailed || !unlockSourceConfigured { return unlockSourceDetail }
-    if !model.state.pending.isEmpty { return "Approval needs review" }
-    return "Store readiness unknown"
-  }
+  private var readiness: HelperReadinessSummary { model.state.readiness }
 
-  private var statusText: String {
-    if !model.state.daemonRunning { return "Offline" }
-    if model.state.statusCheckFailed || !unlockSourceConfigured { return "Unavailable" }
-    if !model.state.pending.isEmpty { return "Pending" }
-    return "Unverified"
-  }
+  private var headerDetail: String { readiness.headerDetail }
+
+  private var statusText: String { readiness.statusText }
 
   private var statusColor: Color {
-    if !model.state.daemonRunning { return HelperTheme.red }
-    if model.state.statusCheckFailed || !unlockSourceConfigured { return HelperTheme.orange }
-    if !model.state.pending.isEmpty { return HelperTheme.orange }
-    return Color.secondary
-  }
-
-  private var unlockSourceConfigured: Bool {
-    switch model.state.unlockSource {
-    case "env", "macos-keychain", "linux-secret-service", "windows-credential-manager": return true
-    default: return false
+    switch readiness.tone {
+    case .offline: return HelperTheme.red
+    case .attention: return HelperTheme.orange
+    case .ready: return HelperTheme.green
+    case .unknown: return Color.secondary
     }
-  }
-
-  private var unlockSourceKnown: Bool {
-    unlockSourceConfigured || model.state.unlockSource == "none"
-  }
-
-  private var unlockSourceDetail: String {
-    if model.state.statusCheckFailed { return "Status check failed" }
-    if model.state.unlockSource == "none" { return "No unlock source reported" }
-    if unlockSourceConfigured { return "Source reported; age unknown" }
-    return "Status unavailable"
   }
 
   private func activitySymbol(_ type: String) -> String {
@@ -481,6 +458,7 @@ private struct HealthBadge: View {
   let title: String
   let ready: Bool
   let detail: String
+  var caption: String? = nil
   var neutral = false
   let action: () -> Void
 
@@ -499,6 +477,12 @@ private struct HealthBadge: View {
           .font(.system(size: 10))
           .foregroundStyle(.secondary)
           .lineLimit(1)
+        if let caption {
+          Text(caption)
+            .font(.system(size: 10))
+            .foregroundStyle(.tertiary)
+            .lineLimit(1)
+        }
       }
       .frame(maxWidth: .infinity, alignment: .leading)
       .padding(7)
