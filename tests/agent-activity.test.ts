@@ -1,11 +1,13 @@
 import { afterEach, describe, expect, it } from "vitest";
 import {
+  activitySummary,
   bucketEdges,
   bucketIndex,
   buildAgentActivity,
   buildAgentMatcher,
   peakLabel,
   rangeSpec,
+  rowsThatFit,
   sparklinePoints,
   trendFor,
   trendLabel
@@ -240,6 +242,59 @@ describe("agent activity aggregation", () => {
   it("ignores records with an unreadable created time", () => {
     const report = buildAgentActivity([{ agentName: "Codex", createdAt: "not a date" }, req("Codex", daysAgo(1))], catalog, "7d", now);
     expect(report.rows[0].total).toBe(1);
+  });
+});
+
+describe("agent activity summary", () => {
+  const now = new Date(2026, 11, 19, 12);
+  const hoursAgo = (hours: number) => new Date(now.getTime() - hours * 3600_000);
+  const requests = [
+    req("Codex", hoursAgo(1)),
+    req("Codex", hoursAgo(30)),
+    req("Claude", hoursAgo(2)),
+    req("Cursor", hoursAgo(5)),
+    req("Claude Desktop", hoursAgo(50)),
+    req("Gemini", hoursAgo(9 * 24))
+  ];
+
+  it("counts active-now from the same flag as the Active chips", () => {
+    for (const range of ["24h", "7d", "14d", "30d"] as const) {
+      const report = buildAgentActivity(requests, catalog, range, now);
+      const chips = report.rows.filter((row) => row.active).length;
+      expect(report.activeNow).toBe(chips);
+    }
+    const report = buildAgentActivity(requests, catalog, "14d", now);
+    expect(report.rows.map((row) => row.active)).toEqual([true, true, true, false, false]);
+    expect(report.activeNow).toBe(3);
+  });
+
+  it("says how many agents had activity and how many are active now", () => {
+    expect(activitySummary(buildAgentActivity(requests, catalog, "14d", now))).toBe(
+      "5 agents with activity in 14 days · 3 active in the last 24 hours · 6 requests"
+    );
+    expect(activitySummary(buildAgentActivity(requests, catalog, "7d", now))).toBe(
+      "4 agents with activity in 7 days · 3 active in the last 24 hours · 5 requests"
+    );
+    expect(activitySummary(buildAgentActivity(requests, catalog, "30d", now))).toBe(
+      "5 agents with activity in 30 days · 3 active in the last 24 hours · 6 requests"
+    );
+    // every row is active in a 24 hour range, so the active part is left out
+    expect(activitySummary(buildAgentActivity(requests, catalog, "24h", now))).toBe(
+      "3 agents with activity in the last 24 hours · 3 requests"
+    );
+    expect(activitySummary(buildAgentActivity([req("Codex", hoursAgo(3))], catalog, "7d", now))).toBe(
+      "1 agent with activity in 7 days · 1 active in the last 24 hours · 1 request"
+    );
+    expect(activitySummary(buildAgentActivity([], catalog, "14d", now))).toBe("No agent requests in the last 14 days");
+  });
+});
+
+describe("rows that fit", () => {
+  it("counts only rows that fit whole and never returns zero for a non-empty list", () => {
+    expect(rowsThatFit(300, [60, 128, 196, 264, 332])).toBe(4);
+    expect(rowsThatFit(332, [60, 128, 196, 264, 332])).toBe(5);
+    expect(rowsThatFit(40, [60, 128])).toBe(1);
+    expect(rowsThatFit(100, [])).toBe(0);
   });
 });
 

@@ -1600,10 +1600,39 @@ html[data-native-shell="1"] [data-slot="sidebar"][data-state="collapsed"] [data-
 }
 
 .sgw-agent-activity-list {
+  position: relative;
   display: flex;
   flex-direction: column;
   gap: 0.45rem;
+  overflow: hidden;
+}
+
+.sgw-agent-activity-list.is-expanded {
   overflow-y: auto;
+}
+
+/* rows past the fold stay in layout (so they can be measured) but out of sight */
+.sgw-agent-activity-row.is-clipped {
+  visibility: hidden;
+}
+
+.sgw-agent-activity-more {
+  align-self: flex-start;
+  padding: 0.15rem 0.6rem;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  color: var(--foreground);
+  font-size: 0.72rem;
+  cursor: pointer;
+}
+
+.sgw-agent-activity-more:hover {
+  background: var(--secondary);
+}
+
+.sgw-agent-activity-more:focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: 1px;
 }
 
 .sgw-agent-activity-row {

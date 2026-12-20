@@ -119,6 +119,8 @@ export interface AgentActivityReport {
   rows: AgentActivityRow[];
   idle: IdleAgent[];
   totalRequests: number;
+  // rows whose chip says Active (a request in the last 24 hours)
+  activeNow: number;
 }
 
 interface ProfileRef {
@@ -223,13 +225,17 @@ export function buildAgentActivity(
 
   rows.sort((a, b) => b.lastAt.localeCompare(a.lastAt) || b.total - a.total || a.name.localeCompare(b.name));
 
+  let activeNow = 0;
+  for (const row of rows) if (row.active) activeNow += 1;
+
   return {
     range,
     spec,
     bucketStarts: edges.slice(n, n * 2),
     rows,
     idle: idleAgents(quiet, agents, rows, rangeStart),
-    totalRequests
+    totalRequests,
+    activeNow
   };
 }
 
@@ -260,6 +266,32 @@ function idleAgents(
     out.push({ key, name: agent.name });
   }
   return out;
+}
+
+// "5 agents with activity in 14 days · 3 active in the last 24 hours · 343 requests".
+// The active part comes from the same flag as the chips. In the 24h range every
+// row is active by definition, so that part would only repeat the first one.
+export function activitySummary(report: Pick<AgentActivityReport, "rows" | "activeNow" | "totalRequests" | "spec">): string {
+  const count = report.rows.length;
+  if (count === 0) return `No agent requests in the last ${report.spec.spanLabel}`;
+  const agents = `${count} ${count === 1 ? "agent" : "agents"}`;
+  const requests = `${report.totalRequests.toLocaleString()} ${report.totalRequests === 1 ? "request" : "requests"}`;
+  if (report.spec.range === "24h") {
+    return `${agents} with activity in the last 24 hours · ${requests}`;
+  }
+  return `${agents} with activity in ${report.spec.spanLabel} · ${report.activeNow} active in the last 24 hours · ${requests}`;
+}
+
+// How many rows fit fully in a list of the given height, from each row's bottom edge
+// measured relative to the list top. Always at least one so the card is never blank.
+export function rowsThatFit(listHeight: number, rowBottoms: number[]): number {
+  if (rowBottoms.length === 0) return 0;
+  let fit = 0;
+  for (const bottom of rowBottoms) {
+    if (bottom > listHeight + 0.5) break;
+    fit += 1;
+  }
+  return Math.max(1, fit);
 }
 
 export function peakLabel(row: Pick<AgentActivityRow, "peak">, spec: RangeSpec): string {

@@ -3,11 +3,13 @@ import { ArrowRight } from "lucide-react";
 import { AgentIcon } from "@/components/AgentIcon";
 import {
   activityRanges,
+  activitySummary,
   axisLabels,
   buildAgentActivity,
   DEFAULT_ACTIVITY_RANGE,
   isActivityRange,
   peakLabel,
+  rowsThatFit,
   sparklinePoints,
   trendLabel,
   type ActivityRange,
@@ -103,8 +105,10 @@ export function AgentActivityPanel({
   );
   const spec = report.spec;
   const [axisStart, axisMid, axisEnd] = axisLabels(report);
-  const agentWord = report.rows.length === 1 ? "agent" : "agents";
-  const requestWord = report.totalRequests === 1 ? "request" : "requests";
+  const [expanded, setExpanded] = React.useState(false);
+  const { listRef, fit } = useRowsThatFit(report.rows, expanded);
+  const shown = expanded ? report.rows.length : Math.min(fit, report.rows.length);
+  const hidden = report.rows.length - shown;
 
   return (
     <div
@@ -112,11 +116,13 @@ export function AgentActivityPanel({
       data-agent-activity
       data-range={range}
       data-active-rows={report.rows.length}
+      data-active-now={report.activeNow}
+      data-visible-rows={shown}
+      data-hidden-rows={hidden}
+      data-expanded={expanded ? "true" : "false"}
     >
       <p className="sgw-agent-activity-summary" data-agent-activity-summary>
-        {report.rows.length > 0
-          ? `${report.rows.length} ${agentWord} active · ${report.totalRequests.toLocaleString()} ${requestWord} in ${spec.spanLabel} · sorted by most recent activity`
-          : `No agent requests in ${spec.spanLabel}`}
+        {activitySummary(report)}
       </p>
 
       {report.rows.length > 0 ? (
@@ -131,11 +137,26 @@ export function AgentActivityPanel({
             <span className="sgw-agent-activity-trend-col" />
             <span />
           </div>
-          <div className="sgw-agent-activity-list min-h-0 flex-1" data-agent-activity-list>
-            {report.rows.map((row) => (
-              <ActivityRow key={row.key} row={row} spec={spec} />
+          <div
+            ref={listRef}
+            className={cn("sgw-agent-activity-list min-h-0 flex-1", expanded && "is-expanded")}
+            data-agent-activity-list
+          >
+            {report.rows.map((row, index) => (
+              <ActivityRow key={row.key} row={row} spec={spec} clipped={index >= shown} />
             ))}
           </div>
+          {hidden > 0 || expanded ? (
+            <button
+              type="button"
+              className="sgw-agent-activity-more"
+              aria-expanded={expanded}
+              data-agent-activity-more
+              onClick={() => setExpanded((value) => !value)}
+            >
+              {expanded ? "Show fewer" : `+${hidden} more`}
+            </button>
+          ) : null}
         </>
       ) : (
         <div className="sgw-agent-activity-empty flex-1" data-agent-activity-empty>
@@ -161,11 +182,42 @@ export function AgentActivityPanel({
   );
 }
 
-function ActivityRow({ row, spec }: { row: AgentActivityRow; spec: RangeSpec }) {
+// The card has a fixed grid height. Count the rows that fit whole so the rest go
+// behind a "+N more" button instead of being cut off mid-row with no hint.
+function useRowsThatFit(rows: AgentActivityRow[], expanded: boolean) {
+  const listRef = React.useRef<HTMLDivElement>(null);
+  const [fit, setFit] = React.useState(rows.length);
+
+  React.useLayoutEffect(() => {
+    const list = listRef.current;
+    if (!list || expanded) return;
+    const measure = () => {
+      const bottoms: number[] = [];
+      list.querySelectorAll<HTMLElement>("[data-agent-activity-row]").forEach((row) => {
+        bottoms.push(row.offsetTop + row.offsetHeight);
+      });
+      setFit(rowsThatFit(list.clientHeight, bottoms));
+    };
+    measure();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(measure);
+    observer.observe(list);
+    return () => observer.disconnect();
+  }, [rows, expanded]);
+
+  return { listRef, fit };
+}
+
+function ActivityRow({ row, spec, clipped }: { row: AgentActivityRow; spec: RangeSpec; clipped: boolean }) {
   const color = colorFor(row);
   const trendKind = row.trend.kind === "change" ? (row.trend.percent > 0 ? "up" : "down") : row.trend.kind;
   return (
-    <div className="sgw-agent-activity-grid sgw-agent-activity-row" data-agent-activity-row={row.key}>
+    <div
+      className={cn("sgw-agent-activity-grid sgw-agent-activity-row", clipped && "is-clipped")}
+      data-agent-activity-row={row.key}
+      data-clipped={clipped ? "true" : "false"}
+      aria-hidden={clipped || undefined}
+    >
       <div className="flex min-w-0 items-center gap-2.5">
         <AgentIcon name={row.name} className="h-8 w-8" />
         <div className="min-w-0">
