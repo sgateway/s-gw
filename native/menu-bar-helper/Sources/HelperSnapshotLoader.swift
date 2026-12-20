@@ -83,6 +83,8 @@ struct HelperSnapshotLoader: Sendable {
     snapshot.daemonRunning = checkDaemon() || (status?.launchAgents?.console.loaded ?? false)
     snapshot.unlockSource = status?.unlock.activeSource ?? "unknown"
     snapshot.statusCheckFailed = refreshRuntimeStatus ? freshStatus == nil : cachedStatusCheckFailed
+    snapshot.storeReady = status?.ready
+    snapshot.readinessBlockers = status?.readiness?.blockers ?? []
     snapshot.pending = requests
       .filter { $0.state == "pending" }
       .sorted { ($0.updatedAt ?? $0.createdAt) > ($1.updatedAt ?? $1.createdAt) }

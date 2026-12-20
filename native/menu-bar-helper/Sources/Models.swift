@@ -159,24 +159,6 @@ struct ApprovalFlowDescriptor: Hashable, Sendable {
   }
 }
 
-struct UnlockStatus: Decodable, Hashable, Sendable {
-  let activeSource: String
-}
-
-struct LaunchAgentStatus: Decodable, Hashable, Sendable {
-  let loaded: Bool
-}
-
-struct LaunchAgents: Decodable, Hashable, Sendable {
-  let console: LaunchAgentStatus
-}
-
-struct StatusPayload: Decodable, Hashable, Sendable {
-  let storePath: String?
-  let unlock: UnlockStatus
-  let launchAgents: LaunchAgents?
-}
-
 struct SecretSummary: Decodable, Identifiable, Hashable, Sendable {
   let handle: String
   let name: String?
@@ -217,6 +199,8 @@ struct HelperState: Sendable {
   var daemonRunning = false
   var unlockSource = "none"
   var statusCheckFailed = false
+  var storeReady: Bool? = nil
+  var readinessBlockers: [String] = []
   var pending: [RequestRecord] = []
   var recentAudit: [AuditEvent] = []
   var credentialCount = 0
@@ -224,12 +208,15 @@ struct HelperState: Sendable {
   var onePasswordAvailable = false
   var lastUpdated = Date()
 
-  var credentialStoreReady: Bool {
-    unlockSource != "none" && unlockSource != "unknown"
-  }
-
-  var isReady: Bool {
-    daemonRunning && credentialStoreReady
+  var readiness: HelperReadinessSummary {
+    HelperReadinessSummary(
+      daemonRunning: daemonRunning,
+      statusCheckFailed: statusCheckFailed,
+      unlockSource: unlockSource,
+      storeReady: storeReady,
+      blockers: readinessBlockers,
+      pendingCount: pending.count
+    )
   }
 }
 
