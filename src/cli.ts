@@ -345,8 +345,8 @@ async function main(): Promise<void> {
         injectEnv: getFlag(parsed.flags, "inject-env"),
         allowedCommands: getFlagList(parsed.flags, "allow-command"),
         allowedDestinations: getFlagList(parsed.flags, "allow-destination"),
-        allowedPaths: getFlagList(parsed.flags, "allow-path"),
-        allowedPins: getFlagList(parsed.flags, "allow-pin"),
+        allowedPaths: strictFlagList(parsed.flags, "allow-path"),
+        allowedPins: strictFlagList(parsed.flags, "allow-pin"),
         maxOutputBytes: numericFlag(parsed.flags, "max-output-bytes", 16_384)
       }
     });
@@ -372,8 +372,8 @@ async function main(): Promise<void> {
         injectEnv: getFlag(parsed.flags, "inject-env"),
         allowedCommands: getFlagList(parsed.flags, "allow-command"),
         allowedDestinations: getFlagList(parsed.flags, "allow-destination"),
-        allowedPaths: getFlagList(parsed.flags, "allow-path"),
-        allowedPins: getFlagList(parsed.flags, "allow-pin"),
+        allowedPaths: strictFlagList(parsed.flags, "allow-path"),
+        allowedPins: strictFlagList(parsed.flags, "allow-pin"),
         maxOutputBytes: numericFlag(parsed.flags, "max-output-bytes", 16_384)
       }
     });
@@ -403,8 +403,8 @@ async function main(): Promise<void> {
         injectEnv: getFlag(parsed.flags, "inject-env"),
         allowedCommands: getFlagList(parsed.flags, "allow-command"),
         allowedDestinations: getFlagList(parsed.flags, "allow-destination"),
-        allowedPaths: getFlagList(parsed.flags, "allow-path"),
-        allowedPins: getFlagList(parsed.flags, "allow-pin"),
+        allowedPaths: strictFlagList(parsed.flags, "allow-path"),
+        allowedPins: strictFlagList(parsed.flags, "allow-pin"),
         maxOutputBytes: numericFlag(parsed.flags, "max-output-bytes", 16_384)
       }
     });
@@ -451,13 +451,13 @@ async function main(): Promise<void> {
 
   if (first === "secret" && second === "allow-path") {
     if (!third) throw new Error("Secret handle is required.");
-    printJson(await store.allowPath(third, requireFlag(parsed.flags, "path")));
+    printJson(await store.allowPath(third, singleStrictFlag(parsed.flags, "path")));
     return;
   }
 
   if (first === "secret" && second === "allow-pin") {
     if (!third) throw new Error("Secret handle is required.");
-    printJson(await store.allowCertificatePin(third, requireFlag(parsed.flags, "sha256")));
+    printJson(await store.allowCertificatePin(third, singleStrictFlag(parsed.flags, "sha256")));
     return;
   }
 
@@ -686,7 +686,9 @@ function httpSpecFromFlags(flags: ParsedArgs["flags"]): HttpRequestSpec {
     if (colon < 1) throw new Error("--header must look like Name: value.");
     headers[item.slice(0, colon).trim()] = item.slice(colon + 1).trim();
   }
-  const pin = getFlag(flags, "pin-sha256");
+  const pins = strictFlagList(flags, "pin-sha256");
+  if (pins.length > 1) throw new Error("--pin-sha256 can be given only once.");
+  const pin = pins[0];
   const body = getFlag(flags, "body");
   return {
     url: requireFlag(flags, "url"),
@@ -876,6 +878,24 @@ function getFlagList(flags: Record<string, string | boolean | string[]>, key: st
   }
 
   return [];
+}
+
+// A flag that narrows access must never be dropped silently: a bare flag, an empty value or a repeated
+// form with a missing value is an error, not "no limit".
+function strictFlagList(flags: Record<string, string | boolean | string[]>, key: string): string[] {
+  const raw = flags[key];
+  if (raw === undefined) return [];
+  const items = Array.isArray(raw) ? raw : [raw];
+  for (const item of items) {
+    if (typeof item !== "string" || item.trim() === "" || item === "true") throw new Error(`--${key} needs a value.`);
+  }
+  return items as string[];
+}
+
+function singleStrictFlag(flags: Record<string, string | boolean | string[]>, key: string): string {
+  const values = strictFlagList(flags, key);
+  if (values.length !== 1) throw new Error(values.length ? `--${key} can be given only once.` : `Missing --${key}.`);
+  return values[0];
 }
 
 function commandArgsFromFlags(flags: Record<string, string | boolean | string[]>): string[] {

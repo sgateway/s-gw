@@ -15,7 +15,7 @@ export interface OwnedHttpOptions {
   ca?: string;
 }
 
-export async function runOwnedHttpRequest(store: SecretStore, record: RequestRecord, secret: SecretRecord, value: string, options: OwnedHttpOptions = {}): Promise<ExecutionSummary> {
+export async function runOwnedHttpRequest(store: SecretStore, record: RequestRecord, secret: SecretRecord, credential: string | (() => Promise<string>), options: OwnedHttpOptions = {}): Promise<ExecutionSummary> {
   if (record.action.kind !== "http_request" || !record.action.http) throw new Error("An owned HTTPS action is required.");
   const spec = normalizeHttpRequest(record.action.http);
   assertHttpDestination(secret.policy, spec);
@@ -34,14 +34,23 @@ export async function runOwnedHttpRequest(store: SecretStore, record: RequestRec
     finally { checking = false; }
   };
   const monitor = setInterval(() => { void checkAuthorization(); }, 250);
+  const pairs: { handle: string; value: string }[] = [];
   const headers: Record<string, string> = { ...spec.headers, "accept-encoding": "identity" };
   if (spec.body !== undefined) headers["content-length"] = String(Buffer.byteLength(spec.body));
-  const pairs = [{ handle: record.handle, value },
-    { handle: record.handle, value: Buffer.from(value).toString("base64") },
-    { handle: record.handle, value: encodeURIComponent(value) }];
-  const jsonValue = JSON.stringify(value).slice(1, -1);
-  if (jsonValue !== value) pairs.push({ handle: record.handle, value: jsonValue });
+  let verified: TLSSocket | undefined;
   try {
+    controller.signal.throwIfAborted();
+    const host = url.hostname.replace(/^\[|\]$/g, "");
+    const literal = isIP(host);
+    // A pinned certificate is checked on a finished handshake. Nothing is released until that verified
+    // connection is ready and the live authorization (including path and pin policy) still holds.
+    verified = spec.pinSha256 ? await connectPinned(url, host, literal, spec.pinSha256, controller.signal) : undefined;
+    if (verified) await store.assertOwnedRequestAuthorized(record.id);
+    const value = typeof credential === "function" ? await credential() : credential;
+    pairs.push({ handle: record.handle, value }, { handle: record.handle, value: Buffer.from(value).toString("base64") },
+      { handle: record.handle, value: encodeURIComponent(value) });
+    const jsonValue = JSON.stringify(value).slice(1, -1);
+    if (jsonValue !== value) pairs.push({ handle: record.handle, value: jsonValue });
     if (spec.auth.kind === "basic") {
       const encoded = Buffer.from(`${spec.auth.username}:${value}`).toString("base64");
       headers.authorization = `Basic ${encoded}`;
@@ -50,14 +59,11 @@ export async function runOwnedHttpRequest(store: SecretStore, record: RequestRec
     else headers.authorization = `Bearer ${value}`;
     for (const [name, header] of Object.entries(headers)) validateHeaderValue(name, header);
     if (Buffer.byteLength(JSON.stringify(headers)) > 32_768) throw new Error("HTTPS authentication headers exceed the size limit.");
+    // Last check before any request bytes can be written.
     await store.assertOwnedRequestAuthorized(record.id);
     controller.signal.throwIfAborted();
-    const host = url.hostname.replace(/^\[|\]$/g, "");
-    const literal = isIP(host);
     const maxOutput = Math.min(secret.policy.maxOutputBytes || 16_384, 1_048_576);
     const captureLimit = maxOutput + captureHeadroomBytes(pairs.map(pair => pair.value));
-    // A pinned certificate is checked on a finished handshake, before any header or body is written.
-    const verified = spec.pinSha256 ? await connectPinned(url, host, literal, spec.pinSha256, controller.signal) : undefined;
     const result = await new Promise<{ status: number; body: string; truncated: boolean }>((resolve, reject) => {
       const req = httpsRequest(url, {
         method: spec.method, headers, agent: false, signal: controller.signal,
@@ -104,7 +110,7 @@ export async function runOwnedHttpRequest(store: SecretStore, record: RequestRec
   } catch (error) {
     const message = controller.signal.aborted ? (controller.signal.reason as Error).message : error instanceof Error ? error.message : "HTTPS operation failed.";
     throw new Error(sanitizeCapturedOutput(message, pairs, 16_384).text);
-  } finally { clearTimeout(timeout); clearInterval(monitor); }
+  } finally { clearTimeout(timeout); clearInterval(monitor); verified?.destroy(); }
 }
 
 // Resolve once and keep the validated address; TLS still checks the requested hostname when unpinned.

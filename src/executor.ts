@@ -105,12 +105,14 @@ async function executeRequest(
   if (request.action.kind === "ssh_session") {
     assertSshCredentialSupported(secretRecord);
   }
-  const secretValue = await store.revealSecretForLocalUse(request.handle, request, {
+  const revealValue = () => store.revealSecretForLocalUse(request.handle, request, {
     cache: executionOptions.cacheOnePassword !== false
   });
+  // The owned HTTPS sender releases the credential itself, after its own live authorization check.
   if (request.action.kind === "http_request") {
-    return runOwnedHttpRequest(store, request, secretRecord, secretValue, options.http);
+    return runOwnedHttpRequest(store, request, secretRecord, revealValue, options.http);
   }
+  const secretValue = await revealValue();
   if (request.action.kind === "ssh_session") {
     if (options.operationsOnly) await store.assertOwnedRequestAuthorized(request.id);
     return runOwnedSshSession(request, secretRecord, secretValue, store.home, options.operationsOnly || request.action.owned ? () => store.assertOwnedRequestAuthorized(request.id) : undefined);

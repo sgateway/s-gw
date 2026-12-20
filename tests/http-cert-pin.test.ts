@@ -2,6 +2,7 @@ import { execFileSync } from "node:child_process";
 import { randomUUID, X509Certificate } from "node:crypto";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { createServer, type Server, type RequestListener } from "node:https";
+import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -44,7 +45,7 @@ async function startServer(dir: string, listener: RequestListener) {
   const address = server.address();
   if (!address || typeof address === "string") throw new Error("TLS fixture port missing");
   const pin = new X509Certificate(tls.cert).fingerprint256.replace(/:/g, "").toLowerCase();
-  return { port: address.port, pin, cert: tls.cert };
+  return { port: address.port, pin, cert: tls.cert, server };
 }
 
 async function fixture(listener: RequestListener, policy: Partial<SecretPolicy> = {}) {
@@ -174,4 +175,162 @@ describe("CLI and MCP share the same validation", () => {
       expect(text(await call({ url, pinSha256: badPin }))).toMatch(/64 hex/);
     } finally { await client.close(); }
   }, 60_000);
+});
+
+// TCP forwarder that holds the client's first bytes, so the TLS handshake to the real server finishes late.
+function delayedForwarder(targetPort: number) {
+  let release!: () => void;
+  const released = new Promise<void>(resolve => { release = resolve; });
+  let accepted!: () => void;
+  const clientArrived = new Promise<void>(resolve => { accepted = resolve; });
+  const sockets: net.Socket[] = [];
+  const proxy = net.createServer(client => {
+    sockets.push(client);
+    accepted();
+    client.pause();
+    const upstream = net.connect(targetPort, "127.0.0.1");
+    sockets.push(upstream);
+    client.on("error", () => upstream.destroy());
+    upstream.on("error", () => client.destroy());
+    void released.then(() => { client.pipe(upstream); upstream.pipe(client); client.resume(); });
+  });
+  const listening = new Promise<number>(resolve => proxy.listen(0, "127.0.0.1", () => resolve((proxy.address() as net.AddressInfo).port)));
+  const close = async () => { for (const socket of sockets) socket.destroy(); await new Promise<void>(resolve => proxy.close(() => resolve())); };
+  return { listening, release, clientArrived, close };
+}
+
+const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
+
+describe("authorization after a delayed pinned handshake", () => {
+  async function delayedFixture(policy: Partial<SecretPolicy>) {
+    root = await mkdtemp(path.join(os.tmpdir(), "sgw-pin-delay-"));
+    Object.assign(process.env, isolatedEnv(root));
+    const hits: string[] = [];
+    const srv = await startServer(root, (req, res) => { hits.push(req.url || ""); res.end("must not be reached"); });
+    const forwarder = delayedForwarder(srv.port);
+    const proxyPort = await forwarder.listening;
+    const store = new SecretStore(); await store.init();
+    const value = `synthetic delayed credential ${randomUUID()}`;
+    const handle = await store.addSecret({ name: "delayed pin fixture", type: "api-token", value,
+      policy: { allowedCommands: [SGW_HTTP_COMMAND], allowedDestinations: [`127.0.0.1:${proxyPort}`], ...policy } });
+    const spec: HttpRequestSpec = { url: `https://127.0.0.1:${proxyPort}/api/v1/status`, method: "GET", headers: {}, auth: { kind: "bearer" }, pinSha256: srv.pin };
+    const request = await store.createRequest(handle.handle, buildHttpRequestAction(spec), "delayed handshake");
+    await store.approveRequest(request.id);
+    const reveal = vi.spyOn(store, "revealSecretForLocalUse");
+    // Run the change inside the first direct authorization check that follows the release; the 250 ms monitor is skipped.
+    let armed = false, changed = false;
+    const original = store.assertOwnedRequestAuthorized.bind(store);
+    const direct = vi.spyOn(store, "assertOwnedRequestAuthorized");
+    const afterRelease: string[] = [];
+    const onFirstDirectCheck = { fn: async () => {} };
+    direct.mockImplementation(async id => {
+      if (armed && !changed && !new Error().stack?.includes("checkAuthorization")) {
+        changed = true;
+        afterRelease.push("direct check");
+        await onFirstDirectCheck.fn();
+      }
+      return original(id);
+    });
+    const outcome = (async () => {
+      try { return { ok: true as const, result: await executeApprovedRequest(store, request.id) }; }
+      catch (error) { return { ok: false as const, message: (error as Error).message }; }
+    })();
+    await forwarder.clientArrived;
+    await sleep(60);
+    return { store, handle, value, hits, reveal, outcome, forwarder, afterRelease, onFirstDirectCheck,
+      releaseNow: () => { armed = true; forwarder.release(); } };
+  }
+
+  it("rechecks path scope after the handshake and sends nothing when the policy narrows in flight", async () => {
+    const f = await delayedFixture({ allowedPaths: ["/api"] });
+    f.onFirstDirectCheck.fn = async () => {
+      await (f.store as unknown as { mutate: (fn: (state: { secrets: { handle: string; policy: SecretPolicy }[] }) => void) => Promise<void> }).mutate(state => {
+        state.secrets.find(item => item.handle === f.handle.handle)!.policy.allowedPaths = ["/other"];
+      });
+    };
+    expect(f.reveal).not.toHaveBeenCalled();
+    f.releaseNow();
+    const outcome = await f.outcome;
+    await f.forwarder.close();
+    expect(outcome.ok).toBe(false);
+    expect(outcome.ok ? "" : outcome.message).toMatch(/path|authorization/i);
+    expect(outcome.ok ? "" : outcome.message).not.toContain(f.value);
+    expect(f.afterRelease).toEqual(["direct check"]);
+    expect(f.hits).toEqual([]);
+    expect(f.reveal).not.toHaveBeenCalled();
+  });
+
+  it("rechecks live policy after the handshake and sends nothing when a deny rule appears in flight", async () => {
+    const f = await delayedFixture({});
+    f.onFirstDirectCheck.fn = async () => {
+      await f.store.addApprovalPolicyRule({ name: "deny in flight", decision: "deny", conditions: { handles: [f.handle.handle], actionKinds: ["http_request"] } });
+    };
+    f.releaseNow();
+    const outcome = await f.outcome;
+    await f.forwarder.close();
+    expect(outcome.ok).toBe(false);
+    expect(outcome.ok ? "" : outcome.message).toMatch(/denied|authorization/i);
+    expect(f.hits).toEqual([]);
+    expect(f.reveal).not.toHaveBeenCalled();
+  });
+
+  it("still sends one authenticated request when nothing changes during the delay", async () => {
+    const f = await delayedFixture({ allowedPaths: ["/api"] });
+    f.releaseNow();
+    const outcome = await f.outcome;
+    await f.forwarder.close();
+    expect(outcome.ok).toBe(true);
+    expect(f.hits).toEqual(["/api/v1/status"]);
+    expect(f.reveal).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("CLI flags that narrow access never drop silently", () => {
+  it("rejects bare, empty and repeated pin and path flags without creating a handle or request", async () => {
+    root = await mkdtemp(path.join(os.tmpdir(), "sgw-pin-flags-"));
+    const env = isolatedEnv(root) as Record<string, string>;
+    const run = (args: string[], input?: string) => execFileSync(process.execPath, [tsxCli, "src/cli.ts", ...args], { cwd: repoRoot, env, input, encoding: "utf8", stdio: ["pipe", "pipe", "pipe"] });
+    const fails = (args: string[], input?: string) => { try { run(args, input); return ""; } catch (error) { return String((error as { stderr?: string }).stderr); } };
+    run(["init"]);
+    const handle = JSON.parse(run(["secret", "add", "--name", "flags", "--type", "api-token", "--value-stdin", "--allow-command", SGW_HTTP_COMMAND,
+      "--allow-destination", "127.0.0.1:9443"], `synthetic flags ${randomUUID()}`)).handle as string;
+    const count = () => ({ handles: (JSON.parse(run(["secret", "list"])) as unknown[]).length, requests: (JSON.parse(run(["requests"])) as unknown[]).length });
+    const before = count();
+    const pin = "ab".repeat(32);
+    const base = ["request", "http", handle, "--url", "https://127.0.0.1:9443/api/v1/status"];
+    for (const flags of [["--pin-sha256"], ["--pin-sha256="], ["--pin-sha256", ""], ["--pin-sha256", pin, "--pin-sha256"], ["--pin-sha256", pin, "--pin-sha256", pin],
+      ["--pin-sha256", "--url", "https://127.0.0.1:9443/x"]]) {
+      expect(fails([...base, ...flags]), flags.join(" ")).toMatch(/--pin-sha256|64 hex|Missing/);
+    }
+    for (const flags of [["--allow-path"], ["--allow-path="], ["--allow-path", ""], ["--allow-path", "/api", "--allow-path"], ["--allow-pin"], ["--allow-pin", pin, "--allow-pin="]]) {
+      expect(fails(["secret", "add", "--name", "narrow", "--type", "api-token", "--value-stdin", "--allow-command", SGW_HTTP_COMMAND, ...flags], "synthetic narrow value"), flags.join(" ")).toMatch(/needs a value|Allowed paths|64 hex/);
+    }
+    for (const [sub, flag] of [["allow-path", "--path"], ["allow-pin", "--sha256"]] as const) {
+      for (const flags of [[flag], [`${flag}=`], [flag, ""], [flag, "/a", flag, "/b"]]) {
+        expect(fails(["secret", sub, handle, ...flags]), `${sub} ${flags.join(" ")}`).toMatch(/needs a value|only once|Missing|Allowed paths|64 hex/);
+      }
+    }
+    expect(count()).toEqual(before);
+    expect(JSON.parse(run(["secret", "list"])).find((item: { handle: string }) => item.handle === handle).policy.allowedPaths).toBeUndefined();
+    // MCP rejects the same empty values.
+    const transport = new StdioClientTransport({ command: process.execPath, args: [tsxCli, "src/cli.ts", "mcp"], cwd: repoRoot, env, stderr: "pipe" });
+    const client = new Client({ name: "pin-flags-client", version: "0.0.1" });
+    await client.connect(transport);
+    try {
+      const reply = await client.callTool({ name: "sgw_request_http", arguments: { handle, url: "https://127.0.0.1:9443/api/v1/status", auth: { kind: "bearer" }, pinSha256: "" } });
+      expect(JSON.stringify(reply)).toMatch(/64 hex/);
+    } finally { await client.close(); }
+    expect(count()).toEqual(before);
+  }, 120_000);
+});
+
+describe("native macOS approval card", () => {
+  it("decodes the pin and states the pinned-only trust mode without adding credentials", async () => {
+    const swift = await readFile(path.join(repoRoot, "native/macos-app/Sources/SgwMac/Models/Models.swift"), "utf8");
+    expect(swift).toContain("let pinSha256: String?");
+    expect(swift).toContain("Certificate pin: sha256:\\(pinSha256)");
+    expect(swift).toContain("pinned certificate only");
+    expect(swift).toContain("skips the certificate authority and hostname checks");
+    expect(swift).toMatch(/\\\(method\) \\\(url\)\\\(trust\)/);
+  });
 });
