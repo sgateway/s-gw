@@ -1044,6 +1044,30 @@ export class SecretStore {
     });
   }
 
+  // Matches a candidate string against stored secrets by fingerprint, so nothing gets decrypted.
+  // Returns null while the store is locked (no passphrase to key the fingerprint).
+  async storedSecretMatcher(): Promise<((value: string) => string | undefined) | null> {
+    const store = await this.read();
+    const byFingerprint = new Map<string, string>();
+    const cacheByFingerprint = new Map<string, string>();
+    for (const secret of store.secrets) {
+      if (secret.backend !== "onepassword" && secret.fingerprint) byFingerprint.set(secret.fingerprint, secret.handle);
+      if (secret.cache?.fingerprint) cacheByFingerprint.set(secret.cache.fingerprint, secret.handle);
+    }
+    try {
+      fingerprintSecret("s-gw-matcher-probe");
+    } catch {
+      return null;
+    }
+    return (value: string) => {
+      if (!value) return undefined;
+      const direct = byFingerprint.get(fingerprintSecret(value));
+      if (direct) return direct;
+      if (cacheByFingerprint.size === 0) return undefined;
+      return cacheByFingerprint.get(fingerprintSecret(`onepassword-cache:${value}`));
+    };
+  }
+
   async approveRequestWithScopedPolicy(id: string): Promise<ApproveRequestWithPolicyResult> {
     return this.mutate((store) => {
       const request = store.requests.find((item) => item.id === id);
@@ -4327,6 +4351,17 @@ function durablePolicyAgentName(request: RequestRecord): string {
   }
 
   throw new Error("s-gw could not identify the requesting agent. Approve once or create a policy with an explicit agent condition.");
+}
+
+// Same inputs "Always allow this request scope" would use, so the console can show the scope before it is chosen.
+export function previewScopedAllowPolicy(request: RequestRecord): { ok: true; agent: string; conditions: ApprovalPolicyConditions } | { ok: false; reason: string } {
+  try {
+    const agent = durablePolicyAgentName(request);
+    const input = scopedAllowPolicyInput(request, agent);
+    return { ok: true, agent, conditions: normalizeApprovalPolicyConditions(input.conditions) };
+  } catch (err) {
+    return { ok: false, reason: err instanceof Error ? err.message : String(err) };
+  }
 }
 
 function scopedAllowPolicyInput(request: RequestRecord, agent: string): AddApprovalPolicyRuleInput {
