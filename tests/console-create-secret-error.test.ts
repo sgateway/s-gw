@@ -51,7 +51,7 @@ describe("console credential creation diagnostic response", () => {
         ? "SYNTHETIC-MALFORMED-JSON"
         : JSON.stringify({ name: "synthetic credential", type, value, backend: "keychain" });
       const req = Object.assign(Readable.from([body]), {
-        url: "/api/secrets", method: "POST", headers: { "x-sgw-console-token": token }
+        url: "/api/secrets", method: "POST", headers: { host: "127.0.0.1:1", "x-sgw-console-token": token }
       });
       const writeHead = vi.fn();
       const response = await new Promise<string>((end) => {

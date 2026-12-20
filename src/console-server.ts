@@ -2,7 +2,7 @@ import { randomBytes, timingSafeEqual } from "node:crypto";
 import { existsSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
-import type { AddressInfo } from "node:net";
+import { isIP, type AddressInfo } from "node:net";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
@@ -162,7 +162,20 @@ export async function startConsoleServer(options: ConsoleServerOptions = {}): Pr
   const updateTimer = setInterval(() => void updateChecker.check(true), UPDATE_CHECK_INTERVAL_MS);
   updateTimer.unref();
 
+  // Filled in once we know the bound port. Until then nothing passes the host check.
+  let hostGuard: ConsoleHostGuard | undefined;
+
   const server = createServer((req, res) => {
+    try {
+      checkConsoleRequestSource(req, hostGuard);
+    } catch (error) {
+      // Drain the unread body so the client gets the refusal instead of a reset socket.
+      req.resume();
+      res.shouldKeepAlive = false;
+      sendError(res, error);
+      return;
+    }
+
     handleRequest(req, res, store, token, uiDir, updateChecker, agentOptions, instanceKey).catch((error) => {
       sendError(res, error);
     });
@@ -177,6 +190,7 @@ export async function startConsoleServer(options: ConsoleServerOptions = {}): Pr
   });
 
   const address = server.address() as AddressInfo;
+  hostGuard = consoleHostGuard(host, address.port);
   const shownHost = host === "0.0.0.0" || host === "::" ? "127.0.0.1" : host;
   const url = `http://${shownHost}:${address.port}/`;
 
@@ -1125,6 +1139,90 @@ async function readJson(
   }
 
   return parsed as Record<string, unknown>;
+}
+
+interface ConsoleHostGuard {
+  allowed: Set<string>;
+  port: number;
+  anyIpLiteral: boolean;
+}
+
+const UNSAFE_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"]);
+
+function bracketHost(host: string): string {
+  return isIP(host) === 6 ? `[${host}]` : host;
+}
+
+function consoleHostGuard(bindHost: string, port: number): ConsoleHostGuard {
+  const names = ["127.0.0.1", "localhost", "[::1]"];
+  const wildcard = bindHost === "0.0.0.0" || bindHost === "::";
+  if (!wildcard) {
+    names.push(bracketHost(bindHost.toLowerCase()));
+  }
+
+  const allowed = new Set<string>();
+  for (const name of names) {
+    allowed.add(`${name}:${port}`);
+    // Browsers drop the default port from Host, so :80 arrives bare.
+    if (port === 80) {
+      allowed.add(name);
+    }
+  }
+
+  // A wildcard bind is reachable on every interface address. DNS rebinding needs a
+  // hostname, so plain IP literals stay safe to accept there.
+  return { allowed, port, anyIpLiteral: wildcard };
+}
+
+function hostAllowed(hostHeader: string, guard: ConsoleHostGuard): boolean {
+  const host = hostHeader.trim().toLowerCase();
+  if (guard.allowed.has(host)) {
+    return true;
+  }
+
+  if (!guard.anyIpLiteral) {
+    return false;
+  }
+
+  let parsed: URL;
+  try {
+    parsed = new URL(`http://${host}`);
+  } catch {
+    return false;
+  }
+  if (parsed.host !== host && parsed.host !== `${host}:80`) {
+    return false;
+  }
+
+  const port = parsed.port ? Number(parsed.port) : 80;
+  const bare = parsed.hostname.replace(/^\[|\]$/g, "");
+  return port === guard.port && isIP(bare) !== 0;
+}
+
+function headerText(req: IncomingMessage, name: string): string | undefined {
+  const value = req.headers[name];
+  return Array.isArray(value) ? value[0] : value;
+}
+
+function checkConsoleRequestSource(req: IncomingMessage, guard: ConsoleHostGuard | undefined): void {
+  const host = headerText(req, "host");
+  if (!guard || !host || !hostAllowed(host, guard)) {
+    throw new HttpError(421, "This s-gw console only answers on its local address.");
+  }
+
+  if (!UNSAFE_METHODS.has((req.method || "GET").toUpperCase())) {
+    return;
+  }
+
+  const fetchSite = headerText(req, "sec-fetch-site");
+  if (fetchSite && fetchSite !== "same-origin" && fetchSite !== "none") {
+    throw new HttpError(403, "Cross-site requests to the s-gw console are not allowed.");
+  }
+
+  const origin = headerText(req, "origin");
+  if (origin !== undefined && origin.toLowerCase() !== `http://${host.trim().toLowerCase()}`) {
+    throw new HttpError(403, "Cross-site requests to the s-gw console are not allowed.");
+  }
 }
 
 function validConsoleToken(req: IncomingMessage, expected: string): boolean {

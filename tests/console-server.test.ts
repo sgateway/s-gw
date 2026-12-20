@@ -1,5 +1,6 @@
 import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
+import { request as httpRequest } from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -70,6 +71,92 @@ describe("local console server", () => {
       body: JSON.stringify({ name: "blocked", value: "nope" })
     });
     expect(rejected.status).toBe(403);
+  });
+
+  it("refuses foreign Host headers before serving the UI, the token or any API", async () => {
+    running = await startConsoleServer({ port: 0 });
+    const port = new URL(running.url).port;
+
+    for (const host of [`rebind.example:${port}`, `127.0.0.1.rebind.example:${port}`, "127.0.0.1:1", "localhost"]) {
+      const page = await rawRequest("/", { host });
+      expect(page.status).toBe(421);
+      expect(page.body).not.toContain("SGW_CONSOLE_TOKEN");
+      expect(page.body).not.toContain(running.token);
+
+      const health = await rawRequest("/api/health", { host });
+      expect(health.status).toBe(421);
+      expect(health.body).not.toContain("instanceKey");
+
+      const state = await rawRequest("/api/state", { host, "x-sgw-console-token": running.token });
+      expect(state.status).toBe(421);
+    }
+  });
+
+  it("serves the console on each loopback host form", async () => {
+    running = await startConsoleServer({ port: 0 });
+    const port = new URL(running.url).port;
+
+    for (const host of [`127.0.0.1:${port}`, `localhost:${port}`, `[::1]:${port}`, `LocalHost:${port}`]) {
+      const page = await rawRequest("/", { host });
+      expect(page.status).toBe(200);
+      expect(page.body).toContain("SGW_CONSOLE_TOKEN");
+
+      const health = await rawRequest("/api/health", { host });
+      expect(health.status).toBe(200);
+    }
+  });
+
+  it("refuses cross-origin writes even with a valid token", async () => {
+    running = await startConsoleServer({ port: 0 });
+    const port = new URL(running.url).port;
+    const host = `127.0.0.1:${port}`;
+    const body = JSON.stringify({ name: "host-check", value: "placeholder-value" });
+    const base = { host, "content-type": "application/json", "x-sgw-console-token": running.token };
+
+    const foreignOrigin = await rawRequest("/api/secrets", { ...base, origin: "http://rebind.example" }, "POST", body);
+    expect(foreignOrigin.status).toBe(403);
+
+    const otherPort = await rawRequest("/api/secrets", { ...base, origin: "http://127.0.0.1:1" }, "POST", body);
+    expect(otherPort.status).toBe(403);
+
+    const crossSite = await rawRequest("/api/secrets", { ...base, "sec-fetch-site": "cross-site" }, "POST", body);
+    expect(crossSite.status).toBe(403);
+
+    const nullOrigin = await rawRequest("/api/secrets", { ...base, origin: "null" }, "DELETE", body);
+    expect(nullOrigin.status).toBe(403);
+
+    // Reads are still fine from anywhere on an allowed Host; only writes need a matching origin.
+    const read = await rawRequest("/api/state", { ...base, origin: "http://rebind.example" });
+    expect(read.status).toBe(200);
+
+    const sameOrigin = await rawRequest(
+      "/api/secrets",
+      { ...base, origin: `http://${host}`, "sec-fetch-site": "same-origin" },
+      "POST",
+      body
+    );
+    expect(sameOrigin.status).toBeLessThan(300);
+
+    const noOrigin = await rawRequest("/api/secrets", base, "POST", JSON.stringify({ name: "host-check-cli", value: "placeholder-value" }));
+    expect(noOrigin.status).toBeLessThan(300);
+
+    const noToken = await rawRequest("/api/secrets", { host, "content-type": "application/json", origin: `http://${host}` }, "POST", body);
+    expect(noToken.status).toBe(403);
+  });
+
+  it("keeps IP literal hosts working on a wildcard bind but still refuses hostnames", async () => {
+    running = await startConsoleServer({ port: 0, host: "0.0.0.0" });
+    const port = new URL(running.url).port;
+
+    const lan = await rawRequest("/", { host: `192.0.2.10:${port}` });
+    expect(lan.status).toBe(200);
+
+    const named = await rawRequest("/", { host: `rebind.example:${port}` });
+    expect(named.status).toBe(421);
+    expect(named.body).not.toContain(running.token);
+
+    const wrongPort = await rawRequest("/", { host: "192.0.2.10:1" });
+    expect(wrongPort.status).toBe(421);
   });
 
   it("does not report favicon requests as server errors", async () => {
@@ -1012,6 +1099,28 @@ async function fetchText(pathName: string): Promise<string> {
   });
   expect(response.ok).toBe(true);
   return response.text();
+}
+
+function rawRequest(
+  pathName: string,
+  headers: Record<string, string>,
+  method = "GET",
+  body?: string
+): Promise<{ status: number; body: string }> {
+  const target = new URL(running!.url);
+  return new Promise((resolve, reject) => {
+    const req = httpRequest(
+      { host: "127.0.0.1", port: Number(target.port), path: pathName, method, headers, setHost: false },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on("data", (chunk: Buffer) => chunks.push(chunk));
+        res.on("end", () => resolve({ status: res.statusCode || 0, body: Buffer.concat(chunks).toString("utf8") }));
+        res.on("error", reject);
+      }
+    );
+    req.on("error", reject);
+    req.end(body);
+  });
 }
 
 function consoleUrl(pathName: string): string {
