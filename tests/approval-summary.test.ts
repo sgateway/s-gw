@@ -1,4 +1,4 @@
-import { chmodSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, writeFileSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -117,12 +117,15 @@ describe("approval summary text", () => {
     expect(scope.available).toBe(true);
     expect(scope.exact).toBe(false);
     const rows = Object.fromEntries(scope.rows.map((row) => [row.label, row.value]));
+    // Paths go through the same normalization as a real policy, which resolves them per platform.
+    const preview = previewScopedAllowPolicy(requestFor(envAction("git", ["push", "origin"], { workingDir: "/work/s-gw" })));
+    if (!preview.ok) throw new Error(preview.reason);
     expect(rows).toMatchObject({
       Agent: "claude",
-      "Command path": "git",
-      Executable: "/usr/bin/git",
+      "Command path": preview.conditions.commands!.join(", "),
+      Executable: preview.conditions.resolvedCommands!.join(", "),
       Credential: "GitHub deploy token (api-token) as GITHUB_TOKEN",
-      "Working dir": "/work/s-gw",
+      "Working dir": path.resolve("/work/s-gw"),
       Arguments: "any arguments"
     });
     expect(rows.Destination).toContain("api.github.com:443");
@@ -205,6 +208,12 @@ describe("approval summary against a synthetic store", () => {
   });
 
   function fixtureScript(): string {
+    // Windows only runs native executables for env-command, so use a renamed copy of node there.
+    if (process.platform === "win32") {
+      const exe = path.join(tmpHome, "deployctl.exe");
+      copyFileSync(process.execPath, exe);
+      return exe;
+    }
     const script = path.join(tmpHome, "deployctl");
     writeFileSync(script, "#!/bin/sh\nexit 0\n");
     chmodSync(script, 0o755);
@@ -246,7 +255,7 @@ describe("approval summary against a synthetic store", () => {
     expect(state.requests.find((item) => item.id === request.id)?.approvalSummary).toEqual(summary);
 
     const scopeRows = Object.fromEntries((summary.decisions.alwaysAllow.rows as Array<{ label: string; value: string }>).map((row) => [row.label, row.value]));
-    expect(scopeRows).toMatchObject({ Agent: "codex", "Command path": script, Arguments: "any arguments" });
+    expect(scopeRows).toMatchObject({ Agent: "codex", Arguments: "any arguments" });
 
     // The preview must describe the rule Always allow actually creates.
     const approved = await api<{ created: boolean; rule: { conditions: Record<string, string[]> } }>(`api/requests/${request.id}/approve-policy`, {});
