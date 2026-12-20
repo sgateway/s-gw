@@ -1,4 +1,4 @@
-import { assertHttpDestination, buildHttpRequestAction, SGW_HTTP_COMMAND } from "./http-action.js";
+import { assertHttpDestination, buildHttpRequestAction, normalizePathRule, normalizePinSha256, SGW_HTTP_COMMAND } from "./http-action.js";
 import { parseAllowedDestination } from "./destinations.js";
 import { createHash, randomUUID } from "node:crypto";
 import { constants } from "node:fs";
@@ -1136,6 +1136,30 @@ export class SecretStore {
       request.deniedAt = now;
       request.updatedAt = now;
       store.audit.push(audit("request.denied", `Denied execution request ${id}.`, request.handle, id));
+    });
+  }
+
+  async allowPath(handle: string, pathRule: string): Promise<HandleSummary> {
+    const allowed = normalizePathRule(pathRule);
+    return this.mutate(store => {
+      const secret = store.secrets.find(item => item.handle === handle);
+      if (!secret) throw new Error(`Unknown secret handle: ${handle}`);
+      secret.policy.allowedPaths = uniqueStrings([...(secret.policy.allowedPaths || []), allowed]);
+      secret.updatedAt = new Date().toISOString();
+      store.audit.push(audit("secret.path.allowed", `Allowed HTTPS path ${allowed}.`, handle));
+      return summarizeSecret(secret);
+    });
+  }
+
+  async allowCertificatePin(handle: string, pin: string): Promise<HandleSummary> {
+    const allowed = normalizePinSha256(pin);
+    return this.mutate(store => {
+      const secret = store.secrets.find(item => item.handle === handle);
+      if (!secret) throw new Error(`Unknown secret handle: ${handle}`);
+      secret.policy.allowedPins = uniqueStrings([...(secret.policy.allowedPins || []), allowed]);
+      secret.updatedAt = new Date().toISOString();
+      store.audit.push(audit("secret.pin.allowed", `Allowed HTTPS certificate pin sha256:${allowed}.`, handle));
+      return summarizeSecret(secret);
     });
   }
 
@@ -4861,6 +4885,12 @@ function normalizePolicy(input?: Partial<SecretPolicy>, existing?: SecretPolicy)
     allowedCommands: uniqueStrings(allowedCommands),
     ...((input?.allowedDestinations ?? existing?.allowedDestinations)?.length ? {
       allowedDestinations: uniqueStrings((input?.allowedDestinations ?? existing?.allowedDestinations ?? []).map(parseAllowedDestination))
+    } : {}),
+    ...((input?.allowedPaths ?? existing?.allowedPaths)?.length ? {
+      allowedPaths: uniqueStrings((input?.allowedPaths ?? existing?.allowedPaths ?? []).map(normalizePathRule))
+    } : {}),
+    ...((input?.allowedPins ?? existing?.allowedPins)?.length ? {
+      allowedPins: uniqueStrings((input?.allowedPins ?? existing?.allowedPins ?? []).map(normalizePinSha256))
     } : {}),
     maxOutputBytes: input?.maxOutputBytes ?? existing?.maxOutputBytes ?? 16_384
   };
