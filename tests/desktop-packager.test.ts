@@ -10,7 +10,8 @@ describe("native desktop packager", () => {
     expect(nativePackageName("linux", "arm")).toBe("@crabnebula/packager-linux-arm-gnueabihf");
     expect(() => nativePackageName("unknown", "x64")).toThrow("Unsupported");
   });
+  // Cold native package load on slow Windows runners has taken over 35 s.
   it("loads the native package and returns its configuration error", async () => {
     expect(() => packageApp({})).toThrow(/Could not find the main binary/);
-  }, 30_000);
+  }, 120_000);
 });
