@@ -170,6 +170,7 @@ import { addDemoData, DEMO_DATA_STORAGE_KEY } from "@/lib/demo-data";
 import { agentMissingParts, agentSetupTitle, agentStateCounts } from "@/lib/agent-status";
 import { findShadowingPolicyRule, policyAllowsAnyEnvCommand } from "../../policy-order";
 import {
+  badgeCount,
   commandName,
   durationLabel,
   policyConditionSummary,
@@ -871,7 +872,7 @@ function ConsoleSidebar({
                       </SidebarMenuButton>
                       {count > 0 ? (
                         <SidebarMenuBadge className="right-2 top-3 bg-sidebar-primary/16 text-sidebar-primary" aria-label={itemCountTitle(item.id)}>
-                          {item.id === "approvals" ? "Live " : ""}{count > 99 ? "99+" : count}
+                          {item.id === "approvals" ? "Live " : ""}{badgeCount(count)}
                         </SidebarMenuBadge>
                       ) : null}
                     </SidebarMenuItem>

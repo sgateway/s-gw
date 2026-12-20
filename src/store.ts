@@ -453,6 +453,15 @@ export class SecretStore {
   }
 
   async addOnePasswordReference(input: AddOnePasswordReferenceInput): Promise<SecretRecord> {
+    const result = await this.importOnePasswordReference({ ...input, existingPolicy: input.policy });
+    return result.record;
+  }
+
+  // Vault imports pass existingPolicy separately so a re-import only changes
+  // what the caller asked for, not the allowlists someone tuned by hand.
+  async importOnePasswordReference(
+    input: AddOnePasswordReferenceInput & { existingPolicy?: Partial<SecretPolicy> }
+  ): Promise<{ record: SecretRecord; created: boolean }> {
     const reference = normalizeOnePasswordReference(input.reference);
     return this.mutate(async (store) => {
       const fingerprint = fingerprintSecret(`onepassword:${reference}`);
@@ -465,9 +474,9 @@ export class SecretStore {
         existing.backend = "onepassword";
         existing.provider = "1password";
         existing.source = input.source || existing.source || "onepassword";
-        existing.policy = normalizePolicy(input.policy, existing.policy);
+        existing.policy = normalizePolicy(input.existingPolicy, existing.policy);
         store.audit.push(audit("secret.matched", `Existing 1Password handle reused for ${existing.name}.`, existing.handle));
-        return existing;
+        return { record: existing, created: false };
       }
 
       const record: SecretRecord = {
@@ -488,8 +497,29 @@ export class SecretStore {
 
       store.secrets.push(record);
       store.audit.push(audit("secret.added", `Added 1Password-backed handle for ${record.name}.`, record.handle));
-      return record;
+      return { record, created: true };
     });
+  }
+
+  // Read-only lookup for dry runs. A missing store means every reference is new,
+  // and we must not create one just to answer that.
+  async findOnePasswordHandles(references: string[]): Promise<Map<string, HandleSummary>> {
+    const found = new Map<string, HandleSummary>();
+    if (!references.length || !(await this.exists())) {
+      return found;
+    }
+
+    const store = await this.read();
+    const byFingerprint = new Map<string, SecretRecord>();
+    for (const secret of store.secrets) {
+      if (!byFingerprint.has(secret.fingerprint)) byFingerprint.set(secret.fingerprint, secret);
+    }
+    for (const raw of references) {
+      const reference = normalizeOnePasswordReference(raw);
+      const match = byFingerprint.get(fingerprintSecret(`onepassword:${reference}`));
+      if (match) found.set(raw, summarizeSecret(match));
+    }
+    return found;
   }
 
   async listHandles(): Promise<HandleSummary[]> {

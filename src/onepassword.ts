@@ -128,9 +128,15 @@ export function onePasswordStatus(): OnePasswordStatus {
   };
 }
 
-export async function listOnePasswordSecretReferences(vault = "Dev"): Promise<OnePasswordSecretReference[]> {
+export async function listOnePasswordSecretReferences(
+  vault = "Dev",
+  itemFilter: string[] = []
+): Promise<OnePasswordSecretReference[]> {
   const normalizedVault = normalizeVaultName(vault);
-  const items = await runOpJson<OnePasswordItemSummary[]>(["item", "list", "--vault", normalizedVault, "--format", "json"], "approved");
+  const allItems = await runOpJson<OnePasswordItemSummary[]>(["item", "list", "--vault", normalizedVault, "--format", "json"], "approved");
+  // Filter on the summary list so a single-item import skips the per-item
+  // `op item get` calls that make a whole-vault scan slow.
+  const items = filterItems(allItems, itemFilter, normalizedVault);
   const refs: OnePasswordSecretReference[] = [];
 
   for (const item of items) {
@@ -603,6 +609,32 @@ function companionSecretTypeFor(item: OnePasswordItemDetail, field: OnePasswordF
   }
 
   return "unknown";
+}
+
+function filterItems(items: OnePasswordItemSummary[], wanted: string[], vault: string): OnePasswordItemSummary[] {
+  const filters = wanted.map((value) => value.trim()).filter(Boolean);
+  if (!filters.length) {
+    return items;
+  }
+
+  const picked: OnePasswordItemSummary[] = [];
+  const missing: string[] = [];
+  for (const filter of filters) {
+    const lowered = filter.toLowerCase();
+    const matches = items.filter((item) => item.id === filter || (item.title || "").trim().toLowerCase() === lowered);
+    if (!matches.length) {
+      missing.push(filter);
+      continue;
+    }
+    for (const match of matches) {
+      if (!picked.includes(match)) picked.push(match);
+    }
+  }
+
+  if (missing.length) {
+    throw new Error(`No 1Password item in vault ${vault} matches ${missing.map((value) => JSON.stringify(value)).join(", ")} (use the item title or id).`);
+  }
+  return picked;
 }
 
 function suggestedEnvForField(

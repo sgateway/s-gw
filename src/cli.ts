@@ -60,7 +60,7 @@ import {
   windowsLoginServiceStatus,
   systemdUserServiceStatus
 } from "./install.js";
-import { listOnePasswordSecretReferences, onePasswordStatus, readOnePasswordReference } from "./onepassword.js";
+import { listOnePasswordSecretReferences, onePasswordStatus, readOnePasswordReference, type OnePasswordSecretReference } from "./onepassword.js";
 import { installPackageUpdate, planPackageUpdate } from "./package-update.js";
 import { getSgwInstanceKey } from "./paths.js";
 import { SGW_SSH_SESSION_COMMAND, closeOwnedSshSession, defaultSshInjectEnv } from "./ssh.js";
@@ -83,6 +83,7 @@ import type {
   ApprovalPolicyConditions,
   CommandEnvBinding,
   HandleSummary,
+  SecretPolicy,
   RequestRecord,
   RequestState,
   SecretSeverity,
@@ -1584,11 +1585,17 @@ async function handleOnePasswordCommand(
 
   if (action === "import") {
     const vault = getFlag(flags, "vault") || "Dev";
-    const candidates = await listOnePasswordSecretReferences(vault);
+    const itemFilter = getFlagList(flags, "item");
+    const candidates = await listOnePasswordSecretReferences(vault, itemFilter);
     if (hasFlag(flags, "dry-run")) {
+      const known = await knownOnePasswordHandles(store, candidates);
       printJson({
         vault,
+        ...(itemFilter.length ? { items: itemFilter } : {}),
+        newCount: known.newCount,
+        existingCount: known.existingCount,
         candidates: candidates.map((candidate) => ({
+          ...known.statusFor(candidate.reference),
           name: onePasswordHandleName(candidate.itemTitle, candidate.fieldLabel),
           type: candidate.secretType,
           itemTitle: candidate.itemTitle,
@@ -1600,6 +1607,7 @@ async function handleOnePasswordCommand(
           fieldPurpose: candidate.fieldPurpose,
           suggestedEnv: candidate.suggestedEnv,
           companionFields: (candidate.companionFields || []).map((field) => ({
+            ...known.statusFor(field.reference),
             name: onePasswordHandleName(field.itemTitle, field.fieldLabel),
             type: field.secretType,
             itemTitle: field.itemTitle,
@@ -1635,8 +1643,17 @@ async function handleOnePasswordCommand(
       }
     }
 
+    // Existing handles only take policy fields the caller passed explicitly;
+    // new ones keep the old defaults.
+    const explicitPolicy: Partial<SecretPolicy> = {};
+    if (getFlag(flags, "inject-env")) explicitPolicy.injectEnv = getFlag(flags, "inject-env");
+    if (getFlagList(flags, "allow-command").length) explicitPolicy.allowedCommands = getFlagList(flags, "allow-command");
+    if (hasFlag(flags, "max-output-bytes")) explicitPolicy.maxOutputBytes = numericFlag(flags, "max-output-bytes", 16_384);
+
+    let newCount = 0;
+    let existingCount = 0;
     for (const candidate of toImport) {
-      const record = await store.addOnePasswordReference({
+      const { record, created } = await store.importOnePasswordReference({
         name: onePasswordHandleName(candidate.itemTitle, candidate.fieldLabel),
         type: candidate.secretType,
         reference: candidate.reference,
@@ -1645,10 +1662,14 @@ async function handleOnePasswordCommand(
           injectEnv: getFlag(flags, "inject-env") || candidate.suggestedEnv,
           allowedCommands: getFlagList(flags, "allow-command"),
           maxOutputBytes: numericFlag(flags, "max-output-bytes", 16_384)
-        }
+        },
+        existingPolicy: explicitPolicy
       });
+      if (created) newCount += 1;
+      else existingCount += 1;
 
       imported.push({
+        status: created ? "new" : "existing",
         handle: record.handle,
         name: record.name,
         type: record.type,
@@ -1661,7 +1682,15 @@ async function handleOnePasswordCommand(
       });
     }
 
-    printJson({ vault, includeCompanions, importedCount: imported.length, imported });
+    printJson({
+      vault,
+      ...(itemFilter.length ? { items: itemFilter } : {}),
+      includeCompanions,
+      importedCount: imported.length,
+      newCount,
+      existingCount,
+      imported
+    });
     return;
   }
 
@@ -1690,6 +1719,34 @@ async function handleOnePasswordCommand(
   }
 
   throw new Error("onepassword requires status, import, or capture.");
+}
+
+async function knownOnePasswordHandles(store: SecretStore, candidates: OnePasswordSecretReference[]) {
+  const refs = new Set<string>();
+  for (const candidate of candidates) {
+    refs.add(candidate.reference);
+    for (const field of candidate.companionFields || []) refs.add(field.reference);
+  }
+
+  let found = new Map<string, HandleSummary>();
+  let lookupError: string | undefined;
+  try {
+    found = await store.findOnePasswordHandles([...refs]);
+  } catch (error) {
+    // A dry run worked without the store before; keep it working if the store is locked.
+    lookupError = error instanceof Error ? error.message : String(error);
+  }
+
+  const existingCount = lookupError ? undefined : [...refs].filter((ref) => found.has(ref)).length;
+  return {
+    newCount: existingCount === undefined ? undefined : refs.size - existingCount,
+    existingCount,
+    statusFor(reference: string) {
+      if (lookupError) return { status: "unknown", statusError: lookupError };
+      const hit = found.get(reference);
+      return hit ? { status: "existing", existingHandle: hit.handle } : { status: "new" };
+    }
+  };
 }
 
 async function handleOneShotEnvCommand(
@@ -2598,7 +2655,7 @@ Commands:
   s-gw secret allow-destination HANDLE --destination HOST[:PORT]
   s-gw secret set-inject-env HANDLE --inject-env ENV
   s-gw onepassword status
-  s-gw onepassword import [--vault Dev] [--dry-run] [--include-companions] [--allow-command CMD]
+  s-gw onepassword import [--vault Dev] [--item TITLE_OR_ID] [--dry-run] [--include-companions] [--allow-command CMD]
   s-gw onepassword capture --text-stdin [--vault Dev] [--name NAME] [--inject-env ENV] [--allow-command CMD]
   s-gw aws plan|request|run [--wrapper CMD] [--timeout-ms 0] [--raw] -- AWS_ARGS...
   s-gw ssh request HANDLE --target user@host [--port 22] [--arg VALUE]
