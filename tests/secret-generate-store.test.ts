@@ -399,6 +399,60 @@ describe("SecretStore.generateSecret", () => {
     expect(await keychainItems(dbPath)).toEqual([generatedValue]);
   });
 
+  // Rewrites the genuine external head.json (after the store has made it) and fails a generate.
+  async function generateWithHead(rewrite: (pointer: Record<string, string>, dir: string) => Promise<string | undefined>) {
+    const dbPath = await useFakeKeychain();
+    const { store } = await seededStore();
+    const external = path.join(`${tmpHome}-recovery`, "control-plane");
+    const namespace = (await readdir(external))[0];
+    const dir = path.join(external, namespace);
+    const headPath = path.join(dir, "head.json");
+    const pointer = JSON.parse(await readFile(headPath, "utf8"));
+    const replacement = await rewrite(pointer, dir);
+    if (replacement !== undefined) await writeFile(headPath, replacement);
+    vi.spyOn(SecretStore.prototype as never, "writeUnlocked" as never).mockRejectedValue(new Error("synthetic ledger write failure") as never);
+    const error = await generateKeychain(store).catch((e: Error) => e);
+    vi.restoreAllMocks();
+    return { message: (error as Error).message, items: await keychainItems(dbPath) };
+  }
+
+  it.skipIf(!onMac)("ignores only a verified genuine head pointer", async () => {
+    const out = await generateWithHead(async () => undefined);
+    expect(out.message).toContain("credential-store item was removed");
+    expect(out.items).toEqual([]);
+  });
+
+  it.skipIf(!onMac)("keeps the value for a malformed or mismatched head pointer", async () => {
+    const cases: Array<(p: Record<string, string>) => string> = [
+      (p) => JSON.stringify({ ...p, checkpoint: "" }),
+      (p) => JSON.stringify({ ...p, checkpoint: "not-a-checkpoint.json" }),
+      (p) => JSON.stringify({ ...p, fingerprint: "c".repeat(64) }),
+      (p) => JSON.stringify({ ...p, checkpoint: "checkpoint-0000000000001-x-" + "d".repeat(64) + ".json" })
+    ];
+    for (const make of cases) {
+      const out = await generateWithHead(async (pointer) => make(pointer));
+      expect(out.message).toContain("could not prove");
+      expect(out.items).toEqual([generatedValue]);
+      await rm(tmpHome, { recursive: true, force: true });
+      await rm(`${tmpHome}-recovery`, { recursive: true, force: true });
+      await mkdir(tmpHome, { recursive: true });
+    }
+  });
+
+  it.skipIf(!onMac)("checks a valid ledger placed at the exact external head path", async () => {
+    const dbPath = await useFakeKeychain();
+    const { store } = await seededStore();
+    const external = path.join(`${tmpHome}-recovery`, "control-plane");
+    const headPath = path.join(external, (await readdir(external))[0], "head.json");
+    failAfterPublishing(async (draft) => {
+      await writeFile(headPath, JSON.stringify(draft));
+    });
+    const error = await generateKeychain(store).catch((e: Error) => e);
+    vi.restoreAllMocks();
+    expect((error as Error).message).toContain("A recovery copy names");
+    expect(await keychainItems(dbPath)).toEqual([generatedValue]);
+  });
+
   it.skipIf(!onMac)("the real external head pointer has the pointer-only shape and does not block cleanup", async () => {
     const dbPath = await useFakeKeychain();
     const { store } = await seededStore();

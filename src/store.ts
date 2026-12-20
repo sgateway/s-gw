@@ -5298,7 +5298,7 @@ async function candidateHasHandle(filePath: string, handle: string, headPointer:
   } catch (error) {
     // Anything restoration could accept as a ledger is parsed as one first. Only the store's own
     // external head pointer, at its exact path and with the pointer-only shape, is exempt.
-    if (path.resolve(filePath) === path.resolve(headPointer) && isHeadPointerShape(raw)) {
+    if (path.resolve(filePath) === path.resolve(headPointer) && await isVerifiedHeadPointer(raw, path.dirname(headPointer))) {
       return false;
     }
     throw error;
@@ -5306,13 +5306,19 @@ async function candidateHasHandle(filePath: string, handle: string, headPointer:
   return parsed.secrets.some((secret) => secret.handle === handle);
 }
 
-function isHeadPointerShape(raw: string): boolean {
+// A pointer is only ignored when it is pointer-only and names a real sealed checkpoint in its own
+// directory whose filename digest equals the declared fingerprint; anything else stays uncertain.
+async function isVerifiedHeadPointer(raw: string, dir: string): Promise<boolean> {
   try {
     const value = JSON.parse(raw) as Record<string, unknown>;
-    return Object.keys(value).sort().join(",") === "checkpoint,fingerprint,version" &&
-      value.version === 1 &&
-      typeof value.checkpoint === "string" &&
-      typeof value.fingerprint === "string" && /^[a-f0-9]{64}$/.test(value.fingerprint);
+    if (Object.keys(value).sort().join(",") !== "checkpoint,fingerprint,version" || value.version !== 1) {
+      return false;
+    }
+    if (typeof value.checkpoint !== "string" || typeof value.fingerprint !== "string") {
+      return false;
+    }
+    const checkpoint = await sealedControlPlaneCheckpoint(dir, value.checkpoint);
+    return Boolean(checkpoint) && checkpoint!.fingerprint === value.fingerprint;
   } catch {
     return false;
   }
