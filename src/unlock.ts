@@ -21,6 +21,7 @@ import { fileURLToPath } from "node:url";
 import { getSgwHome, MASTER_KEYCHAIN_SERVICE, SECRET_KEYCHAIN_SERVICE } from "./paths.js";
 import { resolveSelfContainedMacRuntime } from "./self-contained-runtime.js";
 import { trustedWindowsPowerShellSync, windowsSystemEnvironment } from "./windows-system.js";
+import { PublicError } from "./public-error.js";
 
 const nativeHelperName = "s-gw-keychain-helper";
 const nativeInspectorName = "s-gw-keychain-inspector";
@@ -129,7 +130,7 @@ export function unlockStatus(): UnlockStatus {
 
 export function setKeychainPassphrase(passphrase: string): void {
   if (!validPassphrase(passphrase)) {
-    throw new Error("Unlock passphrase must be at least 8 characters.");
+    throw new PublicError("Unlock passphrase must be at least 8 characters.");
   }
 
   ensureLocalCredentialStore();
@@ -159,7 +160,7 @@ export function deleteKeychainPassphrase(): boolean {
     );
     const result = JSON.parse(output) as { deleted?: unknown };
     if (typeof result.deleted !== "boolean") {
-      throw new Error("Windows Credential Manager delete returned an invalid response.");
+      throw new PublicError("Windows Credential Manager delete returned an invalid response.");
     }
     if (keychainItemExists(info)) {
       throw new Error(`The OS credential store did not delete the unlock value for account ${info.account}.`);
@@ -212,7 +213,7 @@ export function defaultSecretKeychainService(): string {
 
 export function setMacKeychainItem(ref: MacKeychainItemRef, value: string): void {
   if (!value) {
-    throw new Error("Cannot store an empty Keychain item.");
+    throw new PublicError("Cannot store an empty Keychain item.");
   }
 
   preparePersistentMacHelper();
@@ -297,13 +298,13 @@ function readKeychainPassphrase(): string | undefined {
 
 function ensureLocalCredentialStore(): void {
   if (!keychainInfo().supported) {
-    throw new Error("OS credential-store unlock is only available on macOS, Windows, or Linux with Secret Service.");
+    throw new PublicError("OS credential-store unlock is only available on macOS, Windows, or Linux with Secret Service.");
   }
 }
 
 function ensureNativeCredentialStore(info: KeychainInfo): void {
   if (!info.supported) {
-    throw new Error("OS credential-store secret storage is only available on macOS or Windows.");
+    throw new PublicError("OS credential-store secret storage is only available on macOS or Windows.");
   }
 
   if (
@@ -320,7 +321,7 @@ function keychainInfoForItem(ref: MacKeychainItemRef): KeychainInfo {
   const service = ref.service.trim();
   const account = ref.account.trim();
   if (!service || !account) {
-    throw new Error("Keychain service and account are required.");
+    throw new PublicError("Keychain service and account are required.");
   }
 
   return {
@@ -428,7 +429,7 @@ export function installPersistentKeychainHelper(
   options: PersistentKeychainHelperOptions = {}
 ): PersistentKeychainHelperInstall {
   if (process.platform !== "darwin") {
-    throw new Error("The persistent Keychain helper is only available on macOS.");
+    throw new PublicError("The persistent Keychain helper is only available on macOS.");
   }
 
   const source = options.sourcePath || findPackagedNativeHelper();
@@ -810,7 +811,7 @@ function inspectTrustedHelpers(ref: MacKeychainItemRef, candidates: string[]): s
   if (candidates.length === 0) return [];
   const inspector = findPackagedKeychainInspector();
   if (!inspector) {
-    throw new Error("The macOS Keychain inspector is missing. Reinstall s-gw before accessing credentials.");
+    throw new PublicError("The macOS Keychain inspector is missing. Reinstall s-gw before accessing credentials.");
   }
 
   const args = ["trusted-helper", "--service", ref.service, "--account", ref.account];
@@ -828,10 +829,10 @@ function inspectTrustedHelpers(ref: MacKeychainItemRef, candidates: string[]): s
   try {
     parsed = JSON.parse(result.stdout);
   } catch {
-    throw new Error("Keychain inspector returned invalid JSON.");
+    throw new PublicError("Keychain inspector returned invalid JSON.");
   }
   const values = (parsed as { trustedHelpers?: unknown }).trustedHelpers;
-  if (!Array.isArray(values)) throw new Error("Keychain inspector returned an invalid helper list.");
+  if (!Array.isArray(values)) throw new PublicError("Keychain inspector returned an invalid helper list.");
   const allowed = new Set(candidates);
   return values.filter((value): value is string => typeof value === "string" && allowed.has(value));
 }
@@ -1035,7 +1036,7 @@ function keychainItemExists(info: KeychainInfo): boolean {
       if (process.env.SGW_ALLOW_SECURITY_CLI === "1") {
         return keychainItemExistsWithSecurityCli(info);
       }
-      throw new Error("The macOS Keychain inspector is missing. Reinstall s-gw before accessing credentials.");
+      throw new PublicError("The macOS Keychain inspector is missing. Reinstall s-gw before accessing credentials.");
     }
     const result = spawnSync(inspector, ["exists", "--service", info.service, "--account", info.account], {
       encoding: "utf8",
@@ -1061,7 +1062,7 @@ function keychainItemExists(info: KeychainInfo): boolean {
     );
     const status = JSON.parse(output) as { configured?: unknown };
     if (typeof status.configured !== "boolean") {
-      throw new Error("Windows Credential Manager status returned an invalid response.");
+      throw new PublicError("Windows Credential Manager status returned an invalid response.");
     }
     return status.configured;
   }

@@ -2,7 +2,7 @@ import { randomBytes, timingSafeEqual } from "node:crypto";
 import { existsSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
-import type { AddressInfo } from "node:net";
+import { isIP, type AddressInfo } from "node:net";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
@@ -28,6 +28,7 @@ import {
 import { getAgentCodeGuardPlan, listAgentProfiles, renderAgentMcpSnippet, resolveAgentProfile } from "./agents.js";
 import { assertMacRuntimeForManagedSurfaces, getPackageLayout, readinessForUnlock } from "./install.js";
 import { getSgwInstanceKey } from "./paths.js";
+import { PublicError } from "./public-error.js";
 import { SecretStore, previewScopedAllowPolicy, type AddApprovalPolicyRuleInput, type UpdateApprovalPolicyRuleInput } from "./store.js";
 import { buildApprovalSummary } from "./approval-summary.js";
 import { unlockStatus } from "./unlock.js";
@@ -162,7 +163,20 @@ export async function startConsoleServer(options: ConsoleServerOptions = {}): Pr
   const updateTimer = setInterval(() => void updateChecker.check(true), UPDATE_CHECK_INTERVAL_MS);
   updateTimer.unref();
 
+  // Filled in once we know the bound port. Until then nothing passes the host check.
+  let hostGuard: ConsoleHostGuard | undefined;
+
   const server = createServer((req, res) => {
+    try {
+      checkConsoleRequestSource(req, hostGuard);
+    } catch (error) {
+      // Drain the unread body so the client gets the refusal instead of a reset socket.
+      req.resume();
+      res.shouldKeepAlive = false;
+      sendError(res, error);
+      return;
+    }
+
     handleRequest(req, res, store, token, uiDir, updateChecker, agentOptions, instanceKey).catch((error) => {
       sendError(res, error);
     });
@@ -177,8 +191,18 @@ export async function startConsoleServer(options: ConsoleServerOptions = {}): Pr
   });
 
   const address = server.address() as AddressInfo;
-  const shownHost = host === "0.0.0.0" || host === "::" ? "127.0.0.1" : host;
-  const url = `http://${shownHost}:${address.port}/`;
+  hostGuard = consoleHostGuard(host, address.address, address.port);
+  if (hostGuard.warning) {
+    console.warn(hostGuard.warning);
+  }
+  // A hostname bind is refused by the guard, so hand out the address it actually bound.
+  let shownHost = host;
+  if (host === "0.0.0.0" || host === "::") {
+    shownHost = "127.0.0.1";
+  } else if (hostGuard.warning) {
+    shownHost = address.address;
+  }
+  const url = `http://${bracketHost(shownHost)}:${address.port}/`;
 
   return {
     url,
@@ -357,8 +381,8 @@ async function handleApi(
   }
 
   if (req.method === "POST" && url.pathname === "/api/secrets") {
-    const body = await readJson(req, { normalizeSyntaxError: true });
-    const record = await addLocalSecret(store, {
+    const body = await readJson(req);
+    const input = {
       name: stringValue(body.name, "name"),
       type: secretType(body.type),
       provider: optionalString(body.provider),
@@ -371,7 +395,14 @@ async function handleApi(
         maxOutputBytes: numberValue(body.maxOutputBytes, 16_384)
       },
       details: secretDetailsValue(body.details)
-    }, localBackendValue(body.backend));
+    };
+    const backend = localBackendValue(body.backend);
+    let record: Awaited<ReturnType<typeof addLocalSecret>>;
+    try {
+      record = await addLocalSecret(store, input, backend);
+    } catch (error) {
+      throw credentialProviderError(error);
+    }
 
     sendJson(res, 201, {
       handle: record.handle,
@@ -1090,8 +1121,7 @@ function consoleContentSecurityPolicy(nonce: string): string {
 }
 
 async function readJson(
-  req: IncomingMessage,
-  options: { normalizeSyntaxError?: boolean } = {}
+  req: IncomingMessage
 ): Promise<Record<string, unknown>> {
   const chunks: Buffer[] = [];
   let size = 0;
@@ -1115,7 +1145,7 @@ async function readJson(
   try {
     parsed = JSON.parse(text);
   } catch (error) {
-    if (options.normalizeSyntaxError && error instanceof SyntaxError) {
+    if (error instanceof SyntaxError) {
       throw new HttpError(400, "Malformed JSON request body.");
     }
     throw error;
@@ -1125,6 +1155,163 @@ async function readJson(
   }
 
   return parsed as Record<string, unknown>;
+}
+
+interface ConsoleHostGuard {
+  port: number;
+  literals: Set<string>;
+  anyIpLiteral: boolean;
+  warning?: string;
+}
+
+interface HostAuthority {
+  hostname: string;
+  port: number;
+}
+
+const UNSAFE_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"]);
+// URL-canonical spellings: [::ffff:127.0.0.1] parses to [::ffff:7f00:1].
+const LOOPBACK_LITERALS = ["127.0.0.1", "[::1]", "[::ffff:7f00:1]"];
+
+function bracketHost(host: string): string {
+  return isIP(host) === 6 ? `[${host}]` : host;
+}
+
+function parseHostAuthority(raw: string | undefined): HostAuthority | undefined {
+  const text = (raw || "").trim();
+  // Anything beyond host[:port] (userinfo, paths, spaces) is not a Host we answer.
+  if (!text || /[/\\@?#\s]/.test(text)) {
+    return undefined;
+  }
+
+  let parsed: URL;
+  try {
+    parsed = new URL(`http://${text}`);
+  } catch {
+    return undefined;
+  }
+
+  return { hostname: parsed.hostname.toLowerCase(), port: parsed.port ? Number(parsed.port) : 80 };
+}
+
+function isLoopbackName(hostname: string): boolean {
+  const name = hostname.endsWith(".") ? hostname.slice(0, -1) : hostname;
+  return name === "localhost" || name.endsWith(".localhost");
+}
+
+function isIpLiteral(hostname: string): boolean {
+  return isIP(hostname.replace(/^\[|\]$/g, "")) !== 0;
+}
+
+function consoleHostGuard(bindHost: string, boundAddress: string, port: number): ConsoleHostGuard {
+  const anyIpLiteral = boundAddress === "0.0.0.0" || boundAddress === "::";
+  const literals = new Set(LOOPBACK_LITERALS);
+  const bound = parseHostAuthority(bracketHost(boundAddress));
+  if (!anyIpLiteral && bound) {
+    literals.add(bound.hostname);
+  }
+
+  const guard: ConsoleHostGuard = { port, literals, anyIpLiteral };
+  const configured = parseHostAuthority(bracketHost(bindHost));
+  if (configured && !isIpLiteral(configured.hostname) && !isLoopbackName(configured.hostname)) {
+    // A DNS name can be re-pointed later, so it never becomes a trusted browser origin.
+    guard.warning =
+      `s-gw console: --host ${bindHost} is a hostname. Browsers must open the console by IP address ` +
+      `(http://${bracketHost(boundAddress)}:${port}/) or localhost; requests addressed to ${bindHost} are refused.`;
+  }
+
+  return guard;
+}
+
+function hostAllowed(authority: HostAuthority | undefined, guard: ConsoleHostGuard): boolean {
+  if (!authority || authority.port !== guard.port) {
+    return false;
+  }
+
+  if (isLoopbackName(authority.hostname)) {
+    return true;
+  }
+
+  if (!isIpLiteral(authority.hostname)) {
+    return false;
+  }
+
+  return guard.anyIpLiteral || guard.literals.has(authority.hostname);
+}
+
+function sameAuthority(a: HostAuthority | undefined, b: HostAuthority): boolean {
+  return !!a && a.hostname === b.hostname && a.port === b.port;
+}
+
+function headerText(req: IncomingMessage, name: string): string | undefined {
+  const value = req.headers[name];
+  return Array.isArray(value) ? value[0] : value;
+}
+
+// The target is later read with the WHATWG URL parser, which treats "\\" like "/" and drops
+// tabs and newlines. Refuse anything it could read as a different authority than Host.
+function targetAuthorityMatches(target: string, host: HostAuthority): boolean {
+  if (/[\\\x00-\x20\x7f]/.test(target)) {
+    return false;
+  }
+
+  if (target.startsWith("/")) {
+    return !target.startsWith("//");
+  }
+
+  // OPTIONS * carries no authority to compare.
+  if (target === "*") {
+    return true;
+  }
+
+  let parsed: URL;
+  try {
+    parsed = new URL(target);
+  } catch {
+    return false;
+  }
+
+  if (parsed.protocol !== "http:" || parsed.username || parsed.password) {
+    return false;
+  }
+
+  return sameAuthority(parseHostAuthority(parsed.host), host);
+}
+
+function originMatches(origin: string, host: HostAuthority): boolean {
+  let parsed: URL;
+  try {
+    parsed = new URL(origin);
+  } catch {
+    return false;
+  }
+
+  if (parsed.protocol !== "http:" || parsed.origin !== origin.trim().toLowerCase()) {
+    return false;
+  }
+
+  return sameAuthority(parseHostAuthority(parsed.host), host);
+}
+
+function checkConsoleRequestSource(req: IncomingMessage, guard: ConsoleHostGuard | undefined): void {
+  const host = parseHostAuthority(headerText(req, "host"));
+  if (!guard || !host || !hostAllowed(host, guard) || !targetAuthorityMatches(req.url || "/", host)) {
+    throw new HttpError(421, "This s-gw console only answers on its local address.");
+  }
+
+  if (!UNSAFE_METHODS.has((req.method || "GET").toUpperCase())) {
+    return;
+  }
+
+  const fetchSite = headerText(req, "sec-fetch-site");
+  if (fetchSite && fetchSite !== "same-origin" && fetchSite !== "none") {
+    throw new HttpError(403, "Cross-site requests to the s-gw console are not allowed.");
+  }
+
+  const origin = headerText(req, "origin");
+  if (origin !== undefined && !originMatches(origin, host)) {
+    throw new HttpError(403, "Cross-site requests to the s-gw console are not allowed.");
+  }
 }
 
 function validConsoleToken(req: IncomingMessage, expected: string): boolean {
@@ -1655,10 +1842,47 @@ function sendCsv(res: ServerResponse, csv: string): void {
   res.end(csv);
 }
 
+const UNEXPECTED_ERROR_MESSAGE = "The s-gw console hit an unexpected error. Details are in the console log.";
+
+// The Add credential dialog shows the credential helper's own diagnostic (for example
+// "unlock the keyring"), so provider failures stay readable unless they name a local path.
+const LOCAL_PATH_PATTERN = /(?:^|[\s:'"(=])(?:~?\/[^\s/]+\/|[A-Za-z]:\\)/;
+
+function credentialProviderError(error: unknown): unknown {
+  if (error instanceof PublicError || error instanceof HttpError || !(error instanceof Error)) {
+    return error;
+  }
+  if ((error as NodeJS.ErrnoException).code || LOCAL_PATH_PATTERN.test(error.message)) {
+    return error;
+  }
+  return new PublicError(error.message);
+}
+
+function logUnexpectedError(error: unknown): void {
+  if (!(error instanceof Error)) {
+    console.error("s-gw console request failed:", String(error));
+    return;
+  }
+
+  const code = (error as NodeJS.ErrnoException).code;
+  console.error(`s-gw console request failed: ${error.name}${code ? ` (${code})` : ""}: ${error.message}`);
+}
+
+// Only errors written for clients (HttpError, PublicError) are echoed. Plain errors can
+// carry lock paths, helper paths or wrapped tool output, so they get a fixed message.
 function sendError(res: ServerResponse, error: unknown): void {
-  const message = error instanceof Error ? error.message : String(error);
-  const status = error instanceof HttpError ? error.status : statusForErrorMessage(message);
-  sendJson(res, status, { error: message });
+  if (error instanceof HttpError) {
+    sendJson(res, error.status, { error: error.message });
+    return;
+  }
+
+  if (error instanceof PublicError) {
+    sendJson(res, error.status ?? statusForErrorMessage(error.message), { error: error.message });
+    return;
+  }
+
+  logUnexpectedError(error);
+  sendJson(res, 500, { error: UNEXPECTED_ERROR_MESSAGE });
 }
 
 function statusForErrorMessage(message: string): number {

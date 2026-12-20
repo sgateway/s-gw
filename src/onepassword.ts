@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { resolveCommandExecutable } from "./command-path.js";
 import type { SecretType } from "./types.js";
+import { PublicError } from "./public-error.js";
 
 const GATED_REAL_OP_SUFFIX = ".sgw-real";
 
@@ -82,15 +83,15 @@ interface OnePasswordItemDetail {
 export function normalizeOnePasswordReference(reference: string): string {
   const trimmed = reference.trim();
   if (!trimmed) {
-    throw new Error("1Password reference is required.");
+    throw new PublicError("1Password reference is required.");
   }
 
   if (trimmed.includes("\0") || /[\r\n]/.test(trimmed)) {
-    throw new Error("1Password reference cannot contain control characters.");
+    throw new PublicError("1Password reference cannot contain control characters.");
   }
 
   if (!/^op:\/\/[^/]+\/[^/]+\/.+/.test(trimmed)) {
-    throw new Error("1Password reference must look like op://vault/item/field.");
+    throw new PublicError("1Password reference must look like op://vault/item/field.");
   }
 
   return trimmed;
@@ -175,7 +176,7 @@ export async function createOnePasswordSecretReference(
   const vault = normalizeVaultName(input.vault || "Dev");
   const title = normalizeItemTitle(input.title);
   if (!input.value) {
-    throw new Error("Cannot create an empty 1Password secret.");
+    throw new PublicError("Cannot create an empty 1Password secret.");
   }
 
   const tmpDir = await mkdtemp(path.join(os.tmpdir(), "sgw-op-create-"));
@@ -198,7 +199,7 @@ export async function createOnePasswordSecretReference(
     ], "gate");
     const field = (created.fields || []).find((item) => item.id === "credential" || item.label === "credential");
     if (!field) {
-      throw new Error("1Password did not return the created credential field.");
+      throw new PublicError("1Password did not return the created credential field.");
     }
 
     const fieldId = field.id?.trim() || "credential";
@@ -260,7 +261,7 @@ export async function readOnePasswordReference(
   }
 
   if (timedOut) {
-    throw new Error(`Timed out reading 1Password reference after ${timeoutMs}ms.`);
+    throw new PublicError(`Timed out reading 1Password reference after ${timeoutMs}ms.`);
   }
 
   if (status.error) {
@@ -273,7 +274,7 @@ export async function readOnePasswordReference(
   }
 
   if (!stdout) {
-    throw new Error("1Password returned an empty secret.");
+    throw new PublicError("1Password returned an empty secret.");
   }
 
   return stdout.replace(/\r?\n$/, "");
@@ -328,7 +329,7 @@ async function runOp(args: string[], route: OnePasswordRoute, input?: string): P
   }
 
   if (timedOut) {
-    throw new Error(`Timed out running 1Password CLI after ${timeoutMs}ms.`);
+    throw new PublicError(`Timed out running 1Password CLI after ${timeoutMs}ms.`);
   }
 
   if (status.error) {
@@ -379,7 +380,7 @@ function requestedOpCommand(): string {
   const testCommand = process.env.SGW_REAL_OP_PATH?.trim();
   if (testCommand) {
     if (process.env.SGW_TEST_MODE !== "1") {
-      throw new Error("SGW_REAL_OP_PATH is restricted to isolated s-gw tests; use SGW_OP_CLI for a custom 1Password CLI path.");
+      throw new PublicError("SGW_REAL_OP_PATH is restricted to isolated s-gw tests; use SGW_OP_CLI for a custom 1Password CLI path.");
     }
     return testCommand;
   }
@@ -541,7 +542,7 @@ function companionForField(
 function normalizeItemTitle(title: string): string {
   const trimmed = title.trim();
   if (!trimmed || trimmed.includes("\0") || /[\r\n]/.test(trimmed)) {
-    throw new Error("1Password item title is required.");
+    throw new PublicError("1Password item title is required.");
   }
 
   return trimmed.slice(0, 180);
@@ -632,7 +633,7 @@ function filterItems(items: OnePasswordItemSummary[], wanted: string[], vault: s
   }
 
   if (missing.length) {
-    throw new Error(`No 1Password item in vault ${vault} matches ${missing.map((value) => JSON.stringify(value)).join(", ")} (use the item title or id).`);
+    throw new PublicError(`No 1Password item in vault ${vault} matches ${missing.map((value) => JSON.stringify(value)).join(", ")} (use the item title or id).`);
   }
   return picked;
 }
@@ -665,7 +666,7 @@ function encodeRefSegment(value: string): string {
 function normalizeVaultName(vault: string): string {
   const trimmed = vault.trim();
   if (!trimmed || trimmed.includes("\0") || /[\r\n]/.test(trimmed)) {
-    throw new Error("1Password vault name is required.");
+    throw new PublicError("1Password vault name is required.");
   }
 
   return trimmed;

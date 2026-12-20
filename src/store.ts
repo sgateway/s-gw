@@ -79,6 +79,7 @@ import type {
   SecretValueCache,
   StoreFile
 } from "./types.js";
+import { PublicError } from "./public-error.js";
 
 const defaultApprovalSettings: ApprovalSettings = {
   mode: "per-transaction",
@@ -371,7 +372,7 @@ export class SecretStore {
 
   async addSecret(input: AddSecretInput): Promise<SecretRecord> {
     if (!input.value) {
-      throw new Error("Cannot add an empty secret.");
+      throw new PublicError("Cannot add an empty secret.");
     }
 
     return this.mutate(async (store) => {
@@ -420,7 +421,7 @@ export class SecretStore {
 
   async addKeychainSecret(input: AddKeychainSecretInput): Promise<SecretRecord> {
     if (!input.value) {
-      throw new Error("Cannot add an empty secret.");
+      throw new PublicError("Cannot add an empty secret.");
     }
 
     return this.mutate(async (store) => {
@@ -563,13 +564,13 @@ export class SecretStore {
   async allowCommand(handle: string, command: string): Promise<HandleSummary> {
     const trimmed = command.trim();
     if (!trimmed) {
-      throw new Error("Command is required.");
+      throw new PublicError("Command is required.");
     }
 
     return this.mutate((store) => {
       const secret = store.secrets.find((item) => item.handle === handle);
       if (!secret) {
-        throw new Error(`Unknown secret handle: ${handle}`);
+        throw new PublicError(`Unknown secret handle: ${handle}`);
       }
 
       const allowed = new Set(secret.policy.allowedCommands || []);
@@ -584,13 +585,13 @@ export class SecretStore {
   async setInjectEnv(handle: string, injectEnv: string): Promise<HandleSummary> {
     const trimmed = injectEnv.trim();
     if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(trimmed)) {
-      throw new Error(`Invalid environment variable name: ${trimmed || "(empty)"}`);
+      throw new PublicError(`Invalid environment variable name: ${trimmed || "(empty)"}`);
     }
 
     return this.mutate((store) => {
       const secret = store.secrets.find((item) => item.handle === handle);
       if (!secret) {
-        throw new Error(`Unknown secret handle: ${handle}`);
+        throw new PublicError(`Unknown secret handle: ${handle}`);
       }
 
       secret.policy = normalizePolicy({ injectEnv: trimmed }, secret.policy);
@@ -604,7 +605,7 @@ export class SecretStore {
     const store = await this.read();
     const found = store.secrets.find((secret) => secret.handle === handle);
     if (!found) {
-      throw new Error(`Unknown secret handle: ${handle}`);
+      throw new PublicError(`Unknown secret handle: ${handle}`);
     }
 
     return found;
@@ -723,7 +724,7 @@ export class SecretStore {
     return this.mutate((store) => {
       const index = store.secrets.findIndex((secret) => secret.handle === handle);
       if (index < 0) {
-        throw new Error(`Unknown secret handle: ${handle}`);
+        throw new PublicError(`Unknown secret handle: ${handle}`);
       }
 
       const deleted = store.secrets[index];
@@ -804,7 +805,7 @@ export class SecretStore {
       pruneExpiredApprovalGrants(store, new Date().toISOString());
       const index = store.approvalGrants.findIndex((grant) => grant.id === id);
       if (index < 0) {
-        throw new Error(`Unknown approval grant: ${id}`);
+        throw new PublicError(`Unknown approval grant: ${id}`);
       }
 
       const [revoked] = store.approvalGrants.splice(index, 1);
@@ -848,19 +849,19 @@ export class SecretStore {
   async updateApprovalPolicyRule(id: string, input: UpdateApprovalPolicyRuleInput): Promise<ApprovalPolicyRule> {
     return this.mutate((store) => {
       if (!hasApprovalPolicyUpdate(input)) {
-        throw new Error("Approval policy update must include at least one change.");
+        throw new PublicError("Approval policy update must include at least one change.");
       }
 
       const rules = store.approvalPolicyRules || [];
       const existing = rules.find((rule) => rule.id === id);
       if (!existing) {
-        throw new Error(`Unknown approval policy: ${id}`);
+        throw new PublicError(`Unknown approval policy: ${id}`);
       }
 
       const now = new Date().toISOString();
       const existingConditions = normalizeApprovalPolicyConditions(existing.conditions);
       if (exactBindingsWouldConflict(existingConditions, input.conditions)) {
-        throw new Error("Approval policies with exact credential bindings keep their bindings, credentials, and environment variables fixed. Create a new rule to change them.");
+        throw new PublicError("Approval policies with exact credential bindings keep their bindings, credentials, and environment variables fixed. Create a new rule to change them.");
       }
       const rule = normalizeApprovalPolicyRule(
         {
@@ -920,7 +921,7 @@ export class SecretStore {
       const rules = store.approvalPolicyRules || [];
       const index = rules.findIndex((rule) => rule.id === id);
       if (index < 0) {
-        throw new Error(`Unknown approval policy: ${id}`);
+        throw new PublicError(`Unknown approval policy: ${id}`);
       }
 
       const [deleted] = rules.splice(index, 1);
@@ -935,7 +936,7 @@ export class SecretStore {
     return this.mutate((store) => {
       const rule = (store.approvalPolicyRules || []).find((item) => item.id === id);
       if (!rule) {
-        throw new Error(`Unknown approval policy: ${id}`);
+        throw new PublicError(`Unknown approval policy: ${id}`);
       }
       if (rule.enabled === enabled) {
         return { id, enabled };
@@ -1033,7 +1034,7 @@ export class SecretStore {
     const store = await this.read();
     const found = store.requests.find((request) => request.id === id);
     if (!found) {
-      throw new Error(`Unknown request: ${id}`);
+      throw new PublicError(`Unknown request: ${id}`);
     }
 
     return found;
@@ -1078,16 +1079,16 @@ export class SecretStore {
     return this.mutate((store) => {
       const request = store.requests.find((item) => item.id === id);
       if (!request) {
-        throw new Error(`Unknown request: ${id}`);
+        throw new PublicError(`Unknown request: ${id}`);
       }
       if (request.state !== "pending") {
-        throw new Error(`Only pending requests can be approved. Current state: ${request.state}`);
+        throw new PublicError(`Only pending requests can be approved. Current state: ${request.state}`);
       }
 
       const now = new Date().toISOString();
       const secret = store.secrets.find((item) => item.handle === request.handle);
       if (!secret) {
-        throw new Error(`Unknown secret handle: ${request.handle}`);
+        throw new PublicError(`Unknown secret handle: ${request.handle}`);
       }
       const agentName = durablePolicyAgentName(request);
       let rule = matchingApprovalPolicyRuleForAction(store, secret, request.action, agentName, now);
@@ -1096,7 +1097,7 @@ export class SecretStore {
       if (rule?.decision !== "allow") {
         const deny = blockingDenyPolicyRuleForAction(store, secret, request.action, agentName, now);
         if (deny) {
-          throw new Error(`Approval policy ${deny.name} denies this request. Edit or disable it before creating an allow rule.`);
+          throw new PublicError(`Approval policy ${deny.name} denies this request. Edit or disable it before creating an allow rule.`);
         }
 
         addApprovalPolicyRuleInStore(store, scopedAllowPolicyInput(request, agentName), now, {
@@ -1108,7 +1109,7 @@ export class SecretStore {
         store.approvalPolicyRules = arranged.rules;
         rule = matchingApprovalPolicyRuleForAction(store, secret, request.action, agentName, now);
         if (rule?.decision !== "allow") {
-          throw new Error("An existing policy takes precedence over this allow rule. Edit that policy before allowing this request.");
+          throw new PublicError("An existing policy takes precedence over this allow rule. Edit that policy before allowing this request.");
         }
 
         clearOnePasswordPolicyCaches(store);
@@ -1128,7 +1129,7 @@ export class SecretStore {
   async denyRequest(id: string): Promise<RequestRecord> {
     return this.updateRequest(id, (request, store) => {
       if (request.state !== "pending") {
-        throw new Error(`Only pending requests can be denied. Current state: ${request.state}`);
+        throw new PublicError(`Only pending requests can be denied. Current state: ${request.state}`);
       }
 
       const now = new Date().toISOString();
@@ -1143,7 +1144,7 @@ export class SecretStore {
     const allowed = parseAllowedDestination(destination);
     return this.mutate(store => {
       const secret = store.secrets.find(item => item.handle === handle);
-      if (!secret) throw new Error(`Unknown secret handle: ${handle}`);
+      if (!secret) throw new PublicError(`Unknown secret handle: ${handle}`);
       secret.policy.allowedDestinations = uniqueStrings([...(secret.policy.allowedDestinations || []), allowed]);
       secret.updatedAt = new Date().toISOString();
       store.audit.push(audit("secret.destination.allowed", `Allowed destination ${allowed}.`, handle));
@@ -1156,21 +1157,21 @@ export class SecretStore {
     const request = store.requests.find(item => item.id === id);
     if (!request || !["http_request", "ssh_session"].includes(request.action.kind) ||
         !["approved", "executing"].includes(request.state)) {
-      throw new Error("Owned request authorization is no longer active.");
+      throw new PublicError("Owned request authorization is no longer active.");
     }
     const secret = store.secrets.find(item => item.handle === request.handle);
-    if (!secret) throw new Error("Owned credential handle was removed.");
+    if (!secret) throw new PublicError("Owned credential handle was removed.");
     assertActionAllowed(secret, request.action);
     const now = new Date().toISOString();
     const agentName = request.agentName || requestAgentName(request.reason);
     const rule = matchingApprovalPolicyRuleForAction(store, secret, request.action, agentName, now);
-    if (rule?.decision === "deny") throw new Error("Owned operation was denied by the current policy.");
+    if (rule?.decision === "deny") throw new PublicError("Owned operation was denied by the current policy.");
     if (request.approvalGrantId) {
       const grant = activeApprovalGrant(store, request.handle, request.action, agentName, now);
-      if (!grant || grant.id !== request.approvalGrantId) throw new Error("Owned approval grant expired or was revoked.");
+      if (!grant || grant.id !== request.approvalGrantId) throw new PublicError("Owned approval grant expired or was revoked.");
     }
     const error = automaticRequestAuthorizationError(store, request, now);
-    if (error) throw new Error(error);
+    if (error) throw new PublicError(error);
   }
 
   async claimApprovedRequest(id: string): Promise<RequestRecord> {
@@ -1182,10 +1183,10 @@ export class SecretStore {
       pruneExpiredApprovalGrants(store, now);
       const request = store.requests.find((item) => item.id === id);
       if (!request) {
-        throw new Error(`Unknown request: ${id}`);
+        throw new PublicError(`Unknown request: ${id}`);
       }
       if (request.state !== "approved") {
-        throw new Error(`Request ${id} is ${request.state}; local approval is required before execution.`);
+        throw new PublicError(`Request ${id} is ${request.state}; local approval is required before execution.`);
       }
 
       let upgradedLegacyAbsolute = false;
@@ -1194,7 +1195,7 @@ export class SecretStore {
           !request.action.resolvedCommand && isAbsoluteCommand(request.action.command);
         request.action = actionReadyForExecution(request.action, true);
         const secret = store.secrets.find((item) => item.handle === request.handle);
-        if (!secret) throw new Error(`Unknown secret handle: ${request.handle}`);
+        if (!secret) throw new PublicError(`Unknown secret handle: ${request.handle}`);
         assertActionAllowed(secret, request.action);
         assertBoundHandlesAllowed(store, request.handle, request.action);
         if (upgradedLegacyAbsolute) migrateRequestGrantToPinnedAction(store, request);
@@ -1204,7 +1205,7 @@ export class SecretStore {
         request.updatedAt = now;
         request.error = executionError;
         store.audit.push(audit("request.failed", `Request ${id} failed: ${executionError}`, request.handle, id));
-        return { request, error: executionError };
+        return { request, error: executionError, publicError: error instanceof PublicError };
       }
 
       const authorizationError = automaticRequestAuthorizationError(store, request, now);
@@ -1214,7 +1215,7 @@ export class SecretStore {
         request.updatedAt = now;
         request.error = authorizationError;
         store.audit.push(audit("request.authorization_revoked", authorizationError, request.handle, id));
-        return { request, error: authorizationError };
+        return { request, error: authorizationError, publicError: true };
       }
 
       request.state = "executing";
@@ -1224,7 +1225,7 @@ export class SecretStore {
     });
 
     if (claimed.error) {
-      throw new Error(claimed.error);
+      throw claimed.publicError ? new PublicError(claimed.error) : new Error(claimed.error);
     }
     return claimed.request;
   }
@@ -1282,9 +1283,9 @@ export class SecretStore {
         // Tell the user why nothing happened instead of silently returning an empty list.
         const found = store.requests.find((request) => request.id === requestId);
         if (!found) {
-          throw new Error(`Unknown request: ${requestId}`);
+          throw new PublicError(`Unknown request: ${requestId}`);
         }
-        throw new Error(`Request ${requestId} is ${found.state}, not executing; nothing to recover.`);
+        throw new PublicError(`Request ${requestId} is ${found.state}, not executing; nothing to recover.`);
       }
 
       for (const request of targets) {
@@ -1303,7 +1304,7 @@ export class SecretStore {
   async markExecuted(id: string, summary: ExecutionSummary): Promise<RequestRecord> {
     return this.updateRequest(id, (request, store) => {
       if (request.state !== "executing" && request.state !== "approved") {
-        throw new Error(`Only approved or executing requests can be marked executed. Current state: ${request.state}`);
+        throw new PublicError(`Only approved or executing requests can be marked executed. Current state: ${request.state}`);
       }
 
       const now = new Date().toISOString();
@@ -1319,7 +1320,7 @@ export class SecretStore {
   async markFailed(id: string, errorMessage: string): Promise<RequestRecord> {
     return this.updateRequest(id, (request, store) => {
       if (request.state !== "executing" && request.state !== "approved") {
-        throw new Error(`Only approved or executing requests can be marked failed. Current state: ${request.state}`);
+        throw new PublicError(`Only approved or executing requests can be marked failed. Current state: ${request.state}`);
       }
 
       request.state = "failed";
@@ -1468,7 +1469,7 @@ export class SecretStore {
       const rules = store.browserEnrollmentRules || [];
       const found = rules.find((rule) => rule.id === id);
       if (!found) {
-        throw new Error(`Unknown browser enrollment rule: ${id}`);
+        throw new PublicError(`Unknown browser enrollment rule: ${id}`);
       }
       const remaining = rules.filter((rule) => rule.id !== id);
       if (remaining.length) store.browserEnrollmentRules = remaining;
@@ -1543,7 +1544,7 @@ export class SecretStore {
     return this.mutate((store) => {
       const found = store.requests.find((request) => request.id === id);
       if (!found) {
-        throw new Error(`Unknown request: ${id}`);
+        throw new PublicError(`Unknown request: ${id}`);
       }
 
       updater(found, store);
@@ -1598,7 +1599,7 @@ export class SecretStore {
     const controlChanged = previousFingerprint !== nextFingerprint;
 
     if (expectedRevision.manifestFingerprint && expectedRevision.manifestFingerprint !== previousFingerprint) {
-      throw new Error("s-gw store control manifest changed while a write was in progress; retry the operation.");
+      throw new PublicError("s-gw store control manifest changed while a write was in progress; retry the operation.");
     }
 
     if (controlChanged && previous && previousFingerprint) {
@@ -1668,7 +1669,7 @@ export class SecretStore {
       if (manifest?.recoverySealed && !(await latestSealedExternalControlPlaneCheckpoint(this.home))) {
         const legacy = await latestSealedControlPlaneCheckpoint(legacyExternalControlPlaneBackupDir(this.home));
         if (!legacy) {
-          throw new Error("s-gw sealed recovery checkpoint is unavailable; refusing to initialize from an unanchored ledger.");
+          throw new PublicError("s-gw sealed recovery checkpoint is unavailable; refusing to initialize from an unanchored ledger.");
         }
       }
       const recovered = await recoverStoreFromBackups(
@@ -1723,7 +1724,7 @@ export class SecretStore {
           if (recovered) {
             return recovered;
           }
-          throw new Error("s-gw store control manifest is unavailable and no verified recovery copy exists.");
+          throw new PublicError("s-gw store control manifest is unavailable and no verified recovery copy exists.");
         }
 
         const checkpoint = await ensureSealedControlPlaneCheckpoint(this.home, store, fingerprint, lock);
@@ -1757,7 +1758,7 @@ export class SecretStore {
         if (recovered) {
           return recovered;
         }
-        throw new Error("s-gw store control manifest is unavailable and no verified recovery copy exists.");
+        throw new PublicError("s-gw store control manifest is unavailable and no verified recovery copy exists.");
       }
 
       await initializeControlState(this.home, store, lock);
@@ -1771,26 +1772,26 @@ export class SecretStore {
       if (manifestBelongsElsewhere) {
         const latest = await latestSealedExternalControlPlaneCheckpoint(this.home);
         if (!latest) {
-          throw new Error("s-gw control manifest belongs to another ledger and this ledger has no verified recovery checkpoint.");
+          throw new PublicError("s-gw control manifest belongs to another ledger and this ledger has no verified recovery checkpoint.");
         }
         await preserveUnavailableStore(this.home, this.storePath, "foreign-control-manifest", lock);
         const recovered = await recoverStoreFromBackups(this.home, this.storePath, latest.fingerprint, lock, true);
         if (recovered) {
           return recovered;
         }
-        throw new Error("s-gw control manifest belongs to another ledger and recovery could not restore this ledger.");
+        throw new PublicError("s-gw control manifest belongs to another ledger and recovery could not restore this ledger.");
       }
 
       if (manifest.recoverySealed) {
         if (!manifest.recoveryCheckpoint) {
-          throw new Error("s-gw sealed recovery manifest has no checkpoint anchor; refusing to trust only the primary ledger.");
+          throw new PublicError("s-gw sealed recovery manifest has no checkpoint anchor; refusing to trust only the primary ledger.");
         }
         const anchor = await verifiedSealedControlPlaneCheckpoint(
           externalControlPlaneBackupDir(this.home),
           manifest.recoveryCheckpoint
         );
         if (!anchor || anchor.fingerprint !== fingerprint) {
-          throw new Error(
+          throw new PublicError(
             "s-gw sealed recovery anchor is unavailable or does not match the primary ledger; refusing to roll back credentials or policies."
           );
         }
@@ -1814,7 +1815,7 @@ export class SecretStore {
         if (recovered) {
           return recovered;
         }
-        throw new Error("s-gw external control-plane checkpoint does not match the current ledger.");
+        throw new PublicError("s-gw external control-plane checkpoint does not match the current ledger.");
       }
 
       if (!latest) {
@@ -1861,7 +1862,7 @@ export class SecretStore {
       return recovered;
     }
 
-    throw new Error(
+    throw new PublicError(
       `s-gw store control state changed outside a committed transaction; refusing to use or replace the ledger.`
     );
   }
@@ -1946,7 +1947,7 @@ async function assertRecoveryVaultMatches(home: string, manifest: StoreControlSt
   ) {
     return;
   }
-  throw new Error(
+  throw new PublicError(
     "s-gw recovery home changed since this ledger was sealed; restore the original SGW_RECOVERY_HOME or copy its verified recovery namespace before continuing."
   );
 }
@@ -1990,7 +1991,7 @@ async function assertStoreRevision(home: string, storePath: string, expected: St
     current.controlStateHash !== expected.controlStateHash ||
     current.pendingStateHash !== expected.pendingStateHash
   ) {
-    throw new Error("s-gw ledger changed while a write was in progress; retry the operation.");
+    throw new PublicError("s-gw ledger changed while a write was in progress; retry the operation.");
   }
 }
 
@@ -2118,7 +2119,7 @@ async function assertWriterRuntimeIsCurrent(home: string, manifest?: StoreContro
     return;
   }
   if (compareRuntimeVersions(recorded, CURRENT_VERSION) > 0) {
-    throw new Error(
+    throw new PublicError(
       `This s-gw home was last written by version ${recorded}, but this client is version ${CURRENT_VERSION}. `
       + "Refusing to write the live ledger with an older runtime. Upgrade this client, or stop the older "
       + "CLI, MCP server, or app that is sharing this home."
@@ -2165,7 +2166,7 @@ async function readControlState(home: string): Promise<StoreControlState | undef
 
   const state = parseControlState(raw);
   if (!state) {
-    throw new Error("s-gw store control manifest is invalid; refusing to trust or replace the ledger.");
+    throw new PublicError("s-gw store control manifest is invalid; refusing to trust or replace the ledger.");
   }
   return state;
 }
@@ -2935,7 +2936,7 @@ function storedApprovalPolicyRules(value: unknown): ApprovalPolicyRule[] {
     return [];
   }
   if (!Array.isArray(value)) {
-    throw new Error("approvalPolicyRules must be an array.");
+    throw new PublicError("approvalPolicyRules must be an array.");
   }
   return value.map((rule, index) => storedApprovalPolicyRule(rule, index));
 }
@@ -3522,7 +3523,7 @@ function executionAdmissionContext(
 ): ExecutionAdmissionContext {
   const secret = store.secrets.find((item) => item.handle === handle);
   if (!secret) {
-    throw new Error(`Unknown secret handle: ${handle}`);
+    throw new PublicError(`Unknown secret handle: ${handle}`);
   }
 
   const normalizedAction = normalizeAction(action);
@@ -3570,12 +3571,12 @@ function automaticRequestAuthorizationError(
 
 function validatedReusableExecutionRequest(store: StoreFile, permit: ReusableExecutionPermit): RequestRecord {
   if (controlPlaneFingerprint(store) !== permit.controlFingerprint) {
-    throw new Error("s-gw execution authorization changed before the command started; retry the command.");
+    throw new PublicError("s-gw execution authorization changed before the command started; retry the command.");
   }
 
   const secret = store.secrets.find((item) => item.handle === permit.handle);
   if (!secret) {
-    throw new Error(`Unknown secret handle: ${permit.handle}`);
+    throw new PublicError(`Unknown secret handle: ${permit.handle}`);
   }
 
   const action = actionReadyForExecution(permit.action);
@@ -3585,20 +3586,20 @@ function validatedReusableExecutionRequest(store: StoreFile, permit: ReusableExe
   const now = new Date().toISOString();
   const policyRule = matchingApprovalPolicyRuleForAction(store, secret, action, permit.agentName, now);
   if (policyRule?.decision === "deny") {
-    throw new Error(`Execution is denied by approval policy ${policyRule.name}.`);
+    throw new PublicError(`Execution is denied by approval policy ${policyRule.name}.`);
   }
 
   if (permit.authorization.kind === "policy") {
     if (policyRule?.decision !== "allow" || policyRule.id !== permit.authorization.id) {
-      throw new Error("s-gw approval policy changed before the command started; retry the command.");
+      throw new PublicError("s-gw approval policy changed before the command started; retry the command.");
     }
   } else {
     if (policyRule?.decision === "allow") {
-      throw new Error("s-gw approval policy changed before the command started; retry the command.");
+      throw new PublicError("s-gw approval policy changed before the command started; retry the command.");
     }
     const grant = activeApprovalGrant(store, permit.handle, action, permit.agentName, now);
     if (!grant || grant.id !== permit.authorization.id) {
-      throw new Error("s-gw approval grant is no longer valid; request approval again.");
+      throw new PublicError("s-gw approval grant is no longer valid; request approval again.");
     }
   }
 
@@ -3734,7 +3735,7 @@ function assertReusableExecutionPermit(permit: ReusableExecutionPermit, home: st
     (permit.authorization.kind !== "grant" && permit.authorization.kind !== "policy") ||
     typeof permit.authorization.id !== "string" || !permit.authorization.id
   ) {
-    throw new Error("Invalid s-gw reusable execution permit.");
+    throw new PublicError("Invalid s-gw reusable execution permit.");
   }
 }
 
@@ -4038,7 +4039,7 @@ function matchingApprovalPolicyRuleForAction(
   for (const binding of action.env || []) {
     const secret = store.secrets.find((item) => item.handle === binding.handle);
     if (!secret) {
-      throw new Error(`Unknown secret handle: ${binding.handle}`);
+      throw new PublicError(`Unknown secret handle: ${binding.handle}`);
     }
     matched.push(
       matchingApprovalPolicyRule(store, secret, policyActionForBinding(action, binding.injectEnv), agentName, nowIso, envBindings)
@@ -4073,7 +4074,7 @@ function blockingDenyPolicyRuleForAction(
     ...(action.env || []).map((binding) => {
       const secret = store.secrets.find((item) => item.handle === binding.handle);
       if (!secret) {
-        throw new Error(`Unknown secret handle: ${binding.handle}`);
+        throw new PublicError(`Unknown secret handle: ${binding.handle}`);
       }
       return { secret, action: policyActionForBinding(action, binding.injectEnv) };
     })
@@ -4250,7 +4251,7 @@ function approvePendingRequest(
     return;
   }
   if (request.state !== "pending") {
-    throw new Error(`Only pending requests can be approved. Current state: ${request.state}`);
+    throw new PublicError(`Only pending requests can be approved. Current state: ${request.state}`);
   }
 
   request.state = "approved";
@@ -4356,7 +4357,7 @@ function durablePolicyAgentName(request: RequestRecord): string {
     return derived;
   }
 
-  throw new Error("s-gw could not identify the requesting agent. Approve once or create a policy with an explicit agent condition.");
+  throw new PublicError("s-gw could not identify the requesting agent. Approve once or create a policy with an explicit agent condition.");
 }
 
 // Same inputs "Always allow this request scope" would use, so the console can show the scope before it is chosen.
@@ -4373,7 +4374,7 @@ export function previewScopedAllowPolicy(request: RequestRecord): { ok: true; ag
 function scopedAllowPolicyInput(request: RequestRecord, agent: string): AddApprovalPolicyRuleInput {
   const action = request.action;
   if (action.kind === "env_command" && !action.resolvedCommand) {
-    throw new Error("This legacy request has no pinned executable. Create a new request before creating an allow policy.");
+    throw new PublicError("This legacy request has no pinned executable. Create a new request before creating an allow policy.");
   }
   const bindings = policyEnvBindingsForAction(request.handle, action);
   const handles = uniqueStrings(bindings.map((binding) => binding.handle));
@@ -4422,7 +4423,7 @@ function normalizeApprovalPolicyConditions(
 ): ApprovalPolicyConditions {
   if (input !== undefined && (!input || typeof input !== "object" || Array.isArray(input))) {
     if (strict) {
-      throw new Error("conditions must be an object.");
+      throw new PublicError("conditions must be an object.");
     }
     return {};
   }
@@ -4529,12 +4530,12 @@ function policyStringValues(value: unknown, field: string, strict: boolean): str
   }
   if (!Array.isArray(value) || !value.every((item) => typeof item === "string")) {
     if (strict) {
-      throw new Error(`${field} must be an array of strings.`);
+      throw new PublicError(`${field} must be an array of strings.`);
     }
     return [];
   }
   if (strict && value.some((item) => !item.trim())) {
-    throw new Error(`${field} must not contain empty strings.`);
+    throw new PublicError(`${field} must not contain empty strings.`);
   }
 
   return uniqueStrings(value);
@@ -4546,7 +4547,7 @@ function normalizePolicyEnvBindings(value: unknown, strict: boolean): CommandEnv
   }
   if (!Array.isArray(value)) {
     if (strict) {
-      throw new Error("envBindings must be an array of handle and environment-variable pairs.");
+      throw new PublicError("envBindings must be an array of handle and environment-variable pairs.");
     }
     return [];
   }
@@ -4559,13 +4560,13 @@ function normalizePolicyEnvBindings(value: unknown, strict: boolean): CommandEnv
     const injectEnv = typeof item?.injectEnv === "string" ? item.injectEnv.trim() : "";
     if (!handle || handle.includes("\0") || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(injectEnv)) {
       if (strict) {
-        throw new Error("envBindings must contain non-empty handles and valid environment-variable names.");
+        throw new PublicError("envBindings must contain non-empty handles and valid environment-variable names.");
       }
       continue;
     }
     if (seenEnvs.has(injectEnv)) {
       if (strict) {
-        throw new Error(`Environment variable ${injectEnv} is bound more than once.`);
+        throw new PublicError(`Environment variable ${injectEnv} is bound more than once.`);
       }
       continue;
     }
@@ -4588,7 +4589,7 @@ function normalizePolicyEnvBindings(value: unknown, strict: boolean): CommandEnv
 function normalizePolicySecretTypes(values: string[], strict: boolean): SecretType[] {
   const types = values.filter(isSecretType);
   if (strict && types.length !== values.length) {
-    throw new Error("secretTypes contains an unsupported credential type.");
+    throw new PublicError("secretTypes contains an unsupported credential type.");
   }
   return types;
 }
@@ -4596,7 +4597,7 @@ function normalizePolicySecretTypes(values: string[], strict: boolean): SecretTy
 function normalizePolicyActionKinds(values: string[], strict: boolean): ApprovalPolicyActionKind[] {
   const kinds = values.filter((value): value is ApprovalPolicyActionKind => value === "env_command" || value === "ssh_session" || value === "http_request");
   if (strict && kinds.length !== values.length) {
-    throw new Error("actionKinds must contain env_command, ssh_session or http_request.");
+    throw new PublicError("actionKinds must contain env_command, ssh_session or http_request.");
   }
   return kinds;
 }
@@ -4609,7 +4610,7 @@ function normalizePolicySeverity(value: unknown, strict: boolean): SecretSeverit
     return value;
   }
   if (strict) {
-    throw new Error("minSeverity must be low, medium, high, or critical.");
+    throw new PublicError("minSeverity must be low, medium, high, or critical.");
   }
   return undefined;
 }
@@ -4620,7 +4621,7 @@ function normalizePolicyPorts(value: unknown, strict: boolean): number[] {
   }
   if (!Array.isArray(value)) {
     if (strict) {
-      throw new Error("sshPorts must be an array of port numbers.");
+      throw new PublicError("sshPorts must be an array of port numbers.");
     }
     return [];
   }
@@ -4630,7 +4631,7 @@ function normalizePolicyPorts(value: unknown, strict: boolean): number[] {
     const port = Number(item);
     if (!Number.isInteger(port) || port < 1 || port > 65535) {
       if (strict) {
-        throw new Error("sshPorts must contain integers from 1 through 65535.");
+        throw new PublicError("sshPorts must contain integers from 1 through 65535.");
       }
       continue;
     }
@@ -4656,7 +4657,7 @@ function safeNormalizeCommandGrant(command: string): string | undefined {
 function normalizeResolvedPolicyCommand(command: string): string {
   const normalized = normalizeCommandGrant(command);
   if (!path.isAbsolute(normalized) || /[\r\n]/.test(normalized)) {
-    throw new Error(`Resolved command policy paths must be absolute executable paths: ${command}`);
+    throw new PublicError(`Resolved command policy paths must be absolute executable paths: ${command}`);
   }
   return path.normalize(normalized);
 }
@@ -4762,7 +4763,7 @@ function requirePolicyExpiresAt(value: unknown): string | undefined {
 
   const normalized = normalizePolicyExpiresAt(value);
   if (!normalized) {
-    throw new Error("expiresAt must be a valid ISO timestamp.");
+    throw new PublicError("expiresAt must be a valid ISO timestamp.");
   }
   return normalized;
 }
@@ -4777,35 +4778,35 @@ function policyRuleName(name: string | undefined, decision: ApprovalPolicyDecisi
 function requirePolicyName(name: string): string {
   const trimmed = name.trim();
   if (!trimmed) {
-    throw new Error("Policy name is required.");
+    throw new PublicError("Policy name is required.");
   }
   return trimmed.slice(0, 120);
 }
 
 function requireApprovalPolicyDecision(value: unknown): ApprovalPolicyDecision {
   if (!isApprovalPolicyDecision(value)) {
-    throw new Error("decision must be allow, ask, or deny.");
+    throw new PublicError("decision must be allow, ask, or deny.");
   }
   return value;
 }
 
 function requirePolicyEnabled(value: unknown): boolean {
   if (typeof value !== "boolean") {
-    throw new Error("enabled must be a boolean.");
+    throw new PublicError("enabled must be a boolean.");
   }
   return value;
 }
 
 function requirePolicyPriority(value: unknown): number {
   if (typeof value !== "number" || !Number.isFinite(value) || value < 0) {
-    throw new Error("priority must be a non-negative finite number.");
+    throw new PublicError("priority must be a non-negative finite number.");
   }
   return Math.min(Math.floor(value), 10_000);
 }
 
 function requirePolicyDuration(value: unknown): number {
   if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) {
-    throw new Error("durationMs must be a positive finite number.");
+    throw new PublicError("durationMs must be a positive finite number.");
   }
   return clampApprovalDuration(value);
 }
@@ -4854,7 +4855,7 @@ function normalizePolicy(input?: Partial<SecretPolicy>, existing?: SecretPolicy)
   const allowedCommands = input?.allowedCommands ?? existing?.allowedCommands ?? [];
   const injectEnv = input?.injectEnv ?? existing?.injectEnv;
   if (injectEnv && !/^[A-Za-z_][A-Za-z0-9_]*$/.test(injectEnv)) {
-    throw new Error(`Invalid environment variable name: ${injectEnv}`);
+    throw new PublicError(`Invalid environment variable name: ${injectEnv}`);
   }
   return {
     injectEnv,
@@ -4868,7 +4869,7 @@ function normalizePolicy(input?: Partial<SecretPolicy>, existing?: SecretPolicy)
 
 function normalizeAction(action: CommandAction): CommandAction {
   if (action.kind === "http_request") {
-    if (!action.http) throw new Error("HTTPS request specification is required.");
+    if (!action.http) throw new PublicError("HTTPS request specification is required.");
     return buildHttpRequestAction(action.http, action.timeoutMs, action.injectEnv);
   }
   const kind = action.kind === "ssh_session" ? "ssh_session" : "env_command";
@@ -4948,16 +4949,16 @@ function normalizeEnvBindings(bindings?: CommandEnvBinding[]): CommandEnvBinding
     const handle = binding?.handle?.trim();
     const injectEnv = binding?.injectEnv?.trim();
     if (!handle) {
-      throw new Error("Additional env bindings require a handle.");
+      throw new PublicError("Additional env bindings require a handle.");
     }
     if (!injectEnv || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(injectEnv)) {
-      throw new Error(`Invalid environment variable name: ${injectEnv || "(empty)"}`);
+      throw new PublicError(`Invalid environment variable name: ${injectEnv || "(empty)"}`);
     }
     if (handle.includes("\0") || injectEnv.includes("\0")) {
-      throw new Error("Additional env bindings cannot contain null bytes.");
+      throw new PublicError("Additional env bindings cannot contain null bytes.");
     }
     if (seenEnv.has(injectEnv)) {
-      throw new Error(`Environment variable ${injectEnv} is bound more than once.`);
+      throw new PublicError(`Environment variable ${injectEnv} is bound more than once.`);
     }
 
     seenEnv.add(injectEnv);
@@ -4975,15 +4976,15 @@ function assertBoundHandlesAllowed(store: StoreFile, primaryHandle: string, acti
   const seenEnv = new Set([action.injectEnv]);
   for (const binding of action.env || []) {
     if (binding.handle === primaryHandle) {
-      throw new Error(`Additional env binding ${binding.injectEnv} repeats the primary handle ${primaryHandle}.`);
+      throw new PublicError(`Additional env binding ${binding.injectEnv} repeats the primary handle ${primaryHandle}.`);
     }
     if (seenEnv.has(binding.injectEnv)) {
-      throw new Error(`Environment variable ${binding.injectEnv} is bound more than once.`);
+      throw new PublicError(`Environment variable ${binding.injectEnv} is bound more than once.`);
     }
 
     const secret = store.secrets.find((item) => item.handle === binding.handle);
     if (!secret) {
-      throw new Error(`Unknown secret handle: ${binding.handle}`);
+      throw new PublicError(`Unknown secret handle: ${binding.handle}`);
     }
 
     assertActionAllowed(secret, {
@@ -4997,37 +4998,37 @@ function assertBoundHandlesAllowed(store: StoreFile, primaryHandle: string, acti
 
 export function assertActionAllowed(secret: SecretRecord, action: CommandAction): void {
   if (action.kind !== "env_command" && action.kind !== "ssh_session" && action.kind !== "http_request") {
-    throw new Error("Unsupported request action kind.");
+    throw new PublicError("Unsupported request action kind.");
   }
 
   if (!action.command || action.command.includes("\0")) {
-    throw new Error("Command is required.");
+    throw new PublicError("Command is required.");
   }
 
   for (const arg of action.args) {
     if (arg.includes("\0")) {
-      throw new Error("Command arguments cannot contain null bytes.");
+      throw new PublicError("Command arguments cannot contain null bytes.");
     }
   }
 
   assertCredentialBackedExecutableAllowed(action);
 
   if (!action.injectEnv) {
-    throw new Error("injectEnv is required so the secret has a narrow local binding.");
+    throw new PublicError("injectEnv is required so the secret has a narrow local binding.");
   }
 
   if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(action.injectEnv)) {
-    throw new Error(`Invalid environment variable name: ${action.injectEnv}`);
+    throw new PublicError(`Invalid environment variable name: ${action.injectEnv}`);
   }
 
   if (secret.policy.injectEnv && action.injectEnv !== secret.policy.injectEnv) {
-    throw new Error(`Handle ${secret.handle} can only be injected as ${secret.policy.injectEnv}.`);
+    throw new PublicError(`Handle ${secret.handle} can only be injected as ${secret.policy.injectEnv}.`);
   }
 
   const allowed = secret.policy.allowedCommands.map((cmd) => normalizeCommandGrant(cmd));
   if (action.kind === "http_request") {
     if (!action.http || action.command !== SGW_HTTP_COMMAND || !allowed.includes(SGW_HTTP_COMMAND)) {
-      throw new Error(`Handle is not allowed for owned HTTPS requests. Add ${SGW_HTTP_COMMAND} to its policy.`);
+      throw new PublicError(`Handle is not allowed for owned HTTPS requests. Add ${SGW_HTTP_COMMAND} to its policy.`);
     }
     buildHttpRequestAction(action.http, action.timeoutMs, action.injectEnv);
     assertHttpDestination(secret.policy, action.http);
@@ -5037,20 +5038,20 @@ export function assertActionAllowed(secret: SecretRecord, action: CommandAction)
     normalizeSshTarget(action.ssh?.target || "");
     normalizeSshPort(action.ssh?.port);
     if (allowed.length === 0 || !allowed.some(commandAllowsSshSession)) {
-      throw new Error(`Handle ${secret.handle} is not allowed for s-gw-owned SSH sessions. Add ${SGW_SSH_SESSION_COMMAND} to the handle policy.`);
+      throw new PublicError(`Handle ${secret.handle} is not allowed for s-gw-owned SSH sessions. Add ${SGW_SSH_SESSION_COMMAND} to the handle policy.`);
     }
     return;
   }
 
   const requestedCommand = normalizeCommandGrant(action.command);
   if (allowed.length === 0 || !allowed.includes(requestedCommand)) {
-    throw new Error(`Command '${action.command}' is not allowed for handle ${secret.handle}.`);
+    throw new PublicError(`Command '${action.command}' is not allowed for handle ${secret.handle}.`);
   }
 }
 
 function assertCredentialBackedExecutableAllowed(action: CommandAction): void {
   if (action.kind === "env_command" && action.resolvedCommand === macosSecurityCli) {
-    throw new Error("Credential-backed execution of /usr/bin/security is not allowed.");
+    throw new PublicError("Credential-backed execution of /usr/bin/security is not allowed.");
   }
 }
 
@@ -5061,11 +5062,11 @@ function commandAllowsSshSession(command: string): boolean {
 export function normalizeCommandGrant(command: string): string {
   const trimmed = command.trim();
   if (!trimmed) {
-    throw new Error("Command grant cannot be empty.");
+    throw new PublicError("Command grant cannot be empty.");
   }
 
   if (trimmed.includes("\0")) {
-    throw new Error("Command grant cannot contain null bytes.");
+    throw new PublicError("Command grant cannot contain null bytes.");
   }
 
   if (path.isAbsolute(trimmed)) {
@@ -5073,7 +5074,7 @@ export function normalizeCommandGrant(command: string): string {
   }
 
   if (trimmed.includes("/") || trimmed.includes("\\")) {
-    throw new Error(`Relative command paths are not allowed: ${trimmed}`);
+    throw new PublicError(`Relative command paths are not allowed: ${trimmed}`);
   }
 
   return trimmed;
@@ -5174,7 +5175,7 @@ async function removeAbandonedStoreLock(lockPath: string): Promise<void> {
 async function assertStoreLockOwnership(lockPath: string, token: string): Promise<void> {
   const state = await readStoreLockState(lockPath);
   if (!state || state.token !== token) {
-    throw new Error("s-gw store lock ownership was lost; retry the operation.");
+    throw new PublicError("s-gw store lock ownership was lost; retry the operation.");
   }
 }
 
