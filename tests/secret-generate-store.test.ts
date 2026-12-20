@@ -1,4 +1,4 @@
-import { chmod, mkdir, mkdtemp, open, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, open, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -371,6 +371,56 @@ describe("SecretStore.generateSecret", () => {
     vi.restoreAllMocks();
     expect((error as Error).message).toContain("A recovery copy names");
     expect(await keychainItems(dbPath)).toEqual([generatedValue]);
+  });
+
+  it.skipIf(!onMac)("keeps the value when a manual head.json is actually a ledger naming the handle", async () => {
+    const dbPath = await useFakeKeychain();
+    const { store } = await seededStore();
+    failAfterPublishing(async (draft) => {
+      await mkdir(path.join(tmpHome, "backups", "manual"), { recursive: true });
+      await writeFile(path.join(tmpHome, "backups", "manual", "head.json"), JSON.stringify(draft));
+    });
+    const error = await generateKeychain(store).catch((e: Error) => e);
+    vi.restoreAllMocks();
+    expect((error as Error).message).toContain("A recovery copy names");
+    expect(await keychainItems(dbPath)).toEqual([generatedValue]);
+  });
+
+  it.skipIf(!onMac)("does not exempt a pointer-shaped head.json outside the authoritative path", async () => {
+    const dbPath = await useFakeKeychain();
+    const { store } = await seededStore();
+    await mkdir(path.join(tmpHome, "backups", "manual"), { recursive: true });
+    await writeFile(path.join(tmpHome, "backups", "manual", "head.json"),
+      JSON.stringify({ version: 1, checkpoint: "checkpoint-x.json", fingerprint: "b".repeat(64) }));
+    vi.spyOn(SecretStore.prototype as never, "writeUnlocked" as never).mockRejectedValue(new Error("synthetic ledger write failure") as never);
+    const error = await generateKeychain(store).catch((e: Error) => e);
+    vi.restoreAllMocks();
+    expect((error as Error).message).toContain("could not prove");
+    expect(await keychainItems(dbPath)).toEqual([generatedValue]);
+  });
+
+  it.skipIf(!onMac)("the real external head pointer has the pointer-only shape and does not block cleanup", async () => {
+    const dbPath = await useFakeKeychain();
+    const { store } = await seededStore();
+    const recovery = `${tmpHome}-recovery`;
+    const heads: string[] = [];
+    const walk = async (dir: string): Promise<void> => {
+      for (const entry of await readdir(dir, { withFileTypes: true })) {
+        const full = path.join(dir, entry.name);
+        if (entry.isDirectory()) await walk(full);
+        else if (entry.name === "head.json") heads.push(full);
+      }
+    };
+    await walk(recovery);
+    expect(heads).toHaveLength(1);
+    const pointer = JSON.parse(await readFile(heads[0], "utf8"));
+    expect(Object.keys(pointer).sort()).toEqual(["checkpoint", "fingerprint", "version"]);
+
+    vi.spyOn(SecretStore.prototype as never, "writeUnlocked" as never).mockRejectedValue(new Error("synthetic ledger write failure") as never);
+    const error = await generateKeychain(store).catch((e: Error) => e);
+    vi.restoreAllMocks();
+    expect((error as Error).message).toContain("credential-store item was removed");
+    expect(await keychainItems(dbPath)).toEqual([]);
   });
 
   it.skipIf(!onMac)("cleans up when every candidate parses and none names the handle, ignoring a stale pending marker", async () => {

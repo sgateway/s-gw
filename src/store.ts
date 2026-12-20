@@ -638,12 +638,9 @@ export class SecretStore {
   // throws, which the caller treats as "cannot prove absence" and keeps the value.
   private async recoveryStateMentions(handle: string): Promise<boolean> {
     const candidates = await listRecoveryCandidates(this.home, { includeLegacyExternal: true, strict: true });
+    const headPointer = path.join(externalControlPlaneBackupDir(this.home), "head.json");
     for (const candidate of candidates) {
-      // head.json is the external checkpoint pointer (version, checkpoint name, fingerprint), not a ledger.
-      if (path.basename(candidate.path) === "head.json") {
-        continue;
-      }
-      if (await candidateHasHandle(candidate.path, handle)) {
+      if (await candidateHasHandle(candidate.path, handle, headPointer)) {
         return true;
       }
     }
@@ -5289,13 +5286,36 @@ const maxRecoveryParseBytes = 64 * 1024 * 1024;
 
 // Recovery restores from parsed ledgers, so membership is decided on the parsed handles, not raw bytes
 // (an escaped handle is the same handle). Anything that cannot be parsed or is too big is uncertainty.
-async function candidateHasHandle(filePath: string, handle: string): Promise<boolean> {
+async function candidateHasHandle(filePath: string, handle: string, headPointer: string): Promise<boolean> {
   const info = await stat(filePath);
   if (!info.isFile() || info.size > maxRecoveryParseBytes) {
     throw new Error(`Recovery candidate ${filePath} cannot be checked.`);
   }
-  const parsed = parseStoreFile(await readFile(filePath, "utf8"), filePath);
+  const raw = await readFile(filePath, "utf8");
+  let parsed: StoreFile;
+  try {
+    parsed = parseStoreFile(raw, filePath);
+  } catch (error) {
+    // Anything restoration could accept as a ledger is parsed as one first. Only the store's own
+    // external head pointer, at its exact path and with the pointer-only shape, is exempt.
+    if (path.resolve(filePath) === path.resolve(headPointer) && isHeadPointerShape(raw)) {
+      return false;
+    }
+    throw error;
+  }
   return parsed.secrets.some((secret) => secret.handle === handle);
+}
+
+function isHeadPointerShape(raw: string): boolean {
+  try {
+    const value = JSON.parse(raw) as Record<string, unknown>;
+    return Object.keys(value).sort().join(",") === "checkpoint,fingerprint,version" &&
+      value.version === 1 &&
+      typeof value.checkpoint === "string" &&
+      typeof value.fingerprint === "string" && /^[a-f0-9]{64}$/.test(value.fingerprint);
+  } catch {
+    return false;
+  }
 }
 
 function redactValue(text: string, value: string): string {
