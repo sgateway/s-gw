@@ -1340,14 +1340,23 @@ describeBrowser("React local console (real headless Chrome)", () => {
         else tap.missed.push(node ? node.tagName + " " + (node.textContent || "").trim().slice(0, 40) : String(event.target));
       }, true);
     })()`);
+    // Temporary CI diagnostics: where the touch case spends its time on each runner.
+    const diagStart = performance.now();
+    const diag = (line: string) => console.log(`PHONE-TAP-DIAG t=${Math.round(performance.now() - diagStart)}ms ${line}`);
+    let diagScrollWait = 0;
+    let diagSteadyWait = 0;
     const steadyPoint = async (selector: string) => {
+      const scrollStart = performance.now();
       await waitFor(() => client.eval<boolean>("!window.__phoneTouch.scrolling"), `scrolling to end before tapping ${selector}`);
+      diagScrollWait = Math.round(performance.now() - scrollStart);
+      const steadyStart = performance.now();
       let point: { x: number; y: number } | null = null;
       await waitFor(async () => {
         const prev = point;
         point = await hitPoint(selector);
         return Boolean(point && prev && point.x === prev.x && point.y === prev.y);
       }, `steady tap target ${selector}`);
+      diagSteadyWait = Math.round(performance.now() - steadyStart);
       return point as unknown as { x: number; y: number };
     };
     type TapRecord = { touchends: number; clicks: number; missed: string[] };
@@ -1361,14 +1370,18 @@ describeBrowser("React local console (real headless Chrome)", () => {
         if ((await tapRecord()).clicks) break;
         await client.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [point] });
         await client.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+        const tapAt = performance.now();
         const clicked = await waitFor(async () => (await tapRecord()).clicks > 0, `click from tapping ${selector}`, 3000).then(() => true, () => false);
+        diag(`tap ${selector} attempt=${attempt} scrollendWait=${diagScrollWait}ms steadyWait=${diagSteadyWait}ms tapToClick=${clicked ? Math.round(performance.now() - tapAt) + "ms" : "none"} retap=${!clicked} record=${JSON.stringify(await tapRecord())}`);
         if (clicked) break;
         const record = await tapRecord();
         if (record.missed.length) throw new Error(`tap on ${selector} clicked something else: ${JSON.stringify(record)}`);
       }
       const record = await tapRecord();
       if (record.clicks !== 1) throw new Error(`expected one click from tapping ${selector}: ${JSON.stringify(record)}`);
+      const effectStart = performance.now();
       await waitFor(done, `touch effect for ${selector}`);
+      diag(`effect ${selector} clickToEffect=${Math.round(performance.now() - effectStart)}ms`);
     };
     const open = async (review: string, id: string) => {
       await client.eval(`document.querySelector(${JSON.stringify(review)}).scrollIntoView({ block: 'center' })`);
@@ -1394,6 +1407,8 @@ describeBrowser("React local console (real headless Chrome)", () => {
         return;
       }
       const x = await client.eval<number>(`document.querySelector(${JSON.stringify(sheet)}).getBoundingClientRect().left + 8`);
+      const swipeStart = performance.now();
+      let swipes = 0;
       for (let step = 0; step < 6 && !(await hitPoint(selector)); step++) {
         if (input === "touch") {
           await client.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x, y: 580 }] });
@@ -1402,6 +1417,7 @@ describeBrowser("React local console (real headless Chrome)", () => {
             await delay(20);
           }
           await client.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+          swipes++;
         } else {
           await client.send("Input.dispatchMouseEvent", { type: "mouseWheel", x, y: 520, deltaY: 550, deltaX: 0 });
         }
@@ -1409,6 +1425,7 @@ describeBrowser("React local console (real headless Chrome)", () => {
       }
       expect(await hitPoint(selector)).not.toBeNull();
       expect(await client.eval<number>(`document.querySelector(${JSON.stringify(sheet)}).scrollTop`)).toBeGreaterThan(0);
+      if (input === "touch") diag(`swipe ${selector} swipes=${swipes} took=${Math.round(performance.now() - swipeStart)}ms`);
       if (input === "touch") await tap(selector, done);
       else await clickElement(client, selector);
     };
