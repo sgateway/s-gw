@@ -1,9 +1,9 @@
 import { execFileSync } from "node:child_process";
-import { chmod, mkdir, mkdtemp, open, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { chmod, lstat, mkdir, mkdtemp, open, readdir, readFile, rename, rm, symlink, utimes, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { SecretStore } from "../src/store.js";
+import { SecretStore, readRecoveryCandidate } from "../src/store.js";
 
 const onMac = process.platform === "darwin";
 let tmpHome = "";
@@ -556,5 +556,52 @@ describe("SecretStore.generateSecret", () => {
     expect(message).toContain("Do not run generate again");
     expect(message.includes(generatedValue)).toBe(false);
     expect((await store.listHandles()).filter((h) => h.name === "local gen")).toHaveLength(1);
+  });
+});
+
+describe("recovery candidate read consistency", () => {
+  const identityOf = async (file: string) => {
+    const info = await lstat(file);
+    return { dev: Number(info.dev), ino: Number(info.ino), mtimeMs: Number(info.mtimeMs) };
+  };
+  async function withCandidate(run: (dir: string, file: string, seen: Awaited<ReturnType<typeof identityOf>>) => Promise<void>) {
+    const dir = await mkdtemp(path.join(os.tmpdir(), "sgw-cand-"));
+    try {
+      const file = path.join(dir, "candidate.json");
+      await writeFile(file, "{}");
+      await run(dir, file, await identityOf(file));
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  }
+
+  it("reads the file the inventory listed", async () => {
+    await withCandidate(async (_dir, file, seen) => {
+      expect(await readRecoveryCandidate(file, seen)).toBe("{}");
+    });
+  });
+
+  it("treats a path replaced after the inventory as uncertain, whether by another file or a symlink", async () => {
+    await withCandidate(async (dir, file, seen) => {
+      const other = path.join(dir, "other.json");
+      await writeFile(other, "{}");
+      await rename(other, file);
+      await expect(readRecoveryCandidate(file, seen)).rejects.toThrow(/not the file the inventory listed/);
+    });
+    await withCandidate(async (dir, file, seen) => {
+      const target = path.join(dir, "target.json");
+      await writeFile(target, "{}");
+      await rm(file);
+      await symlink(target, file);
+      await expect(readRecoveryCandidate(file, seen)).rejects.toThrow();
+    });
+  });
+
+  it("treats a file rewritten after the inventory as uncertain", async () => {
+    await withCandidate(async (_dir, file, seen) => {
+      const later = new Date(Date.now() + 60_000);
+      await utimes(file, later, later);
+      await expect(readRecoveryCandidate(file, seen)).rejects.toThrow(/not the file the inventory listed/);
+    });
   });
 });

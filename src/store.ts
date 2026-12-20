@@ -322,7 +322,11 @@ interface PendingStoreControlState {
 interface RecoveryCandidate {
   path: string;
   modifiedAtMs: number;
+  // What the inventory saw at this path, so a later read can notice that the path now names something else.
+  identity?: FileIdentity;
 }
+
+interface FileIdentity { dev: number; ino: number; mtimeMs: number }
 
 interface StoreRevision {
   storeText?: string;
@@ -640,7 +644,7 @@ export class SecretStore {
     const candidates = await listRecoveryCandidates(this.home, { includeLegacyExternal: true, strict: true });
     const headPointer = path.join(externalControlPlaneBackupDir(this.home), "head.json");
     for (const candidate of candidates) {
-      if (await candidateHasHandle(candidate.path, handle, headPointer)) {
+      if (await candidateHasHandle(candidate.path, handle, headPointer, candidate.identity)) {
         return true;
       }
     }
@@ -2999,7 +3003,7 @@ async function listRecoveryCandidates(
       const candidatePath = path.join(dir, entry);
       const info = await regularFileInfo(candidatePath);
       if (info) {
-        candidates.push({ path: candidatePath, modifiedAtMs: info.mtimeMs });
+        candidates.push({ path: candidatePath, modifiedAtMs: info.mtimeMs, identity: info });
       } else if (options.strict) {
         throw new Error(`Recovery candidate ${candidatePath} is not a regular file.`);
       }
@@ -3008,9 +3012,9 @@ async function listRecoveryCandidates(
   return candidates.sort((a, b) => b.modifiedAtMs - a.modifiedAtMs);
 }
 
-async function regularFileInfo(filePath: string): Promise<{ mtimeMs: number } | undefined> {
+async function regularFileInfo(filePath: string): Promise<FileIdentity | undefined> {
   const info = await lstat(filePath).catch(() => undefined);
-  return info?.isFile() ? { mtimeMs: Number(info.mtimeMs) } : undefined;
+  return info?.isFile() ? { dev: Number(info.dev), ino: Number(info.ino), mtimeMs: Number(info.mtimeMs) } : undefined;
 }
 
 async function fileExists(filePath: string): Promise<boolean> {
@@ -5286,31 +5290,45 @@ const maxRecoveryParseBytes = 64 * 1024 * 1024;
 
 // Recovery restores from parsed ledgers, so membership is decided on the parsed handles, not raw bytes
 // (an escaped handle is the same handle). Anything that cannot be parsed or is too big is uncertainty.
-async function readCandidateText(filePath: string): Promise<string> {
-  const cannotCheck = () => new Error(`Recovery candidate ${filePath} cannot be checked.`);
-  // O_NONBLOCK keeps a FIFO in a recovery folder from hanging the open; the descriptor check then refuses it.
-  const file = await open(filePath, constants.O_RDONLY | constants.O_NONBLOCK);
+// Reads a recovery candidate from one descriptor opened without following a final symlink. The descriptor's type, size and
+// timestamps must agree with what the inventory recorded for the path, and must not change across the read; the path must still
+// name the same file afterwards. Any mismatch is uncertainty. This is a consistency check under the store lock, not a way to
+// detect a change made after the last check.
+export async function readRecoveryCandidate(filePath: string, expected?: FileIdentity): Promise<string> {
+  const cannotCheck = (why: string) => new Error(`Recovery candidate ${filePath} cannot be checked (${why}).`);
+  // O_NONBLOCK keeps a FIFO from hanging the open; O_NOFOLLOW refuses a path swapped for a symlink (both are 0 where unsupported).
+  const file = await open(filePath, constants.O_RDONLY | constants.O_NONBLOCK | (constants.O_NOFOLLOW ?? 0));
   try {
-    const info = await file.stat();
-    if (!info.isFile() || info.size > maxRecoveryParseBytes) throw cannotCheck();
-    // Read one byte past the size seen on this descriptor: a file that grew is uncertain, never silently truncated.
-    const buffer = Buffer.alloc(info.size + 1);
+    const before = await file.stat();
+    if (!before.isFile() || before.size > maxRecoveryParseBytes) throw cannotCheck("not a regular file or too large");
+    if (expected && (Number(before.dev) !== expected.dev || Number(before.ino) !== expected.ino || Number(before.mtimeMs) !== expected.mtimeMs)) {
+      throw cannotCheck("it is not the file the inventory listed");
+    }
+    // One byte past the size seen on this descriptor: a file that grew is uncertain, never silently truncated.
+    const buffer = Buffer.alloc(before.size + 1);
     let filled = 0;
     while (filled < buffer.length) {
       const { bytesRead } = await file.read(buffer, filled, buffer.length - filled, filled);
       if (bytesRead === 0) break;
       filled += bytesRead;
     }
-    if (filled !== info.size) throw cannotCheck();
+    const after = await file.stat();
+    if (filled !== before.size || after.size !== before.size || Number(after.mtimeMs) !== Number(before.mtimeMs) || Number(after.ino) !== Number(before.ino)) {
+      throw cannotCheck("it changed while it was read");
+    }
+    const named = await lstat(filePath).catch(() => undefined);
+    if (!named?.isFile() || Number(named.dev) !== Number(before.dev) || Number(named.ino) !== Number(before.ino)) {
+      throw cannotCheck("the path no longer names the file that was read");
+    }
     return buffer.subarray(0, filled).toString("utf8");
   } finally {
     await file.close();
   }
 }
 
-async function candidateHasHandle(filePath: string, handle: string, headPointer: string): Promise<boolean> {
+async function candidateHasHandle(filePath: string, handle: string, headPointer: string, expected?: FileIdentity): Promise<boolean> {
   // One opened descriptor decides identity, size and content, so the file cannot be swapped between the check and the read.
-  const raw = await readCandidateText(filePath);
+  const raw = await readRecoveryCandidate(filePath, expected);
   let parsed: StoreFile;
   try {
     parsed = parseStoreFile(raw, filePath);
