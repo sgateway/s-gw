@@ -12,6 +12,8 @@ import { prepareUpload } from "./ssh-upload.js";
 import { buildHttpRequestAction } from "./http-action.js";
 import { LongRuns } from "./mcp-long-run.js";
 import { runSandboxMcpBridge } from "./sandbox-broker.js";
+import { browserEnrollmentEnabled, BrowserEnrollmentError } from "./browser-enrollment.js";
+import { intentReply } from "./browser-enrollment-cli.js";
 
 if (process.env.SGW_SANDBOX_BROKER_PORT) {
   await runSandboxMcpBridge();
@@ -291,6 +293,68 @@ server.registerTool(
   },
   async ({ runId, waitMs }) => longRunReply(await longRuns.wait(runId, waitMs))
 );
+
+// Experimental and off by default: these tools only exist once an operator enabled the feature.
+if (!operationsOnly && browserEnrollmentEnabled(store.home)) {
+const enrollmentField = z.object({
+  name: z.string().min(1),
+  type: z.enum(["api-token", "ssh-key", "private-key", "password", "credential", "access-key", "unknown"]),
+  selector: z.string().min(1),
+  injectEnv: z.string().optional()
+});
+
+server.registerTool(
+  "sgw_browser_enrollment_request",
+  {
+    title: "Request Protected Browser Enrollment (experimental)",
+    description: "Ask s-gw to capture a credential the browser page shows (for example an OAuth client ID and secret) straight into the store through the s-gw browser extension. Returns an intent ID; poll sgw_browser_enrollment_status for typed handles. You never receive the values.",
+    inputSchema: {
+      origin: z.string().min(1),
+      fields: z.array(enrollmentField).min(1).max(4),
+      intendedUse: z.string().min(1),
+      ttlMs: z.number().int().positive().optional()
+    }
+  },
+  async ({ origin, fields, intendedUse, ttlMs }) => enrollmentReply(async () => intentReply(
+    await store.createBrowserEnrollment({ origin, fields, intendedUse, ttlMs }, mcpAgentContext())
+  ))
+);
+
+server.registerTool(
+  "sgw_browser_enrollment_status",
+  {
+    title: "Browser Enrollment Status (experimental)",
+    description: "Show the state of a browser enrollment intent and, once enrolled, its typed handles. Never returns credential values.",
+    inputSchema: {
+      intentId: z.string().min(1)
+    }
+  },
+  async ({ intentId }) => enrollmentReply(async () => intentReply(await store.getBrowserEnrollment(intentId)))
+);
+
+server.registerTool(
+  "sgw_browser_enrollment_cancel",
+  {
+    title: "Cancel Browser Enrollment (experimental)",
+    description: "Cancel a pending or approved browser enrollment intent before capture.",
+    inputSchema: {
+      intentId: z.string().min(1)
+    }
+  },
+  async ({ intentId }) => enrollmentReply(async () => intentReply(await store.decideBrowserEnrollment(intentId, "cancel")))
+);
+}
+
+async function enrollmentReply(work: () => Promise<unknown>) {
+  try {
+    return asText(await work());
+  } catch (error) {
+    if (error instanceof BrowserEnrollmentError) {
+      return asText({ ok: false, error: error.code, message: error.message });
+    }
+    throw error;
+  }
+}
 
 function asText(value: unknown) {
   return {
