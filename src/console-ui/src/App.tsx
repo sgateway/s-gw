@@ -187,6 +187,7 @@ import type {
   ApprovalMode,
   ApprovalPolicyDecision,
   ApprovalPolicyRuleRecord,
+  ApprovalSummary,
   AgentSummary,
   ConsoleState,
   HandleSummary,
@@ -1492,7 +1493,14 @@ function ApprovalsView({ state, setApproval, search, setSearch, metadataSearch, 
                       {request.demo ? <DemoBadge /> : null}
                     </span>
                   </TableCell>
-                  <TableCell>{commandName(request)}</TableCell>
+                  <TableCell>
+                    {commandName(request)}
+                    {request.approvalSummary && request.state === "pending" ? (
+                      <span data-approval-summary-line className="block max-w-[320px] truncate text-xs text-muted-foreground" title={request.approvalSummary.headline}>
+                        {request.approvalSummary.action}
+                      </span>
+                    ) : null}
+                  </TableCell>
                   <TableCell className="max-w-[340px] truncate">{requestTarget(request)}</TableCell>
                   <TableCell><RequestStateBadge state={request.state} /></TableCell>
                   <TableCell className="hidden text-right text-muted-foreground sm:table-cell">{relativeTime(request.updatedAt)}</TableCell>
@@ -3434,11 +3442,12 @@ function ApprovalSheet({
             {request?.demo ? <DemoBadge /> : null}
           </SheetTitle>
           <SheetDescription>
-            {historical ? historyDescription : `${request?.agentName || "Agent"} wants to use a local credential handle.`}
+            {historical ? historyDescription : request?.approvalSummary?.headline || `${request?.agentName || "Agent"} wants to use a local credential handle.`}
           </SheetDescription>
         </SheetHeader>
         {request ? (
           <div className="space-y-5 px-4">
+            {!historical && request.approvalSummary ? <ApprovalSummaryPanel summary={request.approvalSummary} /> : null}
             <DetailGrid
               rowClassName="max-sm:grid-cols-1 max-sm:gap-1"
               rows={[
@@ -3489,6 +3498,7 @@ function ApprovalSheet({
                 <pre className="max-h-60 overflow-auto whitespace-pre-wrap break-all rounded border p-2">{request.action.http.body ?? "(none)"}</pre>
               </div>
             ) : null}
+            {canDecide && request.approvalSummary ? <DecisionCoverage summary={request.approvalSummary} /> : null}
             {!historical ? <Textarea placeholder="Optional note for this decision..." /> : null}
           </div>
         ) : null}
@@ -3536,6 +3546,66 @@ function ApprovalSheet({
         </SheetFooter> : null}
       </SheetContent>
     </Sheet>
+  );
+}
+
+function ApprovalSummaryPanel({ summary }: { summary: ApprovalSummary }) {
+  const credentials = summary.credentials.length
+    ? summary.credentials.map((item) => `${item.name} (${item.type})${item.injectEnv ? ` as ${item.injectEnv}` : ""}`).join(", ")
+    : "no credential";
+  // The headline sits in the sheet description; keep this block short so the decisions stay in reach.
+  return (
+    <section data-approval-summary className="space-y-1 rounded-md border bg-muted/30 px-2 py-1.5 text-xs">
+      <p>
+        {summary.note ? (
+          <span data-approval-summary-unknown className="text-muted-foreground">Not interpreted by s-gw; check it before approving. </span>
+        ) : null}
+        <span className="text-muted-foreground">Uses </span>{credentials}
+        <span className="text-muted-foreground"> · Goes to </span>{summary.destination}
+      </p>
+      {summary.storedSecretCheck === "unavailable" ? (
+        <p className="text-muted-foreground">Stored-secret matching is off while s-gw is locked; token-like values are still hidden.</p>
+      ) : null}
+      {/* Arguments stay folded so the sheet keeps its argument-free default view. */}
+      <details data-approval-summary-arguments>
+        <summary className="w-fit cursor-pointer text-primary">
+          Arguments{summary.hiddenValues > 0 ? ` (${summary.hiddenValues} sensitive value${summary.hiddenValues === 1 ? "" : "s"} hidden)` : ""}
+        </summary>
+        <code className="mt-1 block whitespace-pre-wrap break-all">{summary.details || "-"}</code>
+      </details>
+    </section>
+  );
+}
+
+function DecisionCoverage({ summary }: { summary: ApprovalSummary }) {
+  const scope = summary.decisions.alwaysAllow;
+  const kind = scope.available ? (scope.exact ? "exact" : "broad") : "unavailable";
+  return (
+    <section data-decision-coverage className="space-y-1 text-xs">
+      <p data-always-allow-scope={kind} className={cn("rounded-md border p-2", kind === "broad" ? "border-amber-500/50" : "border-border")}>
+        <span className="font-medium">Always allow: </span>{scope.summary}
+      </p>
+      <details data-decision-coverage-details>
+        <summary className="w-fit cursor-pointer text-primary">What each choice covers</summary>
+        <div className="mt-2 space-y-2">
+          <p><span className="font-medium">Approve once: </span><span className="text-muted-foreground">{summary.decisions.approveOnce}</span></p>
+          <p><span className="font-medium">Allow for a time or login session: </span><span className="text-muted-foreground">{summary.decisions.allowFor}</span></p>
+          <div className="space-y-1">
+            <p className="font-medium">Always allow this request scope creates</p>
+            {scope.rows.length ? (
+              <dl data-always-allow-rows className="grid grid-cols-[110px_1fr] gap-x-2 gap-y-1">
+                {scope.rows.map((row) => (
+                  <React.Fragment key={row.label}>
+                    <dt className="text-muted-foreground">{row.label}</dt>
+                    <dd className="min-w-0 break-words">{row.value}</dd>
+                  </React.Fragment>
+                ))}
+              </dl>
+            ) : <p className="text-muted-foreground">{scope.reason}</p>}
+          </div>
+        </div>
+      </details>
+    </section>
   );
 }
 
