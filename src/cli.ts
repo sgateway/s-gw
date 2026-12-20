@@ -96,6 +96,8 @@ import type {
 interface ParsedArgs {
   command: string[];
   flags: Record<string, string | boolean | string[]>;
+  // Value flags that appeared with no value, which `flags` alone cannot tell apart once repeated.
+  valueless: Set<string>;
 }
 
 async function main(): Promise<void> {
@@ -361,10 +363,15 @@ async function main(): Promise<void> {
     const length = parseGenerateLength(generateFlag(parsed.flags, "length"));
     const charset = parseGenerateCharset(generateFlag(parsed.flags, "charset"));
     const typeFlag = generateFlag(parsed.flags, "type");
+    for (const key of ["backend", "allow-command", "allow-destination", "inject-env", "max-output-bytes", "type", "length", "charset", "name"]) {
+      if (parsed.valueless.has(key)) {
+        throw new Error(`--${key} requires a value.`);
+      }
+    }
     generateFlag(parsed.flags, "backend");
     for (const listKey of ["allow-command", "allow-destination"]) {
-      for (const item of hasFlag(parsed.flags, listKey) ? [parsed.flags[listKey]].flat() : []) {
-        if (typeof item !== "string" || !item.trim()) {
+      for (const item of getFlagList(parsed.flags, listKey)) {
+        if (!item.trim()) {
           throw new Error(`--${listKey} requires a value.`);
         }
       }
@@ -689,6 +696,7 @@ async function main(): Promise<void> {
 function parseArgs(args: string[]): ParsedArgs {
   const command: string[] = [];
   const flags: Record<string, string | boolean | string[]> = {};
+  const valueless = new Set<string>();
   for (let i = 0; i < args.length; i += 1) {
     const item = args[i];
     if (item === "--") {
@@ -716,6 +724,7 @@ function parseArgs(args: string[]): ParsedArgs {
     }
 
     if (!next || next.startsWith("--")) {
+      if (flagTakesValue(key)) valueless.add(key);
       addFlag(flags, key, true);
       continue;
     }
@@ -724,7 +733,7 @@ function parseArgs(args: string[]): ParsedArgs {
     i += 1;
   }
 
-  return { command, flags };
+  return { command, flags, valueless };
 }
 
 const valueFlags = new Set([

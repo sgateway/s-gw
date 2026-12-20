@@ -1,7 +1,7 @@
 import { chmod, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { SecretStore } from "../src/store.js";
 
 const onMac = process.platform === "darwin";
@@ -40,7 +40,8 @@ if (cmd === "get") { const all = read(); if (!(key in all)) process.exit(44); pr
 else if (cmd === "set") {
   if (fs.existsSync(db + ".fail-set")) process.exit(70);
   const all = read(); all[key] = fs.readFileSync(0, "utf8"); fs.writeFileSync(db, JSON.stringify(all));
-} else if (cmd === "delete") { const all = read(); delete all[key]; fs.writeFileSync(db, JSON.stringify(all)); }
+  if (fs.existsSync(db + ".fail-after-set")) process.exit(72);
+} else if (cmd === "delete") { if (fs.existsSync(db + ".fail-delete")) process.exit(71); const all = read(); delete all[key]; fs.writeFileSync(db, JSON.stringify(all)); }
 else process.exit(2);
 `);
   await chmod(helper, 0o755);
@@ -146,5 +147,115 @@ describe("SecretStore.generateSecret", () => {
     })).rejects.toThrow();
     expect(await keychainItems(dbPath)).toEqual([]);
     expect(await store.listHandles()).toHaveLength(0);
+  });
+
+  // Pre-existing record plus its ledger bytes, so each case can prove nothing else changed.
+  async function seededStore() {
+    const store = new SecretStore();
+    await store.addSecret({
+      name: "existing", type: "api-token", value: "rollback-existing-value-0001",
+      policy: { injectEnv: "EXISTING_TOKEN", allowedCommands: ["/usr/bin/true"] }
+    });
+    const ledgerPath = (store as unknown as { storePath: string }).storePath;
+    return { store, ledgerPath, ledgerBefore: await readFile(ledgerPath), handlesBefore: JSON.stringify(await store.listHandles()) };
+  }
+
+  const generatedValue = "rollback-generated-synthetic-value-9";
+  const generateKeychain = (store: SecretStore) => store.generateSecret({
+    name: "rolled back", type: "password", backend: "keychain", makeValue: () => generatedValue,
+    policy: { injectEnv: "NEW_VALUE", allowedCommands: ["/usr/bin/env"] }
+  });
+
+  it.skipIf(!onMac)("removes the credential item when the ledger write fails before commit", async () => {
+    const dbPath = await useFakeKeychain();
+    const { store, ledgerPath, ledgerBefore, handlesBefore } = await seededStore();
+    const writes = vi.spyOn(SecretStore.prototype as never, "writeUnlocked" as never)
+      .mockRejectedValue(new Error("synthetic ledger write failure") as never);
+    const error = await generateKeychain(store).catch((e: Error) => e);
+    expect(writes).toHaveBeenCalled();
+    vi.restoreAllMocks();
+
+    expect((error as Error).message).toBe("synthetic ledger write failure");
+    expect(await keychainItems(dbPath)).toEqual([]);
+    expect(Buffer.compare(await readFile(ledgerPath), ledgerBefore)).toBe(0);
+    expect(JSON.stringify(await store.listHandles())).toBe(handlesBefore);
+  });
+
+  it.skipIf(!onMac)("keeps the value and handle when a failure comes after the ledger commit", async () => {
+    const dbPath = await useFakeKeychain();
+    const { store, handlesBefore } = await seededStore();
+    const original = (SecretStore.prototype as unknown as Record<string, (...a: unknown[]) => Promise<void>>).writeUnlocked;
+    vi.spyOn(SecretStore.prototype as never, "writeUnlocked" as never).mockImplementation((async function (this: unknown, ...args: unknown[]) {
+      await original.apply(this, args);
+      throw new Error("synthetic post-commit failure");
+    }) as never);
+    const error = await generateKeychain(store).catch((e: Error) => e);
+    vi.restoreAllMocks();
+
+    const message = (error as Error).message;
+    expect(message).toContain("was saved");
+    expect(message).toContain("synthetic post-commit failure");
+    expect(message.includes(generatedValue)).toBe(false);
+    expect(await keychainItems(dbPath)).toEqual([generatedValue]);
+    const handles = await store.listHandles();
+    expect(handles).toHaveLength(2);
+    expect(handles.filter((h) => h.name === "rolled back")).toHaveLength(1);
+    expect(JSON.stringify(handles.filter((h) => h.name === "existing"))).toBe(JSON.stringify(JSON.parse(handlesBefore)));
+
+    // Retry stays consistent: a new, distinct handle and value; the committed one is untouched.
+    const retried = await store.generateSecret({ name: "retry", type: "password", backend: "keychain", makeValue: () => "rollback-retry-synthetic-value-7" });
+    expect(retried.handle).not.toBe(handles.find((h) => h.name === "rolled back")?.handle);
+    expect((await keychainItems(dbPath)).sort()).toEqual([generatedValue, "rollback-retry-synthetic-value-7"].sort());
+  });
+
+  it.skipIf(!onMac)("keeps the item when the ledger state cannot be verified", async () => {
+    const dbPath = await useFakeKeychain();
+    const { store } = await seededStore();
+    const originalRead = (SecretStore.prototype as unknown as Record<string, (...a: unknown[]) => Promise<unknown>>).readUnlocked;
+    vi.spyOn(SecretStore.prototype as never, "writeUnlocked" as never).mockRejectedValue(new Error("synthetic ledger write failure") as never);
+    vi.spyOn(SecretStore.prototype as never, "readUnlocked" as never)
+      .mockImplementationOnce((async function (this: unknown) { return originalRead.call(this); }) as never)
+      .mockRejectedValue(new Error("synthetic unreadable ledger") as never);
+    const error = await generateKeychain(store).catch((e: Error) => e);
+    vi.restoreAllMocks();
+
+    const message = (error as Error).message;
+    expect(message).toContain("could not be verified");
+    expect(message).toContain("com.s-gw.test.generate");
+    expect(message.includes(generatedValue)).toBe(false);
+    expect(await keychainItems(dbPath)).toEqual([generatedValue]);
+  });
+
+  it.skipIf(!onMac)("removes an item a helper stored before reporting failure", async () => {
+    const dbPath = await useFakeKeychain();
+    const { store, ledgerPath, ledgerBefore, handlesBefore } = await seededStore();
+    await writeFile(`${dbPath}.fail-after-set`, "1");
+    const error = await generateKeychain(store).catch((e: Error) => e);
+    expect(error).toBeInstanceOf(Error);
+    expect((error as Error).message.includes(generatedValue)).toBe(false);
+    expect(await keychainItems(dbPath)).toEqual([]);
+    expect(Buffer.compare(await readFile(ledgerPath), ledgerBefore)).toBe(0);
+    expect(JSON.stringify(await store.listHandles())).toBe(handlesBefore);
+  });
+
+  it.skipIf(!onMac)("reports the exact leftover item, without the value, when the rollback itself fails", async () => {
+    const dbPath = await useFakeKeychain();
+    const { store, handlesBefore } = await seededStore();
+    await writeFile(`${dbPath}.fail-delete`, "1");
+    vi.spyOn(SecretStore.prototype as never, "writeUnlocked" as never)
+      .mockRejectedValue(new Error(`synthetic ledger failure echoing ${generatedValue}`) as never);
+    const error = await generateKeychain(store).catch((e: Error) => e);
+    vi.restoreAllMocks();
+
+    const message = (error as Error).message;
+    expect(message).toContain("could not be removed");
+    expect(message).toContain("com.s-gw.test.generate");
+    expect(message).toContain("No handle was saved");
+    expect(message).toContain("[redacted]");
+    expect(message.includes(generatedValue)).toBe(false);
+    expect((error as Error).cause).toBeInstanceOf(Error);
+    expect(((error as Error).cause as Error).message.includes(generatedValue)).toBe(false);
+    expect(JSON.stringify(await store.listHandles())).toBe(handlesBefore);
+    expect(await keychainItems(dbPath)).toEqual([generatedValue]);
   });
 });

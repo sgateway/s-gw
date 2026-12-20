@@ -110,7 +110,8 @@ describe("s-gw secret generate", () => {
       ["--length"], ["--length="], ["--length", "3"], ["--length", "513"], ["--length", "1e2"],
       ["--charset"], ["--charset="], ["--charset", "nope"],
       ["--type", "bogus"], ["--type"], ["--inject-env"], ["--inject-env", "1bad"],
-      ["--allow-command"], ["--backend"], ["--backend", "vault"], ["--max-output-bytes", "0"]
+      ["--allow-command"], ["--allow-command", "--allow-command", process.execPath], ["--allow-command", "--allow-command=", "--inject-env", "X"],
+      ["--allow-destination", "--allow-destination", "https://example.test"], ["--backend"], ["--backend", "vault"], ["--max-output-bytes", "0"]
     ];
     for (const extra of attempts) {
       const withBackend = extra[0] === "--backend" ? extra : ["--backend", "local", ...extra];

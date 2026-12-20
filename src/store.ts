@@ -508,66 +508,107 @@ export class SecretStore {
     }
     const attempts = input.maxAttempts ?? 5;
 
-    let writtenRef: MacKeychainItemRef | undefined;
-    try {
-      return await this.mutate(async (store) => {
-        for (let attempt = 0; attempt < attempts; attempt++) {
-          const value = input.makeValue();
-          if (!value) {
-            throw new Error("Cannot generate an empty secret.");
-          }
-          const fingerprint = fingerprintSecret(value);
-          const handle = makeHandle(input.type);
-          if (store.secrets.some((secret) => secret.fingerprint === fingerprint || secret.handle === handle)) {
-            continue;
-          }
+    // The item this operation intends to create is recorded before the helper runs, because a helper
+    // can store the item and still report failure.
+    let pending: { ref: MacKeychainItemRef; handle: string; value: string } | undefined;
+    return this.mutate(async (store) => {
+      for (let attempt = 0; attempt < attempts; attempt++) {
+        const value = input.makeValue();
+        if (!value) {
+          throw new Error("Cannot generate an empty secret.");
+        }
+        const fingerprint = fingerprintSecret(value);
+        const handle = makeHandle(input.type);
+        if (store.secrets.some((secret) => secret.fingerprint === fingerprint || secret.handle === handle)) {
+          continue;
+        }
 
-          const now = new Date().toISOString();
-          let encrypted: EncryptedBox;
-          let provider: string | undefined;
-          if (input.backend === "keychain") {
-            const ref: MacKeychainItemRef = {
-              service: input.service || defaultSecretKeychainService(),
-              account: handle,
-              label: keychainSecretLabel(name)
-            };
-            encrypted = encryptSecret(JSON.stringify(keychainRefPayload(ref)));
-            setMacKeychainItem(ref, value);
-            writtenRef = ref;
-            provider = credentialStoreProvider();
-          } else {
-            encrypted = encryptSecret(value);
-          }
-
-          const record: SecretRecord = {
-            handle,
-            name,
-            type: input.type,
-            backend: input.backend,
-            ...(provider ? { provider } : {}),
-            createdAt: now,
-            updatedAt: now,
-            source: input.source || provider,
-            fingerprint,
-            encrypted,
-            policy
+        const now = new Date().toISOString();
+        let encrypted: EncryptedBox;
+        let provider: string | undefined;
+        if (input.backend === "keychain") {
+          const ref: MacKeychainItemRef = {
+            service: input.service || defaultSecretKeychainService(),
+            account: handle,
+            label: keychainSecretLabel(name)
           };
-          store.secrets.push(record);
-          store.audit.push(audit("secret.added", `Generated handle for ${record.name}.`, record.handle));
-          return record;
+          encrypted = encryptSecret(JSON.stringify(keychainRefPayload(ref)));
+          pending = { ref, handle, value };
+          setMacKeychainItem(ref, value);
+          provider = credentialStoreProvider();
+        } else {
+          encrypted = encryptSecret(value);
         }
-        throw new Error("Could not generate a unique secret value; nothing was stored.");
-      });
-    } catch (error) {
-      if (writtenRef) {
-        try {
-          deleteMacKeychainItem(writtenRef);
-        } catch {
-          // best effort; the original error is the one worth reporting
-        }
+
+        const record: SecretRecord = {
+          handle,
+          name,
+          type: input.type,
+          backend: input.backend,
+          ...(provider ? { provider } : {}),
+          createdAt: now,
+          updatedAt: now,
+          source: input.source || provider,
+          fingerprint,
+          encrypted,
+          policy
+        };
+        store.secrets.push(record);
+        store.audit.push(audit("secret.added", `Generated handle for ${record.name}.`, record.handle));
+        return record;
       }
-      throw error;
+      throw new Error("Could not generate a unique secret value; nothing was stored.");
+    }, async (cause) => {
+      if (!pending) {
+        return undefined;
+      }
+      return this.settleGeneratedKeychainItem(pending, cause);
+    });
+  }
+
+  // Runs under the store lock after a failed generate. The ledger's atomic write is the commit point,
+  // and later control-state steps can still fail, so only an item whose handle is definitely absent
+  // from the ledger is deleted; a committed or unreadable ledger keeps its credential value.
+  private async settleGeneratedKeychainItem(
+    pending: { ref: MacKeychainItemRef; handle: string; value: string },
+    cause: unknown
+  ): Promise<Error | undefined> {
+    const where = `service ${pending.ref.service}, account ${pending.ref.account}`;
+    const causeText = redactValue(errorText(cause), pending.value);
+    const safeCause = new Error(causeText);
+    let committed: boolean | undefined;
+    try {
+      const current = await this.readUnlocked();
+      committed = current.secrets.some((secret) => secret.handle === pending.handle);
+    } catch {
+      committed = undefined;
     }
+
+    if (committed === true) {
+      return new Error(
+        `Secret ${pending.handle} was saved, but a later store step failed (${causeText}). ` +
+        `The handle and its credential-store item were kept; run s-gw status to check the store.`,
+        { cause: safeCause }
+      );
+    }
+    if (committed === undefined) {
+      return new Error(
+        `Generating the secret failed (${causeText}) and the ledger state could not be verified, so the ` +
+        `credential-store item (${where}) was kept. Run s-gw status, then retry or remove that item.`,
+        { cause: safeCause }
+      );
+    }
+
+    try {
+      deleteMacKeychainItem(pending.ref);
+    } catch (cleanupError) {
+      return new Error(
+        `Generating the secret failed (${causeText}) and the credential-store item (${where}) could not ` +
+        `be removed (${redactValue(errorText(cleanupError), pending.value)}). No handle was saved; delete that item manually.`,
+        { cause: safeCause }
+      );
+    }
+    return undefined;
   }
 
   async addOnePasswordReference(input: AddOnePasswordReferenceInput): Promise<SecretRecord> {
@@ -1737,17 +1778,27 @@ export class SecretStore {
     await appendLedgerJournal(this.home, store, previous).catch(() => undefined);
   }
 
-  private async mutate<T>(updater: (store: StoreFile) => T | Promise<T>): Promise<T> {
+  // onFailure runs while the store lock is still held, so it can inspect the ledger without a
+  // concurrent writer. It may return a replacement error to throw instead of the original.
+  private async mutate<T>(
+    updater: (store: StoreFile) => T | Promise<T>,
+    onFailure?: (error: unknown) => Promise<Error | void>
+  ): Promise<T> {
     await ensureSgwHome(this.home);
     return this.withStoreLock(async (lock) => {
       const store = await this.loadOrRecoverUnlocked(lock);
       const revision = await captureStoreRevision(this.home, this.storePath);
       const before = serializeStore(store);
-      const result = await updater(store);
-      if (serializeStore(store) !== before) {
-        await this.writeUnlocked(store, revision, lock);
+      try {
+        const result = await updater(store);
+        if (serializeStore(store) !== before) {
+          await this.writeUnlocked(store, revision, lock);
+        }
+        return result;
+      } catch (error) {
+        const replacement = onFailure ? await onFailure(error) : undefined;
+        throw replacement || error;
       }
-      return result;
     });
   }
 
@@ -5187,6 +5238,14 @@ function summarizeSecret(secret: SecretRecord): HandleSummary {
     policy: secret.policy,
     ...(secret.details ? { details: secret.details } : {})
   };
+}
+
+function redactValue(text: string, value: string): string {
+  return value ? text.split(value).join("[redacted]") : text;
+}
+
+function errorText(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
 }
 
 function makeHandle(type: SecretType): string {
