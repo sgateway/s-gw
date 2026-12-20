@@ -161,6 +161,23 @@ describe("s-gw issue sanitizer", () => {
     expect(markdown).toContain("- s-gw version: 0.0.0\n- OS: Linux\n- Agent: Codex");
     expect(markdown).toContain("Seen 3 times");
     expect(markdown).not.toContain("rpt_test");
+    const escaped = issueReportMarkdown({
+      ...report,
+      title: "Calls to <host> fail",
+      actual: "It went to https://<url> instead.",
+      id: "rpt_test",
+      status: "open",
+      agentName: "Codex",
+      sgwVersion: "0.0.0",
+      osFamily: "Linux",
+      createdAt: "2026-01-01T00:00:00.000Z",
+      updatedAt: "2026-01-01T00:00:00.000Z",
+      lastReportedAt: "2026-01-01T00:00:00.000Z",
+      repeatCount: 1
+    });
+    expect(escaped).toContain("## Feature request: Calls to \\<host\\> fail");
+    expect(escaped).toContain("It went to https://\\<url\\> instead.");
+    expect(escaped).not.toMatch(/(^|[^\\])</m);
   });
 });
 

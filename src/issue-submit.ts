@@ -1,4 +1,5 @@
 import {
+  escapeMarkdownText,
   outgoingTextProblems,
   sanitizeIssueReport,
   type IssueReport,
@@ -38,7 +39,8 @@ export function submissionTitle(report: Pick<IssueReport, "kind" | "title">): st
   return `${report.kind === "fix" ? "Fix" : "Feature"}: ${report.title}`;
 }
 
-export function submissionBody(report: IssueReport): string {
+export function submissionBody(report: IssueReport, options: { escape?: boolean } = {}): string {
+  const shown = options.escape === false ? (text: string) => text : escapeMarkdownText;
   const sections: Array<[string, string | undefined]> = [
     [report.kind === "fix" ? "What happened" : "What is missing", report.whatHappened],
     ["Steps to reproduce", report.stepsToReproduce],
@@ -49,7 +51,7 @@ export function submissionBody(report: IssueReport): string {
   const parts: string[] = [];
   for (const [heading, text] of sections) {
     if (!text) continue;
-    parts.push(`### ${heading}\n\n${text}`);
+    parts.push(`### ${heading}\n\n${shown(text)}`);
   }
   return `${parts.join("\n\n")}\n\n${submissionFooter(report)}\n`;
 }
@@ -65,13 +67,15 @@ export function newIssueUrl(title: string, body: string): string {
 export async function buildIssueSubmission(report: IssueReport, options: SanitizeOptions = {}): Promise<IssueSubmission> {
   await assertStillClean(report, options);
 
+  // GitHub titles are plain text, so only the body needs escaping. The guard checks the
+  // unescaped text, which is what it was written for; escaping only adds backslashes.
   const title = submissionTitle(report);
-  const fullBody = submissionBody(report);
   const problems = [
     ...await outgoingTextProblems(title, options),
-    ...await outgoingTextProblems(fullBody, options)
+    ...await outgoingTextProblems(submissionBody(report, { escape: false }), options)
   ];
   if (problems.length) throw new IssueSubmitRefused(unique(problems));
+  const fullBody = submissionBody(report);
 
   let body = fullBody;
   let trimmed = false;

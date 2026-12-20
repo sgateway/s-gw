@@ -113,6 +113,17 @@ describe("GitHub submission link", () => {
     const report = issue({ whatHappened: "Calls to https://<url> from <host> at <ip> for <handle> under ~/project by <user> fail." });
     await expect(buildIssueSubmission(report)).resolves.toBeTruthy();
   });
+
+  it("escapes angle brackets in the body so GitHub keeps placeholders visible", async () => {
+    const report = issue({ title: "Calls to <host> fail", whatHappened: "Calls to https://<url> from <host> at <ip> fail when a > b." });
+    const submission = await buildIssueSubmission(report);
+    const sent = new URL(submission.url).searchParams.get("body") || "";
+    expect(sent).toContain("Calls to https://\\<url\\> from \\<host\\> at \\<ip\\> fail when a \\> b.");
+    expect(sent).not.toMatch(/(^|[^\\])[<>]/);
+    expect(submission.fullBody).toContain("\\<host\\>");
+    // titles are plain text on GitHub, so they go as written
+    expect(new URL(submission.url).searchParams.get("title")).toBe("Fix: Calls to <host> fail");
+  });
 });
 
 describe("pasted GitHub issue URL", () => {

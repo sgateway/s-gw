@@ -395,6 +395,11 @@ export function isValidStoredIssueReport(value: unknown): value is IssueReport {
     && typeof item.repeatCount === "number";
 }
 
+// GitHub reads <url> or <host> as HTML and drops it, so keep placeholders visible.
+export function escapeMarkdownText(text: string): string {
+  return text.replace(/[<>]/g, (char) => `\\${char}`);
+}
+
 export function issueReportMarkdown(report: IssueReport): string {
   const kindLabel = report.kind === "fix" ? "Fix request" : "Feature request";
   const sections: Array<[string, string | undefined]> = [
@@ -404,10 +409,10 @@ export function issueReportMarkdown(report: IssueReport): string {
     ["Actual", report.actual],
     ["What was tried", report.tried]
   ];
-  const lines = [`## ${kindLabel}: ${report.title}`, ""];
+  const lines = [`## ${kindLabel}: ${escapeMarkdownText(report.title)}`, ""];
   for (const [heading, body] of sections) {
     if (!body) continue;
-    lines.push(`### ${heading}`, "", body, "");
+    lines.push(`### ${heading}`, "", escapeMarkdownText(body), "");
   }
   lines.push(
     "### Environment",
