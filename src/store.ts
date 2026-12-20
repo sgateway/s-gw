@@ -596,21 +596,21 @@ export class SecretStore {
     if (state === "committed") {
       return new Error(
         `Generating the secret failed (${causeText}), but ${pending.handle} was saved in the store.${stored} ` +
-        `Do not run generate again for it; run s-gw status to check the store.`,
+        `Do not run generate again for it; check s-gw secret list.`,
         { cause: safeCause }
       );
     }
     if (state === "recoverable") {
       return new Error(
         `Generating the secret failed (${causeText}). A recovery copy names ${pending.handle}, so store recovery may restore it.${stored} ` +
-        `Run s-gw status before retrying.`,
+        `Confirm the store's recovery state before retrying.`,
         { cause: safeCause }
       );
     }
     if (state === "unknown") {
       return new Error(
         `Generating the secret failed (${causeText}) and s-gw could not prove whether ${pending.handle} was saved or is recoverable.${stored} ` +
-        `Run s-gw status to check the store, and wait for it to report ready before retrying.`,
+        `Verify the authoritative store state, or get recovery help, before retrying; do not run generate again until then.`,
         { cause: safeCause }
       );
     }
@@ -634,12 +634,16 @@ export class SecretStore {
     );
   }
 
-  // Uses the same inventory recovery restores from. Anything unreadable, odd or too large to scan
+  // Uses the same inventory recovery restores from. Anything unreadable, unparsable, odd or too large
   // throws, which the caller treats as "cannot prove absence" and keeps the value.
   private async recoveryStateMentions(handle: string): Promise<boolean> {
     const candidates = await listRecoveryCandidates(this.home, { includeLegacyExternal: true, strict: true });
     for (const candidate of candidates) {
-      if (await fileMentions(candidate.path, handle)) {
+      // head.json is the external checkpoint pointer (version, checkpoint name, fingerprint), not a ledger.
+      if (path.basename(candidate.path) === "head.json") {
+        continue;
+      }
+      if (await candidateHasHandle(candidate.path, handle)) {
         return true;
       }
     }
@@ -5281,33 +5285,17 @@ function summarizeSecret(secret: SecretRecord): HandleSummary {
   };
 }
 
-const maxRecoveryScanBytes = 1024 * 1024 * 1024;
+const maxRecoveryParseBytes = 64 * 1024 * 1024;
 
-// Streams the file in chunks (with overlap) so size alone never makes a candidate "skipped".
-async function fileMentions(filePath: string, needle: string): Promise<boolean> {
-  const handle = await open(filePath, "r");
-  try {
-    const info = await handle.stat();
-    if (!info.isFile() || info.size > maxRecoveryScanBytes) {
-      throw new Error(`Recovery candidate ${filePath} cannot be scanned.`);
-    }
-    const chunk = Buffer.alloc(1024 * 1024);
-    const keep = Buffer.byteLength(needle) - 1;
-    let carry = Buffer.alloc(0);
-    for (;;) {
-      const { bytesRead } = await handle.read(chunk, 0, chunk.length, null);
-      if (bytesRead === 0) {
-        return false;
-      }
-      const window = Buffer.concat([carry, chunk.subarray(0, bytesRead)]);
-      if (window.includes(needle)) {
-        return true;
-      }
-      carry = window.subarray(Math.max(0, window.length - keep));
-    }
-  } finally {
-    await handle.close();
+// Recovery restores from parsed ledgers, so membership is decided on the parsed handles, not raw bytes
+// (an escaped handle is the same handle). Anything that cannot be parsed or is too big is uncertainty.
+async function candidateHasHandle(filePath: string, handle: string): Promise<boolean> {
+  const info = await stat(filePath);
+  if (!info.isFile() || info.size > maxRecoveryParseBytes) {
+    throw new Error(`Recovery candidate ${filePath} cannot be checked.`);
   }
+  const parsed = parseStoreFile(await readFile(filePath, "utf8"), filePath);
+  return parsed.secrets.some((secret) => secret.handle === handle);
 }
 
 function redactValue(text: string, value: string): string {

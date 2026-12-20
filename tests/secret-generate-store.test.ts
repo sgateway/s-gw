@@ -356,13 +356,28 @@ describe("SecretStore.generateSecret", () => {
     }
   });
 
-  it.skipIf(!onMac)("scans a large unrelated candidate fully and still cleans up, ignoring a stale pending marker", async () => {
+  it.skipIf(!onMac)("keeps the value when a candidate names the handle with JSON escapes", async () => {
+    const dbPath = await useFakeKeychain();
+    const { store } = await seededStore();
+    failAfterPublishing(async (draft) => {
+      const raw = JSON.stringify(draft);
+      const handle = (draft as { secrets: Array<{ handle: string; name: string }> }).secrets.find((x) => x.name === "rolled back")!.handle;
+      const escaped = [...handle].map((ch) => `\\u${ch.charCodeAt(0).toString(16).padStart(4, "0")}`).join("");
+      expect(raw).toContain(handle);
+      await mkdir(path.join(tmpHome, "backups", "manual"), { recursive: true });
+      await writeFile(path.join(tmpHome, "backups", "manual", "escaped.json"), raw.split(handle).join(escaped));
+    });
+    const error = await generateKeychain(store).catch((e: Error) => e);
+    vi.restoreAllMocks();
+    expect((error as Error).message).toContain("A recovery copy names");
+    expect(await keychainItems(dbPath)).toEqual([generatedValue]);
+  });
+
+  it.skipIf(!onMac)("cleans up when every candidate parses and none names the handle, ignoring a stale pending marker", async () => {
     const dbPath = await useFakeKeychain();
     const { store } = await seededStore();
     await mkdir(path.join(tmpHome, "backups", "manual"), { recursive: true });
-    const big = await open(path.join(tmpHome, "backups", "manual", "big.json"), "w");
-    await big.truncate(70 * 1024 * 1024); // sparse, reads back as zeros
-    await big.close();
+    await writeFile(path.join(tmpHome, "backups", "manual", "unrelated.json"), await readFile((store as unknown as { storePath: string }).storePath));
     await writeFile(path.join(tmpHome, ".store-control.pending.json"), JSON.stringify({
       version: 1, nextFingerprint: "a".repeat(64), createdAt: new Date().toISOString()
     }));
@@ -375,6 +390,18 @@ describe("SecretStore.generateSecret", () => {
     expect(await keychainItems(dbPath)).toEqual([]);
   });
 
+  it.skipIf(!onMac)("keeps the value when a candidate cannot be parsed", async () => {
+    const dbPath = await useFakeKeychain();
+    const { store } = await seededStore();
+    await mkdir(path.join(tmpHome, "backups", "manual"), { recursive: true });
+    await writeFile(path.join(tmpHome, "backups", "manual", "garbled.json"), "{ not json");
+    vi.spyOn(SecretStore.prototype as never, "writeUnlocked" as never).mockRejectedValue(new Error("synthetic ledger write failure") as never);
+    const error = await generateKeychain(store).catch((e: Error) => e);
+    vi.restoreAllMocks();
+    expect((error as Error).message).toContain("could not prove");
+    expect(await keychainItems(dbPath)).toEqual([generatedValue]);
+  });
+
   it("reports commit-aware outcomes for the local backend", async () => {
     const { store } = await seededStore();
     const local = () => store.generateSecret({ name: "local gen", type: "password", backend: "local", makeValue: () => generatedValue });
@@ -384,6 +411,18 @@ describe("SecretStore.generateSecret", () => {
     vi.restoreAllMocks();
     expect(message).toContain("Nothing was stored; it is safe to retry");
     expect(message.includes(generatedValue)).toBe(false);
+
+    // Unknown ledger state (unreadable after the failure): no retry-by-status advice, no removal advice.
+    const originalRead = (SecretStore.prototype as unknown as Record<string, (...a: unknown[]) => Promise<unknown>>).readUnlocked;
+    vi.spyOn(SecretStore.prototype as never, "writeUnlocked" as never).mockRejectedValue(new Error("synthetic ledger write failure") as never);
+    vi.spyOn(SecretStore.prototype as never, "readUnlocked" as never)
+      .mockImplementationOnce((async function (this: unknown) { return originalRead.call(this); }) as never)
+      .mockRejectedValue(new Error("synthetic unreadable ledger") as never);
+    message = ((await local().catch((e: Error) => e)) as Error).message;
+    vi.restoreAllMocks();
+    expect(message).toContain("could not prove");
+    expect(message).toContain("Verify the authoritative store state");
+    expect(message).not.toMatch(/ready|remove|delete/);
 
     const original = (SecretStore.prototype as unknown as Record<string, (...a: unknown[]) => Promise<void>>).writeUnlocked;
     vi.spyOn(SecretStore.prototype as never, "writeUnlocked" as never).mockImplementation((async function (this: unknown, ...args: unknown[]) {
