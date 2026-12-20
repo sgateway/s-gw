@@ -227,4 +227,12 @@ s-gw treats command grants as exact strings after normalization:
 printf '%s' "$TOKEN" | s-gw secret add --name prod-token --type api-token --value-stdin --inject-env TOKEN --allow-command "$(command -v node)"
 ```
 
+To have s-gw create the value instead of pasting one, use `secret generate`. The value is drawn with Node's `crypto.randomInt`, goes straight to the store, and only handle metadata is printed:
+
+```bash
+s-gw secret generate --name lab-admin --length 32 --charset alnum-symbols --inject-env ADMIN_PASSWORD --allow-command "$(command -v node)"
+```
+
+`--length` is 8 to 512 (default 32), `--charset` is `alnum` (default), `alnum-symbols`, `hex`, `digits` or `base64url`, `--type` defaults to `password`, and `--backend` follows the same rule as `scan-file`.
+
 If a handle is enrolled with `/opt/homebrew/bin/node`, an agent request for plain `node` is denied. If a handle is enrolled with plain `node`, an agent request for `/opt/homebrew/bin/node` is denied. Prefer absolute command paths for production policies.

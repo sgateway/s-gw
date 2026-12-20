@@ -43,6 +43,7 @@ export const KNOWN_COMMANDS = [
   "secret add-1password",
   "secret list",
   "secret delete",
+  "secret generate",
   "onepassword status",
   "onepassword import",
   "onepassword capture",

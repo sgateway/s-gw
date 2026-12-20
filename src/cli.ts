@@ -16,6 +16,7 @@ import { unknownCommandMessage } from "./command-suggest.js";
 import { startConsoleServer } from "./console-server.js";
 import { executeApprovedRequest, executeReusablePermit } from "./executor.js";
 import {
+  addLocalSecret,
   buildEnvCommandAction,
   buildSshSessionAction,
   preferredLocalSecretBackend,
@@ -23,6 +24,7 @@ import {
   scanTextToOnePassword,
   type LocalSecretBackend
 } from "./gateway.js";
+import { generateSecretValue, parseGenerateCharset, parseGenerateLength } from "./secret-generate.js";
 import { anthropicSandboxReadiness } from "./anthropic-sandbox.js";
 import type { GuardRunOptions } from "./guard.js";
 import { guardStatus, prepareGuardedRun, runGuardedAgent } from "./guard.js";
@@ -351,6 +353,35 @@ async function main(): Promise<void> {
       handle: record.handle,
       name: record.name,
       type: record.type,
+      policy: record.policy
+    });
+    return;
+  }
+
+  if (first === "secret" && second === "generate") {
+    const length = parseGenerateLength(getFlag(parsed.flags, "length"));
+    const charset = parseGenerateCharset(getFlag(parsed.flags, "charset"));
+    // The value is generated here and goes straight to the store; only metadata is printed.
+    const record = await addLocalSecret(store, {
+      name: requireFlag(parsed.flags, "name"),
+      type: secretType(getFlag(parsed.flags, "type") || "password"),
+      value: generateSecretValue(length, charset),
+      source: "generated",
+      policy: {
+        injectEnv: getFlag(parsed.flags, "inject-env"),
+        allowedCommands: getFlagList(parsed.flags, "allow-command"),
+        allowedDestinations: getFlagList(parsed.flags, "allow-destination"),
+        maxOutputBytes: numericFlag(parsed.flags, "max-output-bytes", 16_384)
+      }
+    }, secretBackendFlag(parsed.flags));
+
+    printJson({
+      handle: record.handle,
+      name: record.name,
+      type: record.type,
+      backend: record.backend,
+      length,
+      charset,
       policy: record.policy
     });
     return;
@@ -699,6 +730,7 @@ const valueFlags = new Set([
   "arg",
   "args-json",
   "backend",
+  "charset",
   "command",
   "console-url",
   "count",
@@ -714,6 +746,7 @@ const valueFlags = new Set([
   "id",
   "inject-env",
   "kind",
+  "length",
   "limit",
   "manifest-dir",
   "max-output-bytes",
@@ -2543,6 +2576,7 @@ Commands:
   s-gw unlock keychain delete
   s-gw unlock keychain repair
   s-gw secret add --name NAME --type api-token --value-stdin --inject-env ENV --allow-command CMD
+  s-gw secret generate --name NAME [--length 32] [--charset alnum|alnum-symbols|hex|digits|base64url] [--type password] [--backend keychain|local] --inject-env ENV --allow-command CMD
   s-gw secret add-keychain --name NAME --type api-token --value-stdin --inject-env ENV --allow-command CMD [--service SERVICE]
   s-gw secret add-1password --name NAME --type api-token --ref op://vault/item/field --inject-env ENV --allow-command CMD [--verify]
   s-gw secret list
