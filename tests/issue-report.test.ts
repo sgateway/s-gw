@@ -1,0 +1,344 @@
+import { readFile } from "node:fs/promises";
+import { mkdtemp, rm } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import {
+  ISSUE_REPORT_GUIDANCE,
+  IssueReportRejected,
+  issueReportMarkdown,
+  sanitizeIssueReport,
+  type IssueReportInput
+} from "../src/issue-report.js";
+import { SecretStore } from "../src/store.js";
+
+// Built at runtime so the repo never carries a credential-shaped literal.
+function joined(...parts: string[]): string {
+  return parts.join("");
+}
+
+const shapes = {
+  github: () => joined("gh", "p_", "abcdefghijklmnopqrstuvwxyz0123456789ABCD"),
+  aws: () => joined("A", "KIA", "1234567890ABCDEF"),
+  slack: () => joined("xo", "xb-", "123456789012-123456789012-AbCdEfGhIjKlMnOpQrStUvWx"),
+  openai: () => joined("sk", "-proj-", "abcdefghijklmnopqrstuvwxyz1234567890"),
+  connection: () => joined("postgres://", "report_user:", "correct-horse-battery-staple-42", "@db.internal:5432/app"),
+  randomToken: () => joined("Zx9Qw8Er7Ty6", "Ui5Op4As3Df2", "Gh1Jk0LmNb")
+};
+
+function clean(overrides: Partial<IssueReportInput> = {}): IssueReportInput {
+  return {
+    kind: "fix",
+    title: "Approval never arrives for an HTTPS request",
+    whatHappened: "The HTTPS request stayed pending after the approval was granted in the console.",
+    stepsToReproduce: "1. Request an HTTPS operation with an API token handle.\n2. Approve it in the console.\n3. Ask for the result.",
+    expected: "The request runs once it is approved.",
+    actual: "The request stays pending.",
+    ...overrides
+  };
+}
+
+async function rejection(input: IssueReportInput, options = {}): Promise<string[]> {
+  try {
+    await sanitizeIssueReport(input, options);
+  } catch (error) {
+    expect(error).toBeInstanceOf(IssueReportRejected);
+    return (error as IssueReportRejected).problems;
+  }
+  throw new Error("expected the report to be rejected");
+}
+
+describe("s-gw issue sanitizer", () => {
+  it("keeps a clean report exactly as written", async () => {
+    const input = clean({ tried: "Restarted the console and asked again." });
+    const result = await sanitizeIssueReport(input, { username: "synthuser", homeDir: "/Users/synthuser" });
+    expect(result.replaced).toEqual([]);
+    expect(result.report).toEqual(input);
+  });
+
+  it.each(Object.entries(shapes))("rejects a %s shaped secret and never echoes it", async (_name, make) => {
+    const value = make();
+    const problems = await rejection(clean({ whatHappened: `The value ${value} was printed.` }));
+    expect(problems.length).toBeGreaterThan(0);
+    expect(problems.join(" ")).toMatch(/whatHappened/);
+    expect(problems.join(" ")).not.toContain(value);
+  });
+
+  it("rejects private key material, even a lone header", async () => {
+    const label = joined("OPENSSH ", "PRIVATE ", "KEY");
+    const block = [`-----BEGIN ${label}-----`, joined("synthetic", "keybody", "notreal"), `-----END ${label}-----`].join("\n");
+    expect((await rejection(clean({ actual: block }))).join(" ")).toMatch(/actual contains .*private key/);
+    expect((await rejection(clean({ actual: `-----BEGIN ${joined("RSA ", "PRIVATE ", "KEY")}-----` }))).join(" ")).toMatch(/private key material/);
+  });
+
+  it("masks a value that matches a stored credential", async () => {
+    const stored = "plainwordsecretvalue";
+    const result = await sanitizeIssueReport(clean({ tried: `Set the variable to ${stored} by hand.` }), {
+      isStoredSecret: (value: string) => value === stored
+    });
+    expect(result.report.tried).toBe("Set the variable to <credential> by hand.");
+    expect(result.replaced).toEqual(["stored credential"]);
+  });
+
+  it("rejects fenced code blocks and multi-line code", async () => {
+    const fenced = "It failed here:\n```\nnpm run build\n```";
+    expect((await rejection(clean({ whatHappened: fenced }))).join(" ")).toMatch(/fenced code block/);
+    const tilde = "~~~\nsomething\n~~~";
+    expect((await rejection(clean({ whatHappened: tilde }))).join(" ")).toMatch(/fenced code block/);
+    const code = "The wrapper does this:\nconst token = readToken();\nif (token) {\nsend(token);\n}";
+    expect((await rejection(clean({ stepsToReproduce: code }))).join(" ")).toMatch(/stepsToReproduce looks like it contains code/);
+  });
+
+  it("allows a one-line error but rejects a stack trace", async () => {
+    const oneLine = "Error: request timed out";
+    await expect(sanitizeIssueReport(clean({ actual: oneLine }))).resolves.toBeTruthy();
+    const shortTrace = "Error: request timed out\n    at run (cli.js:10:5)";
+    await expect(sanitizeIssueReport(clean({ actual: shortTrace }))).resolves.toBeTruthy();
+    const trace = ["Error: request timed out", "    at run (cli.js:10:5)", "    at main (cli.js:20:3)", "    at start (cli.js:30:1)"].join("\n");
+    expect((await rejection(clean({ actual: trace }))).join(" ")).toMatch(/stack trace/);
+    const python = ["Traceback (most recent call last):", '  File "tool.py", line 3, in <module>', '  File "tool.py", line 9, in run'].join("\n");
+    expect((await rejection(clean({ actual: python }))).join(" ")).toMatch(/stack trace/);
+  });
+
+  it("replaces emails, paths, usernames, IPs, hostnames, URLs and handle IDs", async () => {
+    const result = await sanitizeIssueReport(clean({
+      title: `Push fails for ${["s-gw", "api-" + "token", joined("AbCd", "Ef12", "3456")].join(":")}`,
+      whatHappened: [
+        "Mail synth.person@example.org or ping @someone about it.",
+        "The store at /Users/synthuser/.s-gw/store.json and C:\\Users\\synthuser\\AppData were touched.",
+        `Also /home/otheruser/work and the token <<SGW_SECRET:${["s-gw", "credential", "Zz9"].join(":")}>> showed up.`,
+        "It connected to build-01.corp.internal and api.github.com at 10.20.30.40:8443 and fe80::1.",
+        "The page was https://console.example.com/path?query=1, then ssh://host.example.net/repo."
+      ].join("\n"),
+      actual: "synthuser saw nothing."
+    }), { username: "synthuser", homeDir: "/Users/synthuser" });
+
+    const text = JSON.stringify(result.report);
+    for (const leaked of ["synth.person", "example.org", "someone", "synthuser", "otheruser", "build-01", "github.com",
+      "10.20.30.40", "fe80", "console.example.com", "query=1", "AbCdEf123456", "Zz9"]) {
+      expect(text).not.toContain(leaked);
+    }
+    expect(result.report.title).toBe("Push fails for <handle>");
+    expect(result.report.whatHappened).toContain("Mail <email> or ping <user> about it.");
+    expect(result.report.whatHappened).toContain("The store at <path> and <path> were touched.");
+    expect(result.report.whatHappened).toContain("Also <path> and the token <handle> showed up.");
+    expect(result.report.whatHappened).toContain("connected to <host> and <host> at <ip> and <ip>.");
+    expect(result.report.whatHappened).toContain("The page was https://<url>, then ssh://<url>.");
+    expect(result.report.actual).toBe("<user> saw nothing.");
+    expect(result.replaced).toEqual(["email", "handle", "hostname", "ip address", "mention", "path", "url", "username"]);
+  });
+
+  it("leaves file names, versions and package names alone", async () => {
+    const input = clean({ whatHappened: "After updating to 0.2.1 the README.md and package.json in Node.js, e.g. the s-gw.app bundle and @s-gw/s-gw, changed." });
+    const result = await sanitizeIssueReport(input);
+    expect(result.report.whatHappened).toBe(input.whatHappened);
+  });
+
+  it("caps field lengths and requires the core fields", async () => {
+    const long = "word ".repeat(500);
+    expect((await rejection(clean({ title: "t".repeat(121) }))).join(" ")).toMatch(/title is longer than 120/);
+    expect((await rejection(clean({ whatHappened: long }))).join(" ")).toMatch(/whatHappened is longer than 2000/);
+    expect((await rejection(clean({ title: "one\ntwo" }))).join(" ")).toMatch(/title must be one line/);
+    expect((await rejection(clean({ kind: "question" }))).join(" ")).toMatch(/kind must be fix or feature/);
+    expect((await rejection(clean({ expected: "  " }))).join(" ")).toMatch(/expected is required/);
+  });
+
+  it("renders plain Markdown without anything s-gw did not add", async () => {
+    const { report } = await sanitizeIssueReport(clean({ kind: "feature" }));
+    const markdown = issueReportMarkdown({
+      ...report,
+      id: "rpt_test",
+      status: "open",
+      agentName: "Codex",
+      sgwVersion: "0.0.0",
+      osFamily: "Linux",
+      createdAt: "2026-01-01T00:00:00.000Z",
+      updatedAt: "2026-01-01T00:00:00.000Z",
+      lastReportedAt: "2026-01-02T00:00:00.000Z",
+      repeatCount: 3
+    });
+    expect(markdown).toContain("## Feature request\n\n### Title\n\n```\nApproval never arrives for an HTTPS request\n```");
+    expect(markdown).toContain("### What is missing");
+    expect(markdown).toContain("### Environment\n\n```\ns-gw version: 0.0.0\nOS: Linux\nAgent: Codex");
+    expect(markdown).toContain("Seen 3 times");
+    expect(markdown).not.toContain("rpt_test");
+    const fenced = issueReportMarkdown({
+      ...report,
+      title: "**Calls** to <host> fail #12",
+      actual: "It went to https://<url> instead, ask @maintainer.",
+      id: "rpt_test",
+      status: "open",
+      agentName: "Codex",
+      sgwVersion: "0.0.0",
+      osFamily: "Linux",
+      createdAt: "2026-01-01T00:00:00.000Z",
+      updatedAt: "2026-01-01T00:00:00.000Z",
+      lastReportedAt: "2026-01-01T00:00:00.000Z",
+      repeatCount: 1
+    });
+    expect(fenced).toContain("### Title\n\n```\n**Calls** to <host> fail #12\n```");
+    expect(fenced).toContain("### Actual\n\n```\nIt went to https://<url> instead, ask @maintainer.\n```");
+    // outside the fences there is only what s-gw wrote
+    expect(fenced.replace(/```[\s\S]*?```/g, "").match(/^.+$/gm)).toEqual([
+      "## Feature request", "### Title", "### What is missing", "### Steps to reproduce", "### Expected", "### Actual", "### Environment"
+    ]);
+  });
+});
+
+describe("s-gw issue guidance", () => {
+  it("uses the same paragraph in the skill and the README", async () => {
+    const root = process.cwd();
+    const skill = await readFile(path.join(root, "skills", "s-gw", "SKILL.md"), "utf8");
+    const readme = await readFile(path.join(root, "README.md"), "utf8");
+    expect(skill).toContain(ISSUE_REPORT_GUIDANCE);
+    expect(readme.replace(/\n> /g, " ")).toContain(ISSUE_REPORT_GUIDANCE);
+  });
+});
+
+describe("s-gw issues in the store", () => {
+  let home = "";
+  let oldEnv: NodeJS.ProcessEnv;
+
+  beforeEach(async () => {
+    oldEnv = { ...process.env };
+    home = await mkdtemp(path.join(os.tmpdir(), "sgw-report-store-"));
+    process.env.SGW_HOME = home;
+    process.env.SGW_RECOVERY_HOME = `${home}-recovery`;
+    process.env.SGW_MASTER_PASSPHRASE = "report store passphrase";
+    process.env.SGW_DISABLE_KEYCHAIN = "1";
+    process.env.SGW_SECRET_BACKEND = "local";
+  });
+
+  afterEach(async () => {
+    process.env = oldEnv;
+    await rm(home, { recursive: true, force: true });
+    await rm(`${home}-recovery`, { recursive: true, force: true });
+  });
+
+  it("stores only the report fields plus version, OS, agent and time", async () => {
+    const store = new SecretStore(home);
+    const result = await store.fileIssueReport(clean(), { agentName: "Codex" });
+    expect(result.merged).toBe(false);
+    expect(Object.keys(result.report).sort()).toEqual([
+      "actual", "agentName", "createdAt", "expected", "id", "kind", "lastReportedAt", "osFamily", "repeatCount",
+      "sgwVersion", "status", "stepsToReproduce", "title", "updatedAt", "whatHappened"
+    ]);
+    expect(result.report.status).toBe("open");
+    expect(result.report.agentName).toBe("Codex");
+
+    const raw = JSON.parse(await readFile(path.join(home, "store.json"), "utf8"));
+    expect(raw.issueReports).toHaveLength(1);
+    expect(raw.audit.some((event: { type: string }) => event.type === "issue_report.filed")).toBe(true);
+  });
+
+  it("merges the same content from the same agent as a repeat", async () => {
+    const store = new SecretStore(home);
+    const first = await store.fileIssueReport(clean(), { agentName: "Codex" });
+    const again = await store.fileIssueReport(clean({ title: "  approval NEVER arrives for an https request " }), { agentName: "Codex" });
+    expect(again.merged).toBe(true);
+    expect(again.report.id).toBe(first.report.id);
+    expect(again.report.repeatCount).toBe(2);
+
+    const other = await store.fileIssueReport(clean(), { agentName: "Claude Code" });
+    expect(other.merged).toBe(false);
+
+    await store.setIssueReportStatus(first.report.id, "submitted");
+    const afterFiled = await store.fileIssueReport(clean(), { agentName: "Codex" });
+    expect(afterFiled.merged).toBe(false);
+    expect(await store.listIssueReports()).toHaveLength(3);
+    expect(await store.listIssueReports("submitted")).toHaveLength(1);
+  });
+
+  it("masks stored credential values, short ones and ones inside longer words", async () => {
+    const store = new SecretStore(home);
+    const policy = { injectEnv: "SYNTH_VALUE", allowedCommands: [process.execPath] };
+    await store.addSecret({ name: "long", type: "password", value: "storedvaluewithoutanyshape", policy });
+    await store.addSecret({ name: "seven", type: "password", value: "qzx7kpw", policy });
+    await store.addSecret({ name: "ten", type: "password", value: "mvq4trzk2p", policy });
+    await store.addSecret({ name: "four", type: "password", value: "zq4v", policy });
+    const filed = await store.fileIssueReport(clean({
+      tried: "Exported the storedvaluewithoutanyshape value, typed qzx7kpw, used build-mvq4trzk2p-final and pin zq4v."
+    }), { agentName: "Codex" });
+    expect(filed.report.tried).toBe("Exported the <credential> value, typed <credential>, used build-<credential>-final and pin <credential>.");
+    expect(filed.replaced).toContain("stored credential");
+    expect(filed.report.credentialCheck).toBeUndefined();
+  });
+
+  it("refuses a stored value split across two fields", async () => {
+    const store = new SecretStore(home);
+    await store.addSecret({ name: "split", type: "password", value: "pkwqzt", policy: { injectEnv: "SYNTH_VALUE", allowedCommands: [process.execPath] } });
+    await expect(store.fileIssueReport(clean({ expected: "The request runs pkw", actual: "qzt stays pending." }), { agentName: "Codex" }))
+      .rejects.toThrow(/fields read together contains a value that matches a credential stored in s-gw/);
+  });
+
+  it("keeps a different report under the same title as its own issue", async () => {
+    const store = new SecretStore(home);
+    const first = await store.fileIssueReport(clean(), { agentName: "Codex" });
+    const second = await store.fileIssueReport(clean({ whatHappened: "A different problem with the same title." }), { agentName: "Codex" });
+    expect(second.merged).toBe(false);
+    expect(second.report.id).not.toBe(first.report.id);
+    expect(second.report.whatHappened).toBe("A different problem with the same title.");
+  });
+
+  it("merges by content as well as title and caps repeat audit events", async () => {
+    const store = new SecretStore(home);
+    const first = await store.fileIssueReport(clean(), { agentName: "Codex" });
+    const sameContent = await store.fileIssueReport(clean({ title: "A different title for the same problem" }), { agentName: "Codex" });
+    expect(sameContent.merged).toBe(true);
+    expect(sameContent.report.id).toBe(first.report.id);
+    for (let i = 0; i < 5; i += 1) await store.fileIssueReport(clean(), { agentName: "Codex" });
+    expect((await store.getIssueReport(first.report.id)).repeatCount).toBe(7);
+    const raw = JSON.parse(await readFile(path.join(home, "store.json"), "utf8"));
+    expect(raw.audit.filter((event: { type: string }) => event.type === "issue_report.repeated")).toHaveLength(1);
+  });
+
+  it("limits each agent to 20 new issues a day", async () => {
+    const store = new SecretStore(home);
+    for (let i = 0; i < 20; i += 1) {
+      await store.fileIssueReport(clean({ title: `Problem number ${i}`, whatHappened: `Distinct problem ${i} with approvals.` }), { agentName: "Codex" });
+    }
+    await expect(store.fileIssueReport(clean({ title: "One more", whatHappened: "Yet another distinct problem." }), { agentName: "Codex" }))
+      .rejects.toThrow(/already filed 20 new issues in the last day/);
+    expect((await store.fileIssueReport(clean({ title: "One more", whatHappened: "Yet another distinct problem." }), { agentName: "Claude Code" })).merged).toBe(false);
+  }, 60_000);
+
+  it("refuses new issues when the list is full instead of dropping open ones, and counts the overflow", async () => {
+    const store = new SecretStore(home);
+    const agents = Array.from({ length: 26 }, (_, i) => `Agent${String.fromCharCode(65 + i)}`);
+    let filed = 0;
+    for (const agentName of agents) {
+      for (let i = 0; i < 20 && filed < 500; i += 1, filed += 1) {
+        await store.fileIssueReport(clean({ title: `Problem ${filed}`, whatHappened: `Distinct problem ${filed} with approvals.` }), { agentName });
+      }
+    }
+    const oldest = (await store.listIssueReports()).at(-1)!;
+    await expect(store.fileIssueReport(clean({ title: "Overflow", whatHappened: "This one does not fit." }), { agentName: "Late agent" }))
+      .rejects.toThrow(/issue list is full \(500\)/);
+    expect((await store.listIssueReports()).length).toBe(500);
+    expect((await store.getIssueReport(oldest.id)).status).toBe("open");
+    expect((await store.issueSummary()).overflow.refused).toBe(1);
+
+    // closed issues make room; open ones never do
+    await store.setIssueReportStatus(oldest.id, "dismissed");
+    const fits = await store.fileIssueReport(clean({ title: "Overflow", whatHappened: "This one does not fit." }), { agentName: "Late agent" });
+    expect(fits.merged).toBe(false);
+    await expect(store.getIssueReport(oldest.id)).rejects.toThrow(/Unknown issue/);
+  }, 240_000);
+
+  it("marks an issue filed while the store is locked as not yet checked", async () => {
+    delete process.env.SGW_MASTER_PASSPHRASE;
+    const store = new SecretStore(home);
+    const { report } = await store.fileIssueReport(clean(), { agentName: "Codex" });
+    expect(report.credentialCheck).toBe("pending");
+    await expect(store.prepareIssueSubmission(report.id)).rejects.toThrow(/Unlock s-gw first/);
+    await expect(store.markIssueOpened(report.id)).rejects.toThrow(/Unlock s-gw first/);
+  });
+
+  it("validates the status and the id", async () => {
+    const store = new SecretStore(home);
+    const { report } = await store.fileIssueReport(clean(), { agentName: "Codex" });
+    await expect(store.setIssueReportStatus(report.id, "closed" as never)).rejects.toThrow(/must be one of/);
+    await expect(store.getIssueReport("rpt_missing")).rejects.toThrow(/Unknown issue/);
+    expect((await store.setIssueReportStatus(report.id, "dismissed")).status).toBe("dismissed");
+  });
+});

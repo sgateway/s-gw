@@ -48,6 +48,8 @@ import type {
   SecretSeverity,
   SecretType
 } from "./types.js";
+import { ISSUE_REPORT_STATUSES, issueReportMarkdown, issueReportsMarkdown, type IssueReportStatus } from "./issue-report.js";
+import { IssueSubmitRefused } from "./issue-submit.js";
 
 const version = CURRENT_VERSION;
 const maxBodyBytes = 1024 * 1024;
@@ -275,6 +277,11 @@ async function handleApi(
     return;
   }
 
+  if (url.pathname === "/api/issues" || url.pathname.startsWith("/api/issues/")) {
+    await handleIssuesApi(req, res, url, store);
+    return;
+  }
+
   if (req.method === "GET" && url.pathname === "/api/approval") {
     sendJson(res, 200, await store.getApprovalSettings());
     return;
@@ -479,6 +486,88 @@ async function handleApi(
   }
 
   throw new HttpError(404, "Unknown console API route.");
+}
+
+// s-gw issues. Everything here sits behind the console token, so only the person at the console
+// can mark one submitted or link it. The GitHub destination is fixed in issue-submit.ts.
+async function handleIssuesApi(req: IncomingMessage, res: ServerResponse, url: URL, store: SecretStore): Promise<void> {
+  if (req.method === "GET" && url.pathname === "/api/issues") {
+    sendJson(res, 200, await store.listIssueReports(optionalReportStatus(url.searchParams.get("status"))));
+    return;
+  }
+
+  if (req.method === "GET" && url.pathname === "/api/issues/summary") {
+    sendJson(res, 200, await store.issueSummary());
+    return;
+  }
+
+  if (req.method === "GET" && url.pathname === "/api/issues/export") {
+    const id = url.searchParams.get("id");
+    if (id) {
+      sendJson(res, 200, { count: 1, markdown: issueReportMarkdown(await store.getIssueReport(id)) });
+      return;
+    }
+    const raw = url.searchParams.get("status") || "open";
+    const reports = await store.listIssueReports(raw === "all" ? undefined : requiredReportStatus(raw));
+    sendJson(res, 200, { count: reports.length, markdown: issueReportsMarkdown(reports) });
+    return;
+  }
+
+  const actionMatch = url.pathname.match(/^\/api\/issues\/([^/]+)\/(submission|submit|link)$/);
+  if (actionMatch) {
+    const id = decodeURIComponent(actionMatch[1]);
+    try {
+      if (req.method === "GET" && actionMatch[2] === "submission") {
+        sendJson(res, 200, await store.prepareIssueSubmission(id));
+        return;
+      }
+      if (req.method === "POST" && actionMatch[2] === "submit") {
+        sendJson(res, 200, await store.markIssueOpened(id));
+        return;
+      }
+      if (req.method === "POST" && actionMatch[2] === "link") {
+        const body = await readJson(req);
+        sendJson(res, 200, await store.linkIssueUrl(id, body.url));
+        return;
+      }
+    } catch (error) {
+      if (error instanceof IssueSubmitRefused) {
+        sendJson(res, 422, { error: error.message, problems: error.problems });
+        return;
+      }
+      if (error instanceof Error && /^(Only issue URLs|Paste the GitHub|That is not a URL)/.test(error.message)) {
+        throw new HttpError(400, error.message);
+      }
+      throw error;
+    }
+  }
+
+  const statusMatch = url.pathname.match(/^\/api\/issues\/([^/]+)\/status$/);
+  if (req.method === "POST" && statusMatch) {
+    const body = await readJson(req);
+    sendJson(res, 200, await store.setIssueReportStatus(decodeURIComponent(statusMatch[1]), requiredReportStatus(body.status)));
+    return;
+  }
+
+  const itemMatch = url.pathname.match(/^\/api\/issues\/([^/]+)$/);
+  if (req.method === "GET" && itemMatch) {
+    sendJson(res, 200, await store.getIssueReport(decodeURIComponent(itemMatch[1])));
+    return;
+  }
+
+  throw new HttpError(404, "Unknown console API route.");
+}
+
+function optionalReportStatus(value: unknown): IssueReportStatus | undefined {
+  if (value === null || value === undefined || value === "") return undefined;
+  return requiredReportStatus(value);
+}
+
+function requiredReportStatus(value: unknown): IssueReportStatus {
+  if (typeof value !== "string" || !ISSUE_REPORT_STATUSES.includes(value as IssueReportStatus)) {
+    throw new HttpError(400, `status must be one of: ${ISSUE_REPORT_STATUSES.join(", ")}.`);
+  }
+  return value as IssueReportStatus;
 }
 
 async function buildState(store: SecretStore, update: UpdateCheckResult | null, agentOptions: AgentIntegrationOptions) {
@@ -1662,7 +1751,7 @@ function sendError(res: ServerResponse, error: unknown): void {
 }
 
 function statusForErrorMessage(message: string): number {
-  if (/unknown (secret handle|request|approval policy)/i.test(message)) {
+  if (/unknown (secret handle|request|approval policy|issue)/i.test(message)) {
     return 404;
   }
 

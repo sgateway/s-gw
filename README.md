@@ -207,6 +207,56 @@ s-gw run codex -- --ask-for-approval never
 
 MCP registration does not intercept every prompt, file read, shell, or environment variable. See [agent integration](docs/integrations.md) and the [agent profile matrix](docs/agents.md) for the supported paths and current limitations.
 
+## s-gw Issues
+
+When an agent runs into a credential problem it cannot solve (a bug, a missing capability, a confusing or blocking behaviour), it files an s-gw issue with the `sgw_report_issue` MCP tool instead of working around s-gw. The skill and MCP instructions tell agents:
+
+> If you hit a problem or a missing capability with credentials or s-gw, file an s-gw issue with sgw_report_issue as a fix or feature request. Describe the issue and the steps to reproduce in plain words. Never include secret values, code, file contents, personal data, hostnames or paths. Do not work around s-gw to get past the problem.
+
+Issues are stored in the local s-gw store. Each one holds a kind (`fix` or `feature`), a title, what happened or what is missing, steps to reproduce, expected and actual results, and optionally what was tried. s-gw adds only its version, the OS family, the agent name and the time.
+
+s-gw enforces privacy rules itself, as a best-effort guard; the person who reviews the exact text before it leaves the machine is the final check. Text is normalized (Unicode NFKC, invisible and bidi characters removed) before any check. s-gw refuses an issue, and says what to remove so the agent can rewrite it, when a field contains any of these (all fields read together get the checks that do not depend on letter case, so a secret split across fields is still caught):
+
+- anything the secret scanner recognizes
+- private key material
+- encoded or opaque strings: base64-alphabet runs of 16 or more characters that contain a digit, `+`, `/`, `=` or mixed case (a word with only its first letter capitalized counts as one case), single-case letter runs of 32 or more, hex runs of 16 or more, tokens of 20 or more mixed letters and digits, and key-like groups of 4 or more short segments joined by `-` or `_`
+- code blocks, any line that looks like code (plain `s-gw ...` commands in steps are fine), or stack traces
+
+It replaces these with placeholders:
+
+- email addresses, `user@host` accounts and mentions
+- values of credentials stored in s-gw, as `<credential>`: any piece of a word from 6 to 256 characters, or a whole word of 3 to 5 characters, that matches a stored value (a value split across fields is refused instead)
+- absolute paths (Unix, Windows drive and UNC, whatever character follows the slash) and the local username
+- IP addresses
+- hostnames with any TLD, including anything after them
+- URLs (only the scheme is kept) and protocol-relative links
+- scoped packages other than `@s-gw/`
+- handle IDs
+
+File names with common source or config extensions stay readable (a file name that could also be a host, such as `printer.js`, is kept as a file name). `s-gw.com` and `github.com/sgateway/s-gw` stay readable as hosts only, written lowercase and on https: any path, query or fragment after them becomes `/<path>`, except exact `https://github.com/sgateway/s-gw/issues/N` links. Field lengths are capped, and the exact saved text is returned. A repeat of an open issue with the same content from the same agent within a day raises its repeat count; a different report with the same title is kept as its own issue. Each agent can file 20 new issues a day. When the list is full (500), new issues are refused, never by dropping open ones, and the console shows how many were refused. The rules are pinned by `tests/fixtures/issue-guard-corpus.json`, shared with the s-gw.com intake. Its expected results are generated from the real sanitizer (`npx tsx tests/issue-guard-corpus-build.ts --write`), and a test fails when the file is out of date.
+
+### Submitting an issue
+
+Submitting is the user's step. In the console, open **Issues** and choose **Submit** on a row or in the detail panel.
+
+1. s-gw shows the exact title and body that will leave the machine, with a reminder that GitHub issues are public.
+2. It runs the privacy guard again on that text, including the stored-credential check. An issue filed while s-gw was locked is marked "not yet checked" and cannot be submitted until s-gw is unlocked.
+3. **Open on GitHub** opens a prefilled new-issue page on `github.com/sgateway/s-gw` in your browser and marks the issue **opened**. You review it there and post it under your own account.
+4. Confirm it with **Yes, I submitted it**, or paste the created issue URL, which s-gw checks only for format and shows as unverified. The issue moves to **submitted**.
+
+s-gw holds no GitHub token, makes no network call, and the destination is fixed in code. Each user field goes into its own fenced block under a heading written by s-gw, so GitHub shows it literally: no headings, emphasis, lists, links, images, HTML, mentions or issue references. The exported Markdown uses the same layout, and the issue title is sent as plain text. A body too long for a GitHub link is trimmed with a note, and **Copy body** gives you the full text. The body ends with "Filed from s-gw VERSION on OS"; the agent name and machine details are not included.
+
+The MCP tool only files issues; it has no submit, link or status action. The CLI commands that open, link or mark an issue submitted ask for the issue id at an interactive terminal and refuse non-interactive runs. That protects against accidental use from scripts and pipes; it is not a boundary against an agent, which can drive a pseudo-terminal or the console API as the same user:
+
+```bash
+s-gw issues list --status open
+s-gw issues show ISSUE_ID
+s-gw issues export ISSUE_ID          # Markdown to review by hand
+s-gw issues status ISSUE_ID done     # open, opened, submitted, done or dismissed
+s-gw issues submit ISSUE_ID          # typed confirmation: opens the prefilled GitHub draft
+s-gw issues link ISSUE_ID https://github.com/sgateway/s-gw/issues/123   # typed confirmation
+```
+
 ## Example Request Flow
 
 1. An agent sees `s-gw:credential:prod-readonly` and asks to run `aws sts get-caller-identity`.

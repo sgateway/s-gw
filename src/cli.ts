@@ -13,6 +13,7 @@ import {
 import { getAgentCodeGuardPlan, listAgentProfiles, renderAgentMcpSnippet, resolveAgentProfile } from "./agents.js";
 import { BROWSER_ENROLLMENT_HELP, handleBrowserEnrollmentCommand } from "./browser-enrollment-cli.js";
 import { unknownCommandMessage } from "./command-suggest.js";
+import { ISSUES_HELP, handleIssuesCommand } from "./issues-cli.js";
 import { startConsoleServer } from "./console-server.js";
 import { executeApprovedRequest, executeReusablePermit } from "./executor.js";
 import {
@@ -256,6 +257,11 @@ async function main(): Promise<void> {
       parseDurationMs,
       waitForever
     });
+    return;
+  }
+
+  if (first === "issues" || first === "issue") {
+    await handleIssuesCommand(store, parsed.command.slice(1), parsed.flags, { printJson, getFlag });
     return;
   }
 
@@ -2554,6 +2560,7 @@ Commands:
   s-gw onepassword import [--vault Dev] [--item TITLE_OR_ID] [--dry-run] [--include-companions] [--allow-command CMD]
   s-gw onepassword capture --text-stdin [--vault Dev] [--name NAME] [--inject-env ENV] [--allow-command CMD]
 ${BROWSER_ENROLLMENT_HELP.trimEnd()}
+${ISSUES_HELP.trimEnd()}
   s-gw aws plan|request|run [--wrapper CMD] [--timeout-ms 0] [--raw] -- AWS_ARGS...
   s-gw ssh request HANDLE --target user@host [--port 22] [--arg VALUE]
   s-gw ssh run HANDLE --target user@host [--port 22] [--] [remote command...]

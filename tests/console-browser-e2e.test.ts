@@ -3710,6 +3710,94 @@ describeBrowser("React local console (real headless Chrome)", () => {
     );
   }, 45_000);
 
+  it("shows the Issues tab, previews a GitHub submission, marks it opened and then submitted", async () => {
+    process.env.SGW_MASTER_PASSPHRASE = "browser react passphrase";
+    const store = new SecretStore(tmpHome);
+    const filed = await store.fileIssueReport({
+      kind: "fix",
+      title: "Approval sheet closes before the decision is saved",
+      whatHappened: "The sheet closed and the request stayed pending.",
+      stepsToReproduce: "1. Open a pending request. 2. Choose Allow once.",
+      expected: "The request is approved.",
+      actual: "The request is still pending."
+    }, { agentName: "Codex" });
+    await store.fileIssueReport({
+      kind: "feature",
+      title: "Filter activity by credential",
+      whatHappened: "There is no way to see the activity of one credential.",
+      stepsToReproduce: "1. Open Activity. 2. Look for a credential filter.",
+      expected: "A credential filter.",
+      actual: "Only text search."
+    }, { agentName: "Claude Code" });
+    running = await startConsoleServer({ port: 0 });
+
+    const launched = await launchChrome(new URL("overview", running.url).toString());
+    cdp = launched.cdp;
+    await waitFor(() => cdp!.eval<boolean>("[...document.querySelectorAll('.sgw-sidebar-nav-button')].some((el) => el.textContent.trim().startsWith('Issues'))"), "Issues tab in the sidebar");
+    await cdp.eval("[...document.querySelectorAll('.sgw-sidebar-nav-button')].find((el) => el.textContent.trim().startsWith('Issues')).click()");
+    await waitFor(() => cdp!.eval<boolean>("location.pathname === '/issues' && document.querySelector('h1')?.textContent === 'Issues'"), "Issues page");
+
+    const rowCount = () => cdp!.eval<number>("document.querySelectorAll('[data-issue-row]').length");
+    await waitFor(async () => (await rowCount()) === 2, "two open issue rows");
+
+    // keep the test offline: record what the page asks the browser to open
+    await cdp.eval("window.__opened = []; window.open = (...args) => { window.__opened.push(args); return null; }");
+
+    await clickElement(cdp, `[data-issue-submit-row="${filed.report.id}"]`);
+    await waitFor(() => cdp!.eval<boolean>("Boolean(document.querySelector('[data-issue-preview-body]'))"), "submission preview");
+    expect(await cdp.eval<string>("document.querySelector('[data-issue-preview-warning]').textContent")).toMatch(/GitHub issues are public/);
+    expect(await cdp.eval<string>("document.querySelector('[data-issue-preview-title]').textContent")).toBe("Fix: Approval sheet closes before the decision is saved");
+    const body = await cdp.eval<string>("document.querySelector('[data-issue-preview-body]').value");
+    expect(body).toContain("The sheet closed and the request stayed pending.");
+    expect(body).toMatch(/Filed from s-gw \S+ on \S+/);
+    expect(body).not.toContain("Codex");
+    expect((await store.getIssueReport(filed.report.id)).status).toBe("open");
+
+    await clickElement(cdp, "[data-issue-confirm-submit]");
+    await waitFor(async () => (await rowCount()) === 1, "opened issue leaves the open list");
+    const opened = await cdp.eval<string[][]>("window.__opened");
+    expect(opened).toHaveLength(1);
+    const target = new URL(opened[0][0]);
+    expect(target.origin + target.pathname).toBe("https://github.com/sgateway/s-gw/issues/new");
+    expect(target.searchParams.get("body")).toBe(body);
+    expect(opened[0][1]).toBe("_blank");
+    expect(opened[0][2]).toBe("noopener,noreferrer");
+    const stored = await store.getIssueReport(filed.report.id);
+    // opening the draft is not filing it
+    expect(stored.status).toBe("opened");
+    expect(stored.openedAt).toEqual(expect.any(String));
+    expect(stored.submittedAt).toBeUndefined();
+
+    await clickElement(cdp, '[data-issue-filter="opened"]');
+    await waitFor(() => cdp!.eval<boolean>(`Boolean(document.querySelector('[data-issue-detail="${filed.report.id}"] [data-issue-opened-note]'))`), "opened note");
+    await waitFor(() => cdp!.eval<boolean>(`Boolean(document.querySelector('[data-issue-detail="${filed.report.id}"] [data-issue-link-input]'))`), "issue link field");
+    await cdp.eval(`(() => {
+      const input = document.querySelector('[data-issue-link-input]');
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+      setter.call(input, 'https://github.com/sgateway/s-gw/issues/321');
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    })()`);
+    await clickElement(cdp, "[data-issue-link-save]");
+    await waitFor(() => cdp!.eval<boolean>("document.querySelector('[data-issue-link]')?.getAttribute('href') === 'https://github.com/sgateway/s-gw/issues/321'"), "linked GitHub issue");
+    expect(await cdp.eval<string>("document.querySelector('[data-issue-link]').getAttribute('rel')")).toBe("noopener noreferrer");
+    expect(await cdp.eval<string>("document.querySelector('[data-issue-link-unverified]').textContent")).toMatch(/not verified/);
+    const linked = await store.getIssueReport(filed.report.id);
+    expect(linked.status).toBe("submitted");
+    expect(linked.submittedAt).toEqual(expect.any(String));
+
+    await clickElement(cdp, '[data-issue-set-status="done"]');
+    await waitFor(async () => (await store.getIssueReport(filed.report.id)).status === "done", "status set to done");
+
+    await clickElement(cdp, '[data-issue-filter="all"]');
+    await waitFor(async () => (await rowCount()) === 2, "all issues");
+    await clickElement(cdp, '[data-issue-export="list"]');
+    await waitFor(() => cdp!.eval<boolean>("Boolean(document.querySelector('[data-issue-markdown]'))"), "markdown export");
+    const markdown = await cdp.eval<string>("document.querySelector('[data-issue-markdown]').value");
+    expect(markdown).toContain("## Fix request\n\n### Title\n\n```\nApproval sheet closes before the decision is saved\n```");
+    expect(markdown).toContain("## Feature request\n\n### Title\n\n```\nFilter activity by credential\n```");
+    expect(markdown).not.toContain(running.token);
+  }, 45_000);
+
   it("shows newest credentials first and supports credential search and sorting", async () => {
     process.env.SGW_MASTER_PASSPHRASE = "browser react passphrase";
     running = await startConsoleServer({ port: 0 });

@@ -18,6 +18,7 @@ import {
   ExternalLink,
   FileKey2,
   Gauge,
+  Inbox,
   GripHorizontal,
   Info,
   KeyRound,
@@ -53,6 +54,7 @@ import { ProviderIdentity } from "@/components/ProviderIdentity";
 import { EventFlowDiagram, describeEventFlow, isAgentActivityEvent } from "@/components/ActivityFlowRow";
 import { UsageFlowSankey } from "@/components/UsageFlowSankey";
 import { CredentialUsageView } from "@/components/CredentialUsageView";
+import { IssuesView } from "@/components/IssuesView";
 import { MultiSelectField, type MultiSelectOption } from "@/components/MultiSelectField";
 import { OnePasswordLink, SavedSummary, TemplateForm, TemplatePicker, type SavedCredential } from "@/components/AddCredentialSteps";
 import {
@@ -225,7 +227,7 @@ import { cn } from "@/lib/utils";
 
 const ResponsiveGridLayout = Responsive;
 
-type ViewId = "overview" | "approvals" | "credentials" | "credential-usage" | "usage-flow" | "policies" | "agents" | "activity" | "audit" | "settings";
+type ViewId = "overview" | "approvals" | "credentials" | "credential-usage" | "usage-flow" | "policies" | "agents" | "activity" | "audit" | "issues" | "settings";
 
 type NavItem = {
   id: ViewId;
@@ -245,11 +247,12 @@ const navItems: NavItem[] = [
   { id: "agents", label: "Agents", detail: "Integration profiles", icon: UsersRound },
   { id: "activity", label: "Activity", detail: "Agent operations", icon: Activity },
   { id: "audit", label: "Audit Log", detail: "Complete record", icon: ScrollText },
+  { id: "issues", label: "Issues", detail: "Fix and feature requests", icon: Inbox },
   { id: "settings", label: "Settings", detail: "App preferences", icon: Settings }
 ];
 
 const navGroups: Array<{ label: string; items: ViewId[] }> = [
-  { label: "Operate", items: ["overview", "approvals", "credentials", "credential-usage", "usage-flow", "activity", "audit"] },
+  { label: "Operate", items: ["overview", "approvals", "credentials", "credential-usage", "usage-flow", "activity", "audit", "issues"] },
   { label: "Configure", items: ["policies", "agents", "settings"] }
 ];
 
@@ -983,6 +986,12 @@ function ViewContent({
       return <ActivityView state={ctx.state} search={search} setSearch={setSearch} />;
     case "audit":
       return <AuditLogView state={ctx.state} search={search} setSearch={setSearch} />;
+    case "issues":
+      return (
+        <PageFrame title="Issues" description="Fix and feature requests filed by agents. Submit one to send it to the s-gw maintainers.">
+          <IssuesView search={search} />
+        </PageFrame>
+      );
     case "settings":
       return <SettingsView state={ctx.state} onDone={() => ctx.refresh()} />;
     default:

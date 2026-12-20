@@ -14,6 +14,7 @@ import { LongRuns } from "./mcp-long-run.js";
 import { runSandboxMcpBridge } from "./sandbox-broker.js";
 import { browserEnrollmentEnabled, BrowserEnrollmentError } from "./browser-enrollment.js";
 import { intentReply } from "./browser-enrollment-cli.js";
+import { ISSUE_REPORT_GUIDANCE, IssueReportRejected } from "./issue-report.js";
 
 if (process.env.SGW_SANDBOX_BROKER_PORT) {
   await runSandboxMcpBridge();
@@ -23,6 +24,8 @@ const operationsOnly = process.env.SGW_SANDBOX_OPERATIONS_ONLY === "1";
 const server = new McpServer({
   name: "s-gw",
   version: CURRENT_VERSION
+}, {
+  instructions: ISSUE_REPORT_GUIDANCE
 });
 
 function mcpAgentContext() {
@@ -292,6 +295,42 @@ server.registerTool(
     }
   },
   async ({ runId, waitMs }) => longRunReply(await longRuns.wait(runId, waitMs))
+);
+
+server.registerTool(
+  "sgw_report_issue",
+  {
+    title: "File an s-gw Issue",
+    description: `${ISSUE_REPORT_GUIDANCE} The issue is saved in the local s-gw store and nothing is sent anywhere. This tool cannot submit it; submitting to the s-gw maintainers is the user's step, from the s-gw console. Returns the exact sanitized text that was saved, or the reasons it was refused so you can rewrite it.`,
+    inputSchema: {
+      kind: z.enum(["fix", "feature"]).describe("fix for a bug or blocking behaviour, feature for a missing capability"),
+      title: z.string().min(1).max(4000).describe("One line summary"),
+      whatHappened: z.string().min(1).max(20000).describe("What happened, or what is missing, in plain words"),
+      stepsToReproduce: z.string().min(1).max(20000).describe("Numbered steps in plain words, no code or paths"),
+      expected: z.string().min(1).max(20000),
+      actual: z.string().min(1).max(20000),
+      tried: z.string().max(20000).optional().describe("What you already tried, in plain words")
+    }
+  },
+  async (input) => {
+    try {
+      const result = await store.fileIssueReport(input, mcpAgentContext());
+      return asText({
+        ok: true,
+        merged: result.merged,
+        replacedWithPlaceholders: result.replaced,
+        saved: result.report,
+        next: result.merged
+          ? "An open issue with the same title already exists, so its repeat count went up. Nothing was sent anywhere."
+          : "Saved locally. Nothing was sent anywhere. The user can review and submit it from the Issues tab in the s-gw console."
+      });
+    } catch (error) {
+      if (error instanceof IssueReportRejected) {
+        return asText({ ok: false, error: "report_rejected", problems: error.problems, refusals: error.issues, message: error.message });
+      }
+      throw error;
+    }
+  }
 );
 
 // Experimental and off by default: these tools only exist once an operator enabled the feature.
