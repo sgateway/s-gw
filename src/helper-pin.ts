@@ -8,7 +8,6 @@ import {
   mkdirSync,
   openSync,
   readSync,
-  readFileSync,
   renameSync,
   unlinkSync,
   writeSync
@@ -122,17 +121,36 @@ export function stagePinnedHelper(home: string, approvedPath: string, expected: 
   return target;
 }
 
+// Type, owner, mode and content all come from one descriptor, so the cached copy cannot be swapped between the check and the read.
+// O_NOFOLLOW refuses a symlink planted at the cache path; any failure means "not a usable copy" and the caller restages.
 function cachedCopyMatches(target: string, digest: string): boolean {
-  let stat;
+  let fd: number;
   try {
-    stat = lstatSync(target);
+    fd = openSync(target, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   } catch {
     return false;
   }
-  if (!stat.isFile() || !ownedByUs(stat) || (stat.mode & 0o022) !== 0 || (stat.mode & 0o100) === 0) {
+  try {
+    const stat = fstatSync(fd);
+    if (!stat.isFile() || !ownedByUs(stat) || (stat.mode & 0o022) !== 0 || (stat.mode & 0o100) === 0 || stat.size > MAX_PINNED_HELPER_BYTES) {
+      return false;
+    }
+    const hash = createHash("sha256");
+    const chunk = Buffer.alloc(64 * 1024);
+    let seen = 0;
+    for (;;) {
+      const count = readSync(fd, chunk, 0, chunk.length, null);
+      if (count === 0) break;
+      seen += count;
+      if (seen > stat.size) return false;
+      hash.update(chunk.subarray(0, count));
+    }
+    return seen === stat.size && hash.digest("hex") === digest;
+  } catch {
     return false;
+  } finally {
+    closeSync(fd);
   }
-  return createHash("sha256").update(readFileSync(target)).digest("hex") === digest;
 }
 
 const interpreterNames = /^(python[\d.]*|pypy[\d.]*|node(js)?|deno|bun|ruby|perl|php|lua[\d.]*|Rscript|bash|sh|zsh|dash|ksh|fish|pwsh|env)$/i;

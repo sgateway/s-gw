@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmodSync, lstatSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, closeSync, constants, fstatSync, openSync, readFileSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { chmod, mkdir, mkdtemp, open, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -24,6 +24,10 @@ const dirs: string[] = [];
 afterEach(async () => {
   for (const dir of dirs.splice(0)) await rm(dir, { recursive: true, force: true });
 });
+
+// These fixtures are POSIX shell scripts and interpreter shims. Windows runs only the platform-neutral tests below plus the
+// Windows-specific fail-closed and unpinned checks, because pinning is explicitly unsupported there.
+const posixIt = it.skipIf(process.platform === "win32");
 
 const sha = (text: string) => createHash("sha256").update(text).digest("hex");
 const script = (marker: string) => `#!/bin/sh\nprintf '%s:%s' ${marker} "$HELPER_VALUE"\n`;
@@ -65,7 +69,7 @@ async function workspace() {
 }
 
 describe("helper SHA-256 pin: staging", () => {
-  it("accepts a matching digest, rejects a changed file and runs the staged bytes after replacement", async () => {
+  posixIt("accepts a matching digest, rejects a changed file and runs the staged bytes after replacement", async () => {
     const { dir, helper } = await workspace();
     const home = path.join(dir, "stage-home");
     await mkdir(home, { mode: 0o700 });
@@ -73,8 +77,12 @@ describe("helper SHA-256 pin: staging", () => {
 
     const staged = stagePinnedHelper(home, helper, digest);
     expect(path.dirname(staged)).toBe(pinnedHelperDir(home));
-    expect(readFileSync(staged, "utf8")).toBe(script("v1"));
-    expect(lstatSync(staged).mode & 0o022).toBe(0);
+    // One descriptor for the mode check and the read, so nothing can be swapped in between.
+    const stagedFd = openSync(staged, "r");
+    try {
+      expect(fstatSync(stagedFd).mode & 0o022).toBe(0);
+      expect(readFileSync(stagedFd, "utf8")).toBe(script("v1"));
+    } finally { closeSync(stagedFd); }
 
     // The approved path is replaced after validation; the staged copy still holds the approved bytes.
     writeFileSync(helper, script("EVIL"));
@@ -89,7 +97,35 @@ describe("helper SHA-256 pin: staging", () => {
     expect(readFileSync(again, "utf8")).toBe(script("v1"));
   });
 
-  it("refuses symlinked, oversized and malformed inputs and fails closed on Windows", async () => {
+  posixIt("never trusts a cached copy that was replaced by a symlink, a pipe or a loosened file", async () => {
+    const { dir, helper } = await workspace();
+    const home = path.join(dir, "stage-home");
+    await mkdir(home, { mode: 0o700 });
+    const digest = sha(script("v1"));
+    const staged = stagePinnedHelper(home, helper, digest);
+    // Opening without following links succeeds only on a regular file; used to prove the result is not a link.
+    const assertRegular = (file: string) => { closeSync(openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW)); expect(readFileSync(file, "utf8")).toBe(script("v1")); };
+
+    // A symlink with the right bytes behind it is not the cached copy.
+    const decoy = path.join(dir, "decoy.sh");
+    writeFileSync(decoy, script("v1"), { mode: 0o700 });
+    unlinkSync(staged);
+    symlinkSync(decoy, staged);
+    assertRegular(stagePinnedHelper(home, helper, digest));
+
+    // A named pipe at the cache path neither hangs the check nor gets trusted.
+    unlinkSync(staged);
+    execFileSync("mkfifo", [staged]);
+    assertRegular(stagePinnedHelper(home, helper, digest));
+
+    // Right bytes but group-writable is rebuilt with a private mode.
+    chmodSync(staged, 0o770);
+    const rebuilt = stagePinnedHelper(home, helper, digest);
+    const fd = openSync(rebuilt, "r");
+    try { expect(fstatSync(fd).mode & 0o022).toBe(0); } finally { closeSync(fd); }
+  });
+
+  posixIt("refuses symlinked, oversized and malformed inputs and fails closed on Windows", async () => {
     const { dir, helper } = await workspace();
     const home = path.join(dir, "stage-home");
     await mkdir(home, { mode: 0o700 });
@@ -103,17 +139,34 @@ describe("helper SHA-256 pin: staging", () => {
     await handle.close();
     expect(() => stagePinnedHelper(home, big, "a".repeat(64))).toThrow(/at most/);
 
-    expect(() => normalizeSha256("abc")).toThrow(/64 hexadecimal/);
-    expect(normalizeSha256(`SHA256:${"AB".repeat(32)}`)).toBe("ab".repeat(32));
-    expect(() => assertPinnedHelperSupported("win32")).toThrow(/not supported on Windows/);
-
     await chmod(home, 0o755);
     expect(() => stagePinnedHelper(home, helper, sha(script("v1")))).not.toThrow(); // home itself may be wider; the pin dir is private
   });
 });
 
+describe("helper SHA-256 pin: platform-neutral rules", () => {
+  it("normalizes digests and fails closed for pinning on Windows", () => {
+    expect(() => normalizeSha256("abc")).toThrow(/64 hexadecimal/);
+    expect(normalizeSha256(`SHA256:${"AB".repeat(32)}`)).toBe("ab".repeat(32));
+    expect(() => assertPinnedHelperSupported("win32")).toThrow(/not supported on Windows/);
+    expect(() => assertPinnedHelperSupported("linux")).not.toThrow();
+    expect(() => assertPinnedHelperSupported("darwin")).not.toThrow();
+  });
+
+  // On Windows the pin stays refused and unpinned requests behave as before, using the real node.exe as a native executable.
+  it.runIf(process.platform === "win32")("refuses a pin and leaves an unpinned request unchanged on Windows", async () => {
+    const { cli, fails } = await workspace();
+    const node = process.execPath;
+    const handle = JSON.parse(cli(["secret", "add", "--name", "win node", "--type", "api-token", "--value-stdin", "--inject-env", "HELPER_VALUE", "--allow-command", node],
+      "win-synthetic-secret-value-123456")).handle as string;
+    const base = ["request", "env-command", handle, "--command", node, "--inject-env", "HELPER_VALUE", "--arg", "-v", "--reason", "synthetic"];
+    expect(JSON.parse(cli(base)).action.commandSha256).toBeUndefined();
+    expect(fails([...base, "--command-sha256", sha("x")])).not.toBe("");
+  });
+});
+
 describe("helper SHA-256 pin: CLI flows", () => {
-  it("keeps unpinned handles and requests exactly as before", async () => {
+  posixIt("keeps unpinned handles and requests exactly as before", async () => {
     const { cli, addHandle, request } = await workspace();
     const handle = addHandle([]);
     const req = request(handle);
@@ -122,7 +175,7 @@ describe("helper SHA-256 pin: CLI flows", () => {
     expect(JSON.parse(cli(["execute", req.id])).stdout).toContain("v1:");
   });
 
-  it("binds a handle pin through admission, execution and file changes", async () => {
+  posixIt("binds a handle pin through admission, execution and file changes", async () => {
     const { helper, cli, fails, addHandle, request } = await workspace();
     const digest = sha(script("v1"));
     const handle = addHandle(["--allow-command-sha256", `${helper}=${digest}`]);
@@ -142,7 +195,7 @@ describe("helper SHA-256 pin: CLI flows", () => {
     expect(fails(["request", "env-command", handle, "--command", helper, "--inject-env", "HELPER_VALUE"])).toContain("pinned SHA-256");
   });
 
-  it("does not let a stale grant or a request digest match modified bytes", async () => {
+  posixIt("does not let a stale grant or a request digest match modified bytes", async () => {
     const { helper, cli, fails, addHandle, request } = await workspace();
     const handle = addHandle([]);
     const digest = sha(script("v1"));
@@ -162,7 +215,7 @@ describe("helper SHA-256 pin: CLI flows", () => {
     expect(fresh.state).toBe("pending");
   });
 
-  it("matches digest policies only for the approved bytes and shows the digest on the card", async () => {
+  posixIt("matches digest policies only for the approved bytes and shows the digest on the card", async () => {
     const { helper, cli, addHandle, request } = await workspace();
     const handle = addHandle([]);
     const digest = sha(script("v1"));
@@ -190,7 +243,7 @@ describe("helper SHA-256 pin: CLI flows", () => {
 });
 
 describe("helper SHA-256 pin: bound handles, old approvals and unrelated policies", () => {
-  it("enforces a pin owned by an additional env handle and re-checks old approvals", async () => {
+  posixIt("enforces a pin owned by an additional env handle and re-checks old approvals", async () => {
     const { helper, cli, fails, addHandle, request } = await workspace();
     const plain = addHandle([]);
     const digest = sha(script("v1"));
@@ -214,7 +267,7 @@ describe("helper SHA-256 pin: bound handles, old approvals and unrelated policie
     expect(fails(["request", "env-command", plain, "--command", helper, "--inject-env", "HELPER_VALUE", "--with-env", `SECOND_VALUE=${second}`])).toContain("pinned SHA-256");
   });
 
-  it("applies a digest policy only to otherwise-applicable requests and falls back when hashing is impossible", async () => {
+  posixIt("applies a digest policy only to otherwise-applicable requests and falls back when hashing is impossible", async () => {
     const { dir, helper, cli, addHandle, request } = await workspace();
     const other = addHandle([]);
     // Policy digests for a different command must not force hashing of this one.
@@ -223,8 +276,8 @@ describe("helper SHA-256 pin: bound handles, old approvals and unrelated policie
     const big = path.join(dir, "big-helper");
     const handle = await open(big, "w", 0o755);
     await handle.truncate(MAX_PINNED_HELPER_BYTES + 1);
+    await handle.write("#!/bin/sh\n", 0);
     await handle.close();
-    writeFileSync(big, "#!/bin/sh\n", { flag: "r+" });
     const bigHandle = JSON.parse(cli([
       "secret", "add", "--name", "big", "--type", "api-token", "--value-stdin", "--inject-env", "HELPER_VALUE", "--allow-command", big
     ], "big-synthetic-secret-value-123456")).handle as string;
@@ -259,7 +312,7 @@ describe("helper SHA-256 pin: interpreter and script targets", () => {
     return { ...ws, interpreter, target, body, handle, req };
   }
 
-  it("refuses an interpreter-only pin, pins the script, and forces re-approval when the script changes", async () => {
+  posixIt("refuses an interpreter-only pin, pins the script, and forces re-approval when the script changes", async () => {
     const w = await interpreterWorkspace();
     const exeDigest = sha(readFileSync(w.interpreter, "utf8"));
     const scriptDigest = sha(w.body("job1"));
@@ -283,7 +336,7 @@ describe("helper SHA-256 pin: interpreter and script targets", () => {
     expect(fresh.action.argPins[0].sha256).not.toBe(scriptDigest);
   });
 
-  it("refuses to run when the script is replaced after approval and runs the staged script otherwise", async () => {
+  posixIt("refuses to run when the script is replaced after approval and runs the staged script otherwise", async () => {
     const w = await interpreterWorkspace();
     const scriptDigest = sha(w.body("job1"));
     const req = w.req(["--arg-sha256", `0=${scriptDigest}`]);
@@ -296,7 +349,7 @@ describe("helper SHA-256 pin: interpreter and script targets", () => {
     expect(JSON.parse(w.cli(["execute", again.id])).stdout).toContain("job1:");
   });
 
-  it("matches script digest policies exactly and shows target and digest on the card", async () => {
+  posixIt("matches script digest policies exactly and shows target and digest on the card", async () => {
     const w = await interpreterWorkspace();
     const scriptDigest = sha(w.body("job1"));
     w.cli(["approval", "policy", "add", "--name", "script rule", "--decision", "allow", "--handle", w.handle,
@@ -311,7 +364,7 @@ describe("helper SHA-256 pin: interpreter and script targets", () => {
     expect(summary.helperPinScope).toContain("script argument 0 pinned");
   });
 
-  it("binds the executed script by position in every pin mode and refuses decoys and unsupported forms", async () => {
+  posixIt("binds the executed script by position in every pin mode and refuses decoys and unsupported forms", async () => {
     const w = await interpreterWorkspace();
     const real = await realpath(w.interpreter);
     const exeDigest = sha(readFileSync(w.interpreter, "utf8"));
@@ -353,7 +406,7 @@ describe("helper SHA-256 pin: interpreter and script targets", () => {
     expect(plain.state).toBe("pending");
   });
 
-  it("matches digest policies at the script's own position", async () => {
+  posixIt("matches digest policies at the script's own position", async () => {
     const w = await interpreterWorkspace();
     const real = await realpath(w.interpreter);
     const decoy = path.join(w.dir, "decoy.sh");
@@ -373,7 +426,7 @@ describe("helper SHA-256 pin: interpreter and script targets", () => {
 });
 
 describe("helper SHA-256 pin: Rust core wiring and native models", () => {
-  it("hands the Rust core the staged command and script paths and keeps the approved digests", async () => {
+  posixIt("hands the Rust core the staged command and script paths and keeps the approved digests", async () => {
     const ws = await workspace();
     const target = path.join(ws.dir, "job.sh");
     await writeFile(target, "echo job\n");
@@ -449,7 +502,7 @@ describe("helper SHA-256 pin: digest policies never fall back", () => {
   const addPolicy = (cli: (args: string[]) => string, name: string, handle: string, real: string, digest?: string) =>
     cli(["approval", "policy", "add", "--name", name, "--decision", "allow", "--handle", handle, "--resolved-command", real, ...(digest ? ["--command-sha256", digest] : [])]);
 
-  it("asks again when the approved bytes change despite a broader allow rule and an older unpinned Always grant", async () => {
+  posixIt("asks again when the approved bytes change despite a broader allow rule and an older unpinned Always grant", async () => {
     const { helper, cli, addHandle, request } = await workspace();
     const handle = addHandle([]);
     const real = await realpath(helper);
@@ -466,13 +519,13 @@ describe("helper SHA-256 pin: digest policies never fall back", () => {
     expect(changed.approvalSource).toBeUndefined();
   });
 
-  it("asks again when the targeted file cannot be hashed despite a broader allow rule and an older unpinned Always grant", async () => {
+  posixIt("asks again when the targeted file cannot be hashed despite a broader allow rule and an older unpinned Always grant", async () => {
     const { dir, cli } = await workspace();
     const big = path.join(dir, "big-helper");
     const file = await open(big, "w", 0o755);
     await file.truncate(MAX_PINNED_HELPER_BYTES + 1);
+    await file.write("#!/bin/sh\n", 0);
     await file.close();
-    writeFileSync(big, "#!/bin/sh\n", { flag: "r+" });
     const handle = JSON.parse(cli(["secret", "add", "--name", "big", "--type", "api-token", "--value-stdin", "--inject-env", "HELPER_VALUE", "--allow-command", big],
       "big-synthetic-secret-value-123456")).handle as string;
     const ask = () => JSON.parse(cli(["request", "env-command", handle, "--command", big, "--inject-env", "HELPER_VALUE"]));
@@ -487,7 +540,7 @@ describe("helper SHA-256 pin: digest policies never fall back", () => {
     expect(again.action.commandSha256).toBeUndefined();
   });
 
-  it("revalidates earlier automatic approvals when a digest policy later covers the helper", async () => {
+  posixIt("revalidates earlier automatic approvals when a digest policy later covers the helper", async () => {
     const { helper, cli, fails, addHandle, request } = await workspace();
     const handle = addHandle([]);
     const real = await realpath(helper);
@@ -506,7 +559,7 @@ describe("helper SHA-256 pin: digest policies never fall back", () => {
     expect(viaPolicy.id).not.toBe(viaGrant.id);
   });
 
-  it("keeps unrelated commands and satisfied digest policies working", async () => {
+  posixIt("keeps unrelated commands and satisfied digest policies working", async () => {
     const { helper, cli, addHandle, request } = await workspace();
     const handle = addHandle([]);
     const real = await realpath(helper);
@@ -549,7 +602,7 @@ describe("helper SHA-256 pin: script-only and combined digest policies never fal
     ["argument-only", (_exe: string, script: string) => ["--arg-digest", script]],
     ["combined command and script", (exe: string, script: string) => ["--command-sha256", exe, "--arg-digest", script]]
   ] as const) {
-    it(`asks again for ${label} rules when the script pin is missing or changed, despite broad allow and unpinned Always approvals`, async () => {
+    posixIt(`asks again for ${label} rules when the script pin is missing or changed, despite broad allow and unpinned Always approvals`, async () => {
       const w = await scriptWorkspace(flagsFor);
       w.addRule("broad", []);
       expect(JSON.parse(w.cli(w.ask())).state).toBe("approved");
@@ -573,7 +626,7 @@ describe("helper SHA-256 pin: script-only and combined digest policies never fal
       expect(changed.approvalSource).toBeUndefined();
     }, 120_000);
 
-    it(`revalidates earlier approvals for ${label} rules at request and reusable permit execution`, async () => {
+    posixIt(`revalidates earlier approvals for ${label} rules at request and reusable permit execution`, async () => {
       const w = await scriptWorkspace(flagsFor);
       w.addRule("broad", []);
       const viaBroad = JSON.parse(w.cli(w.ask()));
