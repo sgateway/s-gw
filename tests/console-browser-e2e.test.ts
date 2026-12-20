@@ -3128,6 +3128,68 @@ describeBrowser("React local console (real headless Chrome)", () => {
     expect(await cdp.eval<string>("location.pathname")).toBe("/usage-flow");
   }, 45_000);
 
+  it("shows agents on the Overview card by most recent activity", async () => {
+    process.env.SGW_MASTER_PASSPHRASE = "browser react passphrase";
+    running = await startConsoleServer({ port: 0, agentHomeDir: tmpHome, agentPathEnv: tmpHome });
+
+    const created = await api<{ handle: string }>("api/secrets", {
+      name: "react-agent-activity",
+      type: "api-token",
+      value: "react-agent-activity-secret-value-1234567890",
+      injectEnv: "SGW_REACT_AGENT_ACTIVITY_TOKEN",
+      allowedCommands: [process.execPath]
+    });
+    // Codex has the most requests, but Claude asked last, so it sorts first.
+    const agents = ["Codex", "Codex", "Codex", "Cursor", "Claude", "claude-code"];
+    for (const [index, agentName] of agents.entries()) {
+      await api("api/requests", {
+        handle: created.handle,
+        command: process.execPath,
+        args: ["-e", String(index)],
+        injectEnv: "SGW_REACT_AGENT_ACTIVITY_TOKEN",
+        agentName
+      });
+      // keep created times distinct so the order does not depend on a same-millisecond tie
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+
+    cdp = (await launchChrome(new URL("overview", running.url).toString())).cdp;
+    await waitFor(
+      () => cdp!.eval<boolean>("document.querySelectorAll('[data-agent-activity-row]').length === 3"),
+      "agent activity rows"
+    );
+
+    const read = () => cdp!.eval<{ range: string | null; rows: string[]; summary: string; trends: string[]; chips: string[] }>(`(() => ({
+      range: document.querySelector('[data-agent-activity]')?.getAttribute('data-range') ?? null,
+      rows: [...document.querySelectorAll('[data-agent-activity-row]')].map((row) => row.getAttribute('data-agent-activity-row')),
+      summary: document.querySelector('[data-agent-activity-summary]')?.textContent ?? '',
+      trends: [...document.querySelectorAll('[data-agent-activity-row] [data-trend]')].map((node) => node.getAttribute('data-trend')),
+      chips: [...document.querySelectorAll('[data-agent-activity-row] .sgw-agent-activity-chip')].map((node) => node.textContent)
+    }))()`);
+
+    const initial = await read();
+    expect(initial.range).toBe("14d");
+    expect(initial.rows).toEqual(["profile:claudecode", "profile:cursor", "profile:codex"]);
+    expect(initial.summary).toContain("3 agents active");
+    expect(initial.summary).toContain("6 requests in 14 days");
+    expect(initial.trends).toEqual(["new", "new", "new"]);
+    expect(initial.chips).toEqual(["Active", "Active", "Active"]);
+
+    await cdp.eval("document.querySelector('[data-range-option=\"24h\"]').click()");
+    await waitFor(() => cdp!.eval<boolean>("document.querySelector('[data-agent-activity]')?.getAttribute('data-range') === '24h'"), "24h range");
+    expect((await read()).summary).toContain("6 requests in 24 hours");
+    expect(await cdp.eval<string | null>("localStorage.getItem('sgw.dashboard.agents.range')")).toBe("24h");
+
+    const overflow = await cdp.eval<boolean>(`(() => {
+      const panel = document.querySelector('[data-agent-activity]');
+      return [...panel.querySelectorAll('[data-agent-activity-row]')].some((row) => row.scrollWidth > row.clientWidth + 1);
+    })()`);
+    expect(overflow).toBe(false);
+
+    await cdp.eval("document.querySelector('.sgw-agent-activity-link').click()");
+    await waitFor(() => cdp!.eval<boolean>("location.pathname === '/agents'"), "agents page link");
+  }, 45_000);
+
   it("fits recent activity rows to the available panel height", async () => {
     process.env.SGW_MASTER_PASSPHRASE = "browser react passphrase";
     running = await startConsoleServer({ port: 0 });
