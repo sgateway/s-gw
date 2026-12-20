@@ -904,14 +904,11 @@ function ConsoleSidebar({
           </div>
           <div className="mt-3 flex items-center gap-3 text-sidebar-foreground/70 group-data-[collapsible=icon]:hidden">
             <SgwLogo className="sgw-sidebar-footer-brand min-w-0 shrink-0" />
-            <div className="min-w-0">
+            <div className="min-w-0 flex-1">
               <div className="text-[0.66rem] uppercase tracking-normal">Version</div>
-              <div className="truncate font-medium text-sidebar-foreground">v{state?.version || "0.1.0"}</div>
+              <div className="font-medium text-sidebar-foreground [overflow-wrap:anywhere]" data-sidebar-version>{sidebarVersionLabel(state)}</div>
             </div>
-            <div className="ml-auto text-right">
-              <div className="text-[0.66rem] uppercase tracking-normal">Queue</div>
-              <div className="font-medium text-sidebar-foreground" data-sidebar-approval-count>{approvalQueueSummary(state, stale)}</div>
-            </div>
+            <SidebarQueueStatus state={state} stale={stale} />
           </div>
         </div>
       </SidebarFooter>
@@ -1370,6 +1367,43 @@ function recentEventKind(eventType: string): string {
   const parts = eventType.split(".").filter(Boolean);
   if (parts[0] === "approval" && parts[1] === "grant") return "Grant";
   return titleCase(parts[0] || "event");
+}
+
+function sidebarVersionLabel(state: ConsoleState | null) {
+  // A placeholder word, not "v...", so a missing version never looks like clipped text
+  if (!state) return "Loading";
+  const raw = state.version?.trim();
+  if (!raw) return "Unknown";
+  return raw.startsWith("v") ? raw : `v${raw}`;
+}
+
+// The footer only has room for short counts; the full sentence stays in the title and the other queue surfaces.
+// An empty, fresh queue returns no lines so the version keeps the whole row.
+function sidebarQueueLines(state: ConsoleState | null, stale: boolean): string[] {
+  if (!state) return ["Unavailable"];
+  const count = state.pendingRequests.length;
+  const lines: string[] = [];
+  if (count) lines.push(`${count} pending`);
+  if (stale) {
+    lines.push("Cached");
+    return lines;
+  }
+  const demos = isLiveConsole() ? state.requests.filter((request) => request.demo && request.state === "pending").length : 0;
+  if (demos) lines.push(`${demos} demo`);
+  return lines;
+}
+
+function SidebarQueueStatus({ state, stale }: { state: ConsoleState | null; stale: boolean }) {
+  const lines = sidebarQueueLines(state, stale);
+  if (!lines.length) return null;
+  return (
+    <div className="ml-auto shrink-0 text-right" title={approvalQueueSummary(state, stale)}>
+      <div className="text-[0.66rem] uppercase tracking-normal">Queue</div>
+      <div className="font-medium text-sidebar-foreground" data-sidebar-approval-count>
+        {lines.map((line) => <div key={line} className="whitespace-nowrap">{line}</div>)}
+      </div>
+    </div>
+  );
 }
 
 function approvalQueueSummary(state: ConsoleState | null, stale: boolean) {
