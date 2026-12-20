@@ -1,4 +1,4 @@
-import { execFileSync, type ExecFileSyncOptionsWithStringEncoding } from "node:child_process";
+import { execFileSync, spawn, type ExecFileSyncOptionsWithStringEncoding } from "node:child_process";
 import { existsSync, realpathSync } from "node:fs";
 import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
@@ -544,6 +544,56 @@ describe("CLI unknown-command behavior (end to end)", () => {
     // The friendly message must replace, not include, the raw Node listen error.
     expect(stderr).not.toContain("EADDRINUSE");
   });
+
+  it("prints a reachable URL and warns when the console is bound to a hostname", async () => {
+    const home = await mkdtemp(path.join(os.tmpdir(), "sgw-cli-hostbind-"));
+    const child = spawn(process.execPath, [tsxCli, "src/cli.ts", "console", "--host", "console.example", "--port", "0", "--no-open"], {
+      cwd: repoRoot,
+      env: {
+        ...process.env,
+        NODE_OPTIONS: `--require ${path.join(repoRoot, "tests", "fixtures", "dns-loopback-alias.cjs")}`,
+        SGW_TEST_DNS_ALIAS: "console.example",
+        SGW_HOME: home,
+        SGW_RECOVERY_HOME: `${home}-recovery`,
+        SGW_DISABLE_KEYCHAIN: "1",
+        SGW_MASTER_PASSPHRASE: "throwaway-hostbind-test"
+      },
+      stdio: ["ignore", "pipe", "pipe"]
+    });
+
+    let stdout = "";
+    let stderr = "";
+    child.stdout.on("data", (chunk) => { stdout += String(chunk); });
+    child.stderr.on("data", (chunk) => { stderr += String(chunk); });
+
+    try {
+      const consoleUrl = await new Promise<string>((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error(`console did not start: ${stderr}`)), 60_000);
+        child.stdout.on("data", () => {
+          const match = /s-gw console running at (\S+)/.exec(stdout);
+          if (match) {
+            clearTimeout(timer);
+            resolve(match[1]);
+          }
+        });
+        child.on("exit", () => reject(new Error(`console exited: ${stderr}`)));
+      });
+
+      expect(consoleUrl).toMatch(/^http:\/\/127\.0\.0\.1:\d+\/$/);
+      expect(stderr).toContain("--host console.example is a hostname");
+      expect(stderr).toContain(consoleUrl);
+
+      const page = await fetch(consoleUrl);
+      expect(page.status).toBe(200);
+      const health = await fetch(`${consoleUrl}api/health`);
+      expect((await health.json()).ok).toBe(true);
+    } finally {
+      child.kill("SIGTERM");
+      await new Promise((resolve) => child.once("close", resolve));
+      await rm(home, { recursive: true, force: true });
+      await rm(`${home}-recovery`, { recursive: true, force: true });
+    }
+  }, 90_000);
 
   it("preserves hyphenated --arg values and secondary env bindings in env-command requests", async () => {
     const home = await mkdtemp(path.join(os.tmpdir(), "sgw-cli-args-"));

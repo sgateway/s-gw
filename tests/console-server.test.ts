@@ -179,6 +179,27 @@ describe("local console server", () => {
 
     const matching = await rawRequest(`http://localhost:${port}/`, { host: `localhost:${port}` });
     expect(matching.status).toBe(200);
+
+    const canonicalMatch = await rawRequest(`http://127.0.0.1:${port}/api/health`, { host });
+    expect(canonicalMatch.status).toBe(200);
+
+    // The URL parser reads "\\" as "/", so these would otherwise name another authority.
+    const ambiguous = [
+      `/\\rebind.example:${port}/`,
+      `\\/rebind.example:${port}/`,
+      `/\\/rebind.example:${port}/`,
+      `http://user@127.0.0.1:${port}/`,
+      `http://user:pass@127.0.0.1:${port}/`,
+      `https://127.0.0.1:${port}/`,
+      `ftp://127.0.0.1:${port}/`,
+      `file:///etc/hosts`,
+      `http:\\\\127.0.0.1:${port}/`
+    ];
+    for (const target of ambiguous) {
+      const refused = await rawRequest(target, { host });
+      expect([400, 421], target).toContain(refused.status);
+      expect(refused.body, target).not.toContain(running.token);
+    }
   });
 
   it("returns stable messages for malformed JSON and unexpected errors", async () => {
@@ -206,6 +227,37 @@ describe("local console server", () => {
       expect(quiet).toHaveBeenCalled();
     } finally {
       quiet.mockRestore();
+    }
+  });
+
+  it("hides the store lock path when a request times out on the lock", async () => {
+    running = await startConsoleServer({ port: 0 });
+    await fetchJson("api/state");
+    process.env.SGW_TEST_MODE = "1";
+    process.env.SGW_TEST_LOCK_TIMEOUT_MS = "150";
+
+    // A non-empty lock directory with no readable owner is never treated as abandoned.
+    expect(existsSync(path.join(tmpHome, "store.json"))).toBe(true);
+    const lockPath = path.join(tmpHome, "store.json.lock");
+    mkdirSync(lockPath);
+    writeFileSync(path.join(lockPath, "held-by-test"), "");
+
+    const logged = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const response = await fetch(consoleUrl("api/approval/policies"), {
+        method: "POST",
+        headers: authHeaders(),
+        body: JSON.stringify({ name: "lock-check", decision: "ask" })
+      });
+      const text = await response.text();
+      expect(response.status).toBe(500);
+      expect(text).not.toContain(tmpHome);
+      expect(text).not.toContain(".lock");
+      expect(JSON.parse(text).error).toMatch(/unexpected error/i);
+      expect(logged.mock.calls.some((call) => String(call[0]).includes("Timed out waiting for s-gw store lock"))).toBe(true);
+    } finally {
+      logged.mockRestore();
+      rmSync(lockPath, { recursive: true, force: true });
     }
   });
 

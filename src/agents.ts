@@ -1,3 +1,5 @@
+import { PublicError } from "./public-error.js";
+
 export type AgentMcpStatus = "supported" | "manual" | "planned" | "unsupported";
 export type AgentSnippetFormat = "toml" | "json" | "jsonc" | "yaml" | "text";
 export type AgentHookKind = "proxy" | "hook" | "plugin" | "policy" | "none";
@@ -713,7 +715,7 @@ export function resolveAgentProfile(input: string): AgentProfile {
   });
 
   if (!found) {
-    throw new Error(`Unknown agent '${input}'. Run 's-gw agent list' to see known profiles.`);
+    throw new PublicError(`Unknown agent '${input}'. Run 's-gw agent list' to see known profiles.`);
   }
 
   return found;
@@ -722,7 +724,7 @@ export function resolveAgentProfile(input: string): AgentProfile {
 export function renderAgentMcpSnippet(input: string, options: McpSnippetOptions = {}): string {
   const profile = resolveAgentProfile(input);
   if (!profile.mcp.supported) {
-    throw new Error(`${profile.displayName} does not have a supported s-gw MCP snippet yet.`);
+    throw new PublicError(`${profile.displayName} does not have a supported s-gw MCP snippet yet.`);
   }
 
   const server = buildServerEntry(options, profile.displayName);

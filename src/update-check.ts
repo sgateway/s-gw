@@ -2,6 +2,7 @@ import { chmod, mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { getSgwHome } from "./paths.js";
 import { CURRENT_VERSION } from "./version.js";
+import { PublicError } from "./public-error.js";
 
 export const UPDATE_REPOSITORY = "sgateway/s-gw";
 export const UPDATE_CHECK_INTERVAL_MS = 6 * 60 * 60 * 1000;
@@ -159,9 +160,9 @@ export class ReleaseChecker {
         },
         signal: AbortSignal.timeout(5_000)
       });
-      if (!response.ok) throw new Error(`GitHub release check returned HTTP ${response.status}.`);
+      if (!response.ok) throw new PublicError(`GitHub release check returned HTTP ${response.status}.`);
       const payload = await response.json();
-      if (!Array.isArray(payload)) throw new Error("GitHub release check returned an invalid response.");
+      if (!Array.isArray(payload)) throw new PublicError("GitHub release check returned an invalid response.");
       return newestRelease(payload as GitHubRelease[]);
     } catch (apiError) {
       if (!this.feedEndpoint) throw apiError;
@@ -173,7 +174,7 @@ export class ReleaseChecker {
           },
           signal: AbortSignal.timeout(5_000)
         });
-        if (!response.ok) throw new Error(`GitHub release feed returned HTTP ${response.status}.`);
+        if (!response.ok) throw new PublicError(`GitHub release feed returned HTTP ${response.status}.`);
         const release = releaseFromAtom(await response.text());
         if (!release) return null;
         const assets = await atomReleaseAssets(release, this.fetcher);

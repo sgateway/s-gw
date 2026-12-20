@@ -3,6 +3,7 @@ import path from "node:path";
 import type { RequestListener } from "node:http";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { startConsoleServer } from "../src/console-server.js";
+import { executeApprovedRequest } from "../src/executor.js";
 import { getSgwHome } from "../src/paths.js";
 import type { SecretStore } from "../src/store.js";
 
@@ -29,6 +30,8 @@ vi.mock("node:http", async (importOriginal) => ({
   }
 }));
 
+vi.mock("../src/executor.js", () => ({ executeApprovedRequest: vi.fn() }));
+
 const token = "synthetic-console-fixture-token";
 
 async function startFake(host: string, address: { address: string; port: number }) {
@@ -43,8 +46,13 @@ async function startFake(host: string, address: { address: string; port: number 
   });
 }
 
-function send(host: string, url = "/api/health"): Promise<{ status: number; body: string }> {
-  const req = Object.assign(Readable.from([]), { url, method: "GET", headers: { host } });
+function send(
+  host: string,
+  url = "/api/health",
+  method = "GET",
+  headers: Record<string, string> = {}
+): Promise<{ status: number; body: string }> {
+  const req = Object.assign(Readable.from([]), { url, method, headers: { host, ...headers } });
   return new Promise((resolve) => {
     let status = 0;
     const res = {
@@ -66,6 +74,8 @@ describe("console host guard on non-default binds", () => {
     try {
       expect(warn).toHaveBeenCalledTimes(1);
       expect(String(warn.mock.calls[0][0])).toContain("http://192.0.2.10:8718/");
+      // The returned URL is the one the guard answers, not the refused hostname.
+      expect(running.url).toBe("http://192.0.2.10:8718/");
 
       // A later DNS answer for the configured name must not open the console to that origin.
       expect((await send("console.example:8718", "/")).status).toBe(421);
@@ -105,6 +115,23 @@ describe("console host guard on non-default binds", () => {
       expect((await send("127.0.0.1:80")).status).toBe(200);
       expect((await send("localhost")).status).toBe(200);
       expect((await send("127.0.0.1:8718")).status).toBe(421);
+    } finally {
+      await running.close();
+    }
+  });
+
+  it("does not pass executor path details to the client", async () => {
+    const coreHint = "/opt/s-gw/dist/native/test-platform/s-gw-core";
+    vi.mocked(executeApprovedRequest).mockRejectedValueOnce(new Error(`Rust execution core is unavailable: ${coreHint}`));
+    const logged = vi.spyOn(console, "error").mockImplementation(() => {});
+    const running = await startFake("127.0.0.1", { address: "127.0.0.1", port: 8718 });
+    try {
+      const result = await send("127.0.0.1:8718", "/api/requests/req_synthetic/execute", "POST", { "x-sgw-console-token": token });
+      expect(result.status).toBe(500);
+      expect(result.body).not.toContain(coreHint);
+      expect(result.body).not.toContain("Rust execution core");
+      expect(JSON.parse(result.body).error).toMatch(/unexpected error/i);
+      expect(String(logged.mock.calls[0]?.[0])).toContain(coreHint);
     } finally {
       await running.close();
     }

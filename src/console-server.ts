@@ -28,6 +28,7 @@ import {
 import { getAgentCodeGuardPlan, listAgentProfiles, renderAgentMcpSnippet, resolveAgentProfile } from "./agents.js";
 import { assertMacRuntimeForManagedSurfaces, getPackageLayout, readinessForUnlock } from "./install.js";
 import { getSgwInstanceKey } from "./paths.js";
+import { PublicError } from "./public-error.js";
 import { SecretStore, previewScopedAllowPolicy, type AddApprovalPolicyRuleInput, type UpdateApprovalPolicyRuleInput } from "./store.js";
 import { buildApprovalSummary } from "./approval-summary.js";
 import { unlockStatus } from "./unlock.js";
@@ -194,7 +195,13 @@ export async function startConsoleServer(options: ConsoleServerOptions = {}): Pr
   if (hostGuard.warning) {
     console.warn(hostGuard.warning);
   }
-  const shownHost = host === "0.0.0.0" || host === "::" ? "127.0.0.1" : host;
+  // A hostname bind is refused by the guard, so hand out the address it actually bound.
+  let shownHost = host;
+  if (host === "0.0.0.0" || host === "::") {
+    shownHost = "127.0.0.1";
+  } else if (hostGuard.warning) {
+    shownHost = address.address;
+  }
   const url = `http://${bracketHost(shownHost)}:${address.port}/`;
 
   return {
@@ -375,7 +382,7 @@ async function handleApi(
 
   if (req.method === "POST" && url.pathname === "/api/secrets") {
     const body = await readJson(req);
-    const record = await addLocalSecret(store, {
+    const input = {
       name: stringValue(body.name, "name"),
       type: secretType(body.type),
       provider: optionalString(body.provider),
@@ -388,7 +395,14 @@ async function handleApi(
         maxOutputBytes: numberValue(body.maxOutputBytes, 16_384)
       },
       details: secretDetailsValue(body.details)
-    }, localBackendValue(body.backend));
+    };
+    const backend = localBackendValue(body.backend);
+    let record: Awaited<ReturnType<typeof addLocalSecret>>;
+    try {
+      record = await addLocalSecret(store, input, backend);
+    } catch (error) {
+      throw credentialProviderError(error);
+    }
 
     sendJson(res, 201, {
       handle: record.handle,
@@ -1234,9 +1248,15 @@ function headerText(req: IncomingMessage, name: string): string | undefined {
   return Array.isArray(value) ? value[0] : value;
 }
 
+// The target is later read with the WHATWG URL parser, which treats "\\" like "/" and drops
+// tabs and newlines. Refuse anything it could read as a different authority than Host.
 function targetAuthorityMatches(target: string, host: HostAuthority): boolean {
-  if (target.startsWith("/") && !target.startsWith("//")) {
-    return true;
+  if (/[\\\x00-\x20\x7f]/.test(target)) {
+    return false;
+  }
+
+  if (target.startsWith("/")) {
+    return !target.startsWith("//");
   }
 
   // OPTIONS * carries no authority to compare.
@@ -1246,12 +1266,16 @@ function targetAuthorityMatches(target: string, host: HostAuthority): boolean {
 
   let parsed: URL;
   try {
-    parsed = new URL(target, "http://target.invalid");
+    parsed = new URL(target);
   } catch {
     return false;
   }
 
-  return parsed.protocol === "http:" && sameAuthority(parseHostAuthority(parsed.host), host);
+  if (parsed.protocol !== "http:" || parsed.username || parsed.password) {
+    return false;
+  }
+
+  return sameAuthority(parseHostAuthority(parsed.host), host);
 }
 
 function originMatches(origin: string, host: HostAuthority): boolean {
@@ -1820,34 +1844,45 @@ function sendCsv(res: ServerResponse, csv: string): void {
 
 const UNEXPECTED_ERROR_MESSAGE = "The s-gw console hit an unexpected error. Details are in the console log.";
 
-// OS errors carry local paths and runtime errors are bugs; neither belongs in a response.
-function isUnexpectedError(error: unknown): boolean {
-  if (!(error instanceof Error)) {
-    return true;
-  }
+// The Add credential dialog shows the credential helper's own diagnostic (for example
+// "unlock the keyring"), so provider failures stay readable unless they name a local path.
+const LOCAL_PATH_PATTERN = /(?:^|[\s:'"(=])(?:~?\/[^\s/]+\/|[A-Za-z]:\\)/;
 
-  const errno = error as NodeJS.ErrnoException;
-  if (typeof errno.code === "string" && /^E[A-Z0-9_]+$/.test(errno.code)) {
-    return true;
+function credentialProviderError(error: unknown): unknown {
+  if (error instanceof PublicError || error instanceof HttpError || !(error instanceof Error)) {
+    return error;
   }
-  if (errno.syscall !== undefined || errno.path !== undefined) {
-    return true;
+  if ((error as NodeJS.ErrnoException).code || LOCAL_PATH_PATTERN.test(error.message)) {
+    return error;
   }
-
-  return error instanceof SyntaxError || error instanceof TypeError || error instanceof ReferenceError ||
-    error instanceof RangeError || error instanceof URIError;
+  return new PublicError(error.message);
 }
 
-function sendError(res: ServerResponse, error: unknown): void {
-  if (!(error instanceof HttpError) && isUnexpectedError(error)) {
-    console.error("s-gw console request failed:", error);
-    sendJson(res, 500, { error: UNEXPECTED_ERROR_MESSAGE });
+function logUnexpectedError(error: unknown): void {
+  if (!(error instanceof Error)) {
+    console.error("s-gw console request failed:", String(error));
     return;
   }
 
-  const message = error instanceof Error ? error.message : String(error);
-  const status = error instanceof HttpError ? error.status : statusForErrorMessage(message);
-  sendJson(res, status, { error: message });
+  const code = (error as NodeJS.ErrnoException).code;
+  console.error(`s-gw console request failed: ${error.name}${code ? ` (${code})` : ""}: ${error.message}`);
+}
+
+// Only errors written for clients (HttpError, PublicError) are echoed. Plain errors can
+// carry lock paths, helper paths or wrapped tool output, so they get a fixed message.
+function sendError(res: ServerResponse, error: unknown): void {
+  if (error instanceof HttpError) {
+    sendJson(res, error.status, { error: error.message });
+    return;
+  }
+
+  if (error instanceof PublicError) {
+    sendJson(res, error.status ?? statusForErrorMessage(error.message), { error: error.message });
+    return;
+  }
+
+  logUnexpectedError(error);
+  sendJson(res, 500, { error: UNEXPECTED_ERROR_MESSAGE });
 }
 
 function statusForErrorMessage(message: string): number {
