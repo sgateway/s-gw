@@ -3216,9 +3216,11 @@ describeBrowser("React local console (real headless Chrome)", () => {
     cdp = (await launchChrome(new URL("overview", running.url).toString())).cdp;
     for (const width of [360, 900, 1500]) {
       await cdp.send("Emulation.setDeviceMetricsOverride", { width, height: 1000, deviceScaleFactor: 1, mobile: false });
-      await cdp.eval("location.reload()");
+      // The page from the last width still shows 8 rows, so tag it and wait for a
+      // fresh document. Otherwise the row check can pass before the reload commits.
+      await cdp.eval("window.__sgwBeforeReload = true; location.reload()");
       await waitFor(
-        () => cdp!.eval<boolean>("document.querySelectorAll('[data-agent-activity-row]').length === 8"),
+        () => cdp!.eval<boolean>("!window.__sgwBeforeReload && document.querySelectorAll('[data-agent-activity-row]').length === 8"),
         `agent rows at ${width}px`
       );
       const panel = () => cdp!.eval<{ visible: number; hidden: number; inView: number; more: string | null }>(`(() => {
