@@ -22,6 +22,14 @@ export function isLiveConsole(): boolean {
   return window.SGW_CONSOLE_LIVE === true || Boolean(consoleToken());
 }
 
+// Carries the HTTP status so callers can tell a refused decision from a call that never landed.
+export class ApiError extends Error {
+  constructor(message: string, readonly status: number) {
+    super(message);
+    this.name = "ApiError";
+  }
+}
+
 export async function apiJson<T>(pathName: string, options: ApiOptions = {}): Promise<T> {
   const headers: Record<string, string> = {
     "X-SGW-Console-Token": consoleToken()
@@ -37,7 +45,7 @@ export async function apiJson<T>(pathName: string, options: ApiOptions = {}): Pr
   });
   const payload = await response.json().catch(() => ({}));
   if (!response.ok) {
-    throw new Error(payload.error || `HTTP ${response.status}`);
+    throw new ApiError(payload.error || `HTTP ${response.status}`, response.status);
   }
   return payload as T;
 }

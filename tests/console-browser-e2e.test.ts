@@ -1133,6 +1133,145 @@ describeBrowser("React local console (real headless Chrome)", () => {
     expect(launched.approvePostCount()).toBe(2);
   }, 45_000);
 
+  it("bulk approves once per selected request and reports approved, settled, failed and unknown outcomes", async () => {
+    process.env.SGW_MASTER_PASSPHRASE = "synthetic bulk queue passphrase";
+    running = await startConsoleServer({ port: 0, agentHomeDir: tmpHome, agentPathEnv: tmpHome });
+    const credential = await api<{ handle: string }>("api/secrets", {
+      name: "Synthetic bulk queue", type: "api-token", value: "synthetic-bulk-queue-value-1234567890",
+      injectEnv: "SGW_BULK_QUEUE_TOKEN", allowedCommands: [process.execPath]
+    });
+    const ids: string[] = [];
+    for (let index = 0; index < 5; index++) {
+      const created = await api<{ id: string; state: string }>("api/requests", {
+        handle: credential.handle, command: process.execPath, args: [`bulk-target-${index}`],
+        injectEnv: "SGW_BULK_QUEUE_TOKEN", agentName: "Codex", reason: `synthetic bulk queue ${index}`
+      });
+      expect(created.state).toBe("pending");
+      ids.push(created.id);
+    }
+    const stateOf = async (index: number) =>
+      (await api<{ requests: Array<{ id: string; state: string }> }>("api/state")).requests.find((item) => item.id === ids[index])?.state;
+
+    const launched = await launchChrome("about:blank", true);
+    cdp = launched.cdp;
+    const client = cdp;
+    const posts: Array<{ id: string; action: string; body: unknown }> = [];
+    client.on((message) => {
+      if (message.method !== "Network.requestWillBeSent") return;
+      const request = message.params?.request as { method: string; url: string; postData?: string };
+      const hit = /\/api\/requests\/([^/]+)\/([a-z-]+)$/.exec(new URL(request.url).pathname);
+      if (request.method === "POST" && hit) posts.push({ id: decodeURIComponent(hit[1]), action: hit[2], body: JSON.parse(request.postData || "null") });
+    });
+    // Row 1 is denied by another surface while its approve is in flight, row 2 gets a server
+    // error and row 3's connection drops before any response.
+    await client.send("Fetch.enable", { patterns: [{ urlPattern: "*/api/requests/*", requestStage: "Request" }] });
+    client.on((message) => {
+      if (message.method !== "Fetch.requestPaused") return;
+      const params = message.params as { requestId: string; request: { url: string } };
+      const url = params.request.url;
+      void (async () => {
+        if (url.includes(encodeURIComponent(ids[1]))) {
+          await api(`api/requests/${encodeURIComponent(ids[1])}/deny`, {});
+          await client.send("Fetch.continueRequest", { requestId: params.requestId });
+          return;
+        }
+        if (url.includes(encodeURIComponent(ids[2]))) {
+          await client.send("Fetch.fulfillRequest", {
+            requestId: params.requestId, responseCode: 500,
+            responseHeaders: [{ name: "Content-Type", value: "application/json" }],
+            body: Buffer.from(JSON.stringify({ error: "Synthetic store write failed." })).toString("base64")
+          });
+          return;
+        }
+        if (url.includes(encodeURIComponent(ids[3]))) {
+          await client.send("Fetch.failRequest", { requestId: params.requestId, errorReason: "ConnectionReset" });
+          return;
+        }
+        await client.send("Fetch.continueRequest", { requestId: params.requestId });
+      })();
+    });
+
+    const rowBox = (index: number) => `(() => {
+      const row = [...document.querySelectorAll('tbody tr')].find((tr) => tr.textContent.includes('bulk-target-${index}'));
+      return row ? row.querySelector('[data-bulk-select]') : null;
+    })()`;
+    const mouseClick = async (expr: string) => {
+      const point = await client.eval<{ x: number; y: number }>(`(() => {
+        const node = ${expr};
+        node.scrollIntoView({ block: "center", inline: "nearest" });
+        const r = node.getBoundingClientRect();
+        return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+      })()`);
+      await client.send("Input.dispatchMouseEvent", { type: "mousePressed", ...point, button: "left", clickCount: 1 });
+      await client.send("Input.dispatchMouseEvent", { type: "mouseReleased", ...point, button: "left", clickCount: 1 });
+    };
+
+    await client.send("Page.navigate", { url: new URL("approvals", running.url).toString() });
+    await waitFor(() => client.eval<boolean>("document.querySelectorAll('[data-row-approve]').length === 5"), "five pending rows");
+    // the default queue is unchanged until selection is turned on
+    expect(await client.eval<boolean>("!document.querySelector('[data-bulk-select], [data-bulk-toolbar]')")).toBe(true);
+    await mouseClick("document.querySelector('[data-bulk-mode]')");
+    await waitFor(() => client.eval<boolean>("document.querySelectorAll('[data-bulk-select]').length === 5"), "five selectable rows");
+    expect(await client.eval<boolean>("[...document.querySelectorAll('[data-bulk-select]')].every((box) => !box.checked)")).toBe(true);
+    expect(await client.eval<string>("document.querySelector('[data-bulk-count]').textContent")).toBe("No requests selected");
+    expect(await client.eval<boolean>("document.querySelector('[data-bulk-approve]').disabled && document.querySelector('[data-bulk-deny]').disabled")).toBe(true);
+
+    await mouseClick("document.querySelector('[data-bulk-select-all]')");
+    await waitFor(async () => (await client.eval<string>("document.querySelector('[data-bulk-count]').textContent")) === "5 of 5 pending selected", "select all visible");
+    await mouseClick(rowBox(4));
+    await waitFor(async () => (await client.eval<string>("document.querySelector('[data-bulk-count]').textContent")) === "4 of 5 pending selected", "row 4 unselected");
+    expect(await client.eval<boolean>("document.querySelector('[data-bulk-select-all]').indeterminate")).toBe(true);
+    // the checkbox cell must not open the review sheet
+    expect(await client.eval<boolean>("Boolean(document.querySelector('[role=dialog]'))")).toBe(false);
+    expect(await client.eval<string>("document.querySelector('[data-bulk-approve]').textContent")).toContain("Approve once (4)");
+    // Always allow and timed grants are not offered in bulk
+    expect(await client.eval<string>("document.querySelector('[data-bulk-toolbar]').textContent")).not.toMatch(/Always|minutes|hour|session/i);
+
+    await mouseClick("document.querySelector('[data-bulk-approve]')");
+    // the dialog zooms in, so wait for it to settle before aiming the click
+    const dialogSettled = "(() => { const d = document.querySelector('[role=alertdialog]'); return Boolean(d && document.querySelector('[data-bulk-confirm]') && d.getAnimations().length === 0); })()";
+    await waitFor(() => client.eval<boolean>(dialogSettled), "bulk confirm dialog");
+    expect(posts).toHaveLength(0);
+    await client.eval("document.querySelector('[data-bulk-confirm]').focus()");
+    await key(client, "Enter");
+    await waitFor(() => client.eval<boolean>("document.querySelectorAll('[data-bulk-outcome]').length === 4 && !document.querySelector('[data-bulk-approve] .animate-spin')"), "four bulk outcomes");
+
+    const outcomes = await client.eval<Array<{ id: string; kind: string; text: string }>>(`[...document.querySelectorAll('[data-bulk-outcome]')].map((li) => ({ id: li.dataset.bulkOutcomeId, kind: li.dataset.bulkOutcome, text: li.textContent }))`);
+    const outcomeOf = (index: number) => outcomes.find((item) => item.id === ids[index]);
+    expect([0, 1, 2, 3].map((index) => outcomeOf(index)?.kind)).toEqual(["approved", "settled", "failed", "unknown"]);
+    expect(outcomeOf(1)?.text).toContain("Already denied");
+    expect(outcomeOf(2)?.text).toContain("Synthetic store write failed.");
+    expect(await client.eval<string>("document.querySelector('[data-bulk-outcomes]').textContent")).toContain("1 approved, 1 already settled, 1 failed, 1 unknown");
+
+    expect(await stateOf(0)).toBe("approved");
+    expect(await stateOf(1)).toBe("denied");
+    expect(await stateOf(2)).toBe("pending");
+    expect(await stateOf(3)).toBe("pending");
+    expect(await stateOf(4)).toBe("pending");
+    // one call per selected request, each the same one-time approve the row button sends
+    expect(posts.map((post) => post.id).sort()).toEqual(ids.slice(0, 4).sort());
+    for (const post of posts) {
+      expect(post.action).toBe("approve");
+      expect(post.body).toEqual({ mode: "per-transaction", agentScope: "same-agent" });
+    }
+    expect(await client.eval<string>("document.querySelector('[data-bulk-count]').textContent")).toBe("No requests selected");
+
+    // Nothing uncertain is retried, even across a refresh, and the row buttons still work.
+    await new Promise((resolve) => setTimeout(resolve, 5_500));
+    expect(posts).toHaveLength(4);
+    await waitFor(() => client.eval<boolean>("document.querySelectorAll('[data-row-approve]').length === 3"), "three rows still pending");
+
+    await mouseClick(rowBox(4));
+    await mouseClick("document.querySelector('[data-bulk-deny]')");
+
+    await waitFor(() => client.eval<boolean>(dialogSettled), "bulk deny confirm");
+    await client.eval("document.querySelector('[data-bulk-confirm]').focus()");
+    await key(client, "Enter");
+    await waitFor(async () => (await stateOf(4)) === "denied", "bulk deny denies the selected request");
+    await waitFor(() => client.eval<boolean>("document.querySelectorAll('[data-bulk-outcome=denied]').length === 1"), "denied outcome");
+    expect(posts.slice(4).map((post) => [post.id, post.action])).toEqual([[ids[4], "deny"]]);
+  }, 60_000);
+
   it.each(["pointer", "touch", "keyboard"])("reaches and submits both 320 by 640 approval decisions by %s", async (input) => {
     process.env.SGW_MASTER_PASSPHRASE = "synthetic phone approval passphrase";
     running = await startConsoleServer({ port: 0, agentHomeDir: tmpHome, agentPathEnv: tmpHome });
@@ -1190,6 +1329,9 @@ describeBrowser("React local console (real headless Chrome)", () => {
       await client.eval(`document.querySelector(${JSON.stringify(review)}).scrollIntoView({ block: 'center' })`);
       if (input === "keyboard") {
         await client.eval("document.querySelector('[data-approval-queue-search]').focus()");
+        // the bulk Select toggle sits between the search box and the first row
+        await key(client, "Tab");
+        expect(await client.eval<boolean>("document.activeElement.matches('[data-bulk-mode]')")).toBe(true);
         await key(client, "Tab");
         // each pending row also has direct Approve and Deny after its Review
         if (review === reviewAt(1)) for (let step = 0; step < 3; step++) await key(client, "Tab");
@@ -1873,6 +2015,8 @@ describeBrowser("React local console (real headless Chrome)", () => {
     await waitFor(async () => (await reviewNames()).length === 11, "clear approval filter");
     expect(await cdp.eval<boolean>(`document.activeElement === document.querySelector('${approvalSearch}')`)).toBe(true);
     await key(cdp, "Tab");
+    expect(await cdp.eval<boolean>("document.activeElement.matches('[data-bulk-mode]')")).toBe(true);
+    await key(cdp, "Tab");
     const review = reviewAt(0);
     expect(await cdp.eval<boolean>(`document.activeElement === document.querySelector('${review}')`)).toBe(true);
     await key(cdp, "Enter");
@@ -2139,6 +2283,8 @@ describeBrowser("React local console (real headless Chrome)", () => {
     expect(await cdp.eval<boolean>("document.activeElement.matches('summary[data-approval-metadata-toggle]')")).toBe(true);
     await key(cdp, "Tab");
     expect(await cdp.eval<boolean>("document.activeElement.matches('input[aria-label=\"Search approval requests\"]')")).toBe(true);
+    await key(cdp, "Tab");
+    expect(await cdp.eval<boolean>("document.activeElement.matches('[data-bulk-mode]')")).toBe(true);
     await key(cdp, "Tab");
     expect(await cdp.eval<boolean>(`document.activeElement === document.querySelector('${reviewAt(0)}')`)).toBe(true);
     const state = await api<{ requests: Array<{ id: string; state: string }> }>("api/state");
