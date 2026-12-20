@@ -219,7 +219,7 @@ async function handleRequest(
       throw new HttpError(403, "Missing or invalid local console token.");
     }
 
-    const actor = consoleRequestActor(req.socket.remoteAddress, headerValue(req.headers["user-agent"]), headerValue(req.headers["sec-fetch-site"]));
+    const actor = consoleRequestActor(req.socket?.remoteAddress, headerValue(req.headers["user-agent"]), headerValue(req.headers["sec-fetch-site"]));
     await runWithDecisionActor(actor, () => handleApi(req, res, url, store, updateChecker, agentOptions, instanceKey));
     return;
   }

@@ -3649,7 +3649,7 @@ describeBrowser("React local console (real headless Chrome)", () => {
     }))()`);
     expect(activityTable.firstHeader).toContain("Source");
     expect(activityTable.firstCellHasIcon).toBe(true);
-    expect(activityTable.sortButtons).toBe(8);
+    expect(activityTable.sortButtons).toBe(9);
 
     await setEventSearch(cdp, "Claude");
     await waitFor(
