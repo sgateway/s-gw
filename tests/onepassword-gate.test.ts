@@ -215,6 +215,83 @@ describe.skipIf(process.platform === "win32")("1Password behind a local op gate"
     expect(existsSync(path.join(sgwHome, "store.json"))).toBe(false);
   }, 30_000);
 
+  it("keeps an existing handle's policy when the vault is imported again", async () => {
+    const existing = await seedRetiredHandle();
+
+    const result = runCli(["onepassword", "import", "--vault", fakeVault]);
+    expect(result.status).toBe(0);
+    expectNoSecret(result.stdout + result.stderr);
+
+    const kept = await new SecretStore().getHandle(existing.handle);
+    expect(kept?.policy).toEqual(existing.policy);
+
+    const output = JSON.parse(result.stdout);
+    expect(output.importedCount).toBe(2);
+    expect(output.newCount).toBe(1);
+    expect(output.existingCount).toBe(1);
+    const byLabel = Object.fromEntries(output.imported.map((item: { fieldLabel: string }) => [item.fieldLabel, item]));
+    expect(byLabel.credential.status).toBe("existing");
+    expect(byLabel.credential.handle).toBe(existing.handle);
+    expect(byLabel.password.status).toBe("new");
+
+    // New handles still get today's defaults.
+    expect(byLabel.credential.suggestedEnv).toBe("API_TOKEN");
+    expect(byLabel.password.policy.injectEnv).toBeUndefined();
+    expect(byLabel.password.policy.allowedCommands).toEqual([]);
+    expect(byLabel.password.policy.maxOutputBytes).toBe(16_384);
+  }, 30_000);
+
+  it("changes only the policy fields given as flags on a re-import", async () => {
+    const existing = await seedRetiredHandle();
+
+    const result = runCli(["onepassword", "import", "--vault", fakeVault, "--item", "api", "--allow-command", "/usr/bin/env"]);
+    expect(result.status).toBe(0);
+
+    const kept = await new SecretStore().getHandle(existing.handle);
+    expect(kept?.policy.allowedCommands).toEqual(["/usr/bin/env"]);
+    expect(kept?.policy.injectEnv).toBe("RETIRED_SYNTHETIC_TOKEN");
+    expect(kept?.policy.allowedDestinations).toEqual(["api.example.test"]);
+    expect(kept?.policy.maxOutputBytes).toBe(4096);
+  }, 30_000);
+
+  it("imports a single item by title or id", async () => {
+    const byTitle = runCli(["onepassword", "import", "--vault", fakeVault, "--item", "GitHub"]);
+    expect(byTitle.status).toBe(0);
+    const titleOutput = JSON.parse(byTitle.stdout);
+    expect(titleOutput.importedCount).toBe(1);
+    expect(titleOutput.imported[0].itemTitle).toBe("GitHub");
+    expect(titleOutput.imported[0].status).toBe("new");
+
+    const byId = runCli(["onepassword", "import", "--vault", fakeVault, "--item", "api", "--include-companions"]);
+    expect(byId.status).toBe(0);
+    const idOutput = JSON.parse(byId.stdout);
+    expect(idOutput.imported.map((item: { fieldLabel: string }) => item.fieldLabel)).toEqual(["credential", "username"]);
+    expect(await new SecretStore().listHandles()).toHaveLength(3);
+
+    const missing = runCli(["onepassword", "import", "--vault", fakeVault, "--item", "nope"]);
+    expect(missing.status).not.toBe(0);
+    expect(missing.stderr).toContain("No 1Password item");
+    expect(await new SecretStore().listHandles()).toHaveLength(3);
+  }, 60_000);
+
+  it("marks dry-run candidates as new or existing without writing", async () => {
+    const existing = await seedRetiredHandle();
+    const before = await readFile(path.join(sgwHome, "store.json"), "utf8");
+
+    const result = runCli(["onepassword", "import", "--vault", fakeVault, "--dry-run", "--include-companions"]);
+    expect(result.status).toBe(0);
+    expectNoSecret(result.stdout + result.stderr);
+
+    const output = JSON.parse(result.stdout);
+    const api = output.candidates.find((candidate: { itemId: string }) => candidate.itemId === "api");
+    const github = output.candidates.find((candidate: { itemId: string }) => candidate.itemId === "github");
+    expect(api.status).toBe("existing");
+    expect(api.existingHandle).toBe(existing.handle);
+    expect(api.companionFields[0].status).toBe("new");
+    expect(github.status).toBe("new");
+    expect(await readFile(path.join(sgwHome, "store.json"), "utf8")).toBe(before);
+  }, 30_000);
+
   it("fails without printing secrets when only the gate is installed", async () => {
     await rm(path.join(binDir, "op.sgw-real"));
 
@@ -246,6 +323,26 @@ describe.skipIf(process.platform === "win32")("1Password behind a local op gate"
 
 function gatedPath(): string {
   return [binDir, path.dirname(process.execPath), "/usr/bin", "/bin"].join(path.delimiter);
+}
+
+// Looks like a hand-tuned handle on a real store: retired env name, a command
+// allowlist, a destination and a smaller output cap.
+async function seedRetiredHandle() {
+  const store = new SecretStore();
+  const record = await store.addOnePasswordReference({
+    name: "API credential",
+    type: "api-token",
+    reference: opRef("api", "credential"),
+    policy: {
+      injectEnv: "RETIRED_SYNTHETIC_TOKEN",
+      allowedCommands: ["/usr/bin/true"],
+      allowedDestinations: ["api.example.test"],
+      maxOutputBytes: 4096
+    }
+  });
+  const summary = await store.getHandle(record.handle);
+  if (!summary) throw new Error("seeded handle is missing");
+  return summary;
 }
 
 function expectNoSecret(text: string): void {
@@ -286,7 +383,7 @@ async function writeFakeRealOp(file: string): Promise<void> {
   const items = {
     api: {
       id: "api",
-      title: "API",
+      title: "API Token",
       category: "API_CREDENTIAL",
       fields: [
         { id: "username", label: "username", type: "STRING", purpose: "USERNAME", value: "synthetic-user", reference: opRef("api", "username") },
