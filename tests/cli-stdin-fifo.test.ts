@@ -1,5 +1,6 @@
-import { execFileSync, spawn } from "node:child_process";
-import { chmod, mkdtemp, open, readFile, rm, writeFile } from "node:fs/promises";
+import { execFileSync, spawn, type ChildProcess } from "node:child_process";
+import { constants as fsConstants } from "node:fs";
+import { chmod, mkdtemp, open, readFile, rm, writeFile, type FileHandle } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -71,53 +72,99 @@ interface FifoRun {
   stderr: string;
 }
 
-// Runs the real CLI entry with stdin redirected from a named FIFO. Chunks are written with a
-// pause between them; the whole run is bounded and the child's process group is always killed.
+// Opens both ends of the FIFO together so neither open can wait on the other. If one open fails the
+// sibling would block forever, so a throwaway O_RDWR|O_NONBLOCK open releases it before we rethrow.
+async function openFifoPair(fifo: string): Promise<[FileHandle, FileHandle]> {
+  const release = async () => {
+    try {
+      await (await open(fifo, fsConstants.O_RDWR | fsConstants.O_NONBLOCK)).close();
+    } catch {
+      // nothing left to release
+    }
+  };
+  const guarded = (mode: "r" | "w") => open(fifo, mode).catch(async (error) => {
+    await release();
+    throw error;
+  });
+  const settled = await Promise.allSettled([guarded("r"), guarded("w")]);
+  const handles = settled.flatMap((entry) => (entry.status === "fulfilled" ? [entry.value] : []));
+  const failed = settled.find((entry) => entry.status === "rejected");
+  if (failed) {
+    await Promise.all(handles.map((handle) => handle.close().catch(() => undefined)));
+    throw (failed as PromiseRejectedResult).reason;
+  }
+  return [handles[0], handles[1]];
+}
+
+// Runs the real CLI entry with stdin being a named FIFO. Chunks are written with a pause between
+// them. The run is bounded, and the timer, both FIFO ends and the child's process group are always
+// cleaned up, whether the child exits early, a write fails or the deadline fires.
 async function runWithFifoStdin(
-  cliArgs: string[],
+  argv: string[],
   env: NodeJS.ProcessEnv,
   chunks: string[],
-  pauseMs: number
+  pauseMs: number,
+  deadlineMs = waitMs
 ): Promise<FifoRun> {
   const dir = await makeTmp();
   const fifo = path.join(dir, "in.fifo");
   execFileSync("mkfifo", [fifo]);
 
-  // `exec ... < fifo` gives the CLI the FIFO as fd 0, like a user redirect.
-  const child = spawn("/bin/sh", ["-c", 'exec "$0" "$@" < "$SGW_FIFO"', process.execPath, tsxCli, "src/cli.ts", ...cliArgs], {
-    cwd: repoRoot,
-    env: { ...env, SGW_FIFO: fifo },
-    stdio: ["ignore", "pipe", "pipe"],
-    detached: true
-  });
+  // Same blocking read end a shell `< fifo` redirect would give the child as fd 0, with no shell involved.
+  const [reader, writer] = await openFifoPair(fifo);
+  let child: ChildProcess | undefined;
+  let timer: NodeJS.Timeout | undefined;
+  let timedOut = false;
   let stdout = "";
   let stderr = "";
-  child.stdout.on("data", (d) => { stdout += d; });
-  child.stderr.on("data", (d) => { stderr += d; });
-  const exited = new Promise<number | null>((resolve) => child.on("close", resolve));
-
-  let timedOut = false;
-  const timer = setTimeout(() => {
-    timedOut = true;
-    killGroup(child.pid);
-  }, waitMs);
-
-  const writer = await open(fifo, "w");
   try {
-    for (let i = 0; i < chunks.length; i++) {
-      if (i > 0) {
-        await new Promise((resolve) => setTimeout(resolve, pauseMs));
-      }
-      await writer.write(chunks[i]);
-    }
-  } finally {
-    await writer.close();
-  }
+    child = spawn(process.execPath, argv, {
+      cwd: repoRoot,
+      env,
+      stdio: [reader.fd, "pipe", "pipe"],
+      detached: true
+    });
+    await reader.close().catch(() => undefined);
+    child.stdout?.on("data", (d) => { stdout += d; });
+    child.stderr?.on("data", (d) => { stderr += d; });
+    const exited = new Promise<number | null>((resolve) => {
+      child!.on("close", resolve);
+      child!.on("error", () => resolve(null));
+    });
+    const pid = child.pid;
+    timer = setTimeout(() => {
+      timedOut = true;
+      killGroup(pid);
+    }, deadlineMs);
 
-  const code = await exited;
-  clearTimeout(timer);
-  killGroup(child.pid);
-  return { code, timedOut, stdout, stderr };
+    try {
+      for (let i = 0; i < chunks.length && !timedOut; i++) {
+        if (i > 0) {
+          await new Promise((resolve) => setTimeout(resolve, pauseMs));
+        }
+        await writer.write(chunks[i]);
+      }
+    } catch {
+      // EPIPE when the child already exited; its exit status is what the test asserts on.
+    } finally {
+      await writer.close().catch(() => undefined);
+    }
+
+    const code = await Promise.race([
+      exited,
+      new Promise<null>((resolve) => setTimeout(() => resolve(null), deadlineMs + 5_000))
+    ]);
+    return { code, timedOut, stdout, stderr };
+  } finally {
+    if (timer) clearTimeout(timer);
+    killGroup(child?.pid);
+    await reader.close().catch(() => undefined);
+    await writer.close().catch(() => undefined);
+  }
+}
+
+function cliArgv(args: string[]): string[] {
+  return [tsxCli, "src/cli.ts", ...args];
 }
 
 function killGroup(pid: number | undefined): void {
@@ -134,7 +181,7 @@ describe("--value-stdin reading", () => {
     const dir = await makeTmp();
     const secretValue = `fifo-${Date.now()}-synthetic-value-123456`;
     const run = await runWithFifoStdin(
-      ["secret", "add", "--name", "fifo secret", "--type", "api-token", "--value-stdin"],
+      cliArgv(["secret", "add", "--name", "fifo secret", "--type", "api-token", "--value-stdin"]),
       cliEnv(dir),
       [`${secretValue}\n`],
       0
@@ -158,7 +205,7 @@ describe("--value-stdin reading", () => {
 
     const secretValue = `Fifo-${Date.now()}-Synthetic/Value+123456`;
     const run = await runWithFifoStdin(
-      ["secret", "add-keychain", "--name", "fifo keychain", "--type", "api-token", "--value-stdin"],
+      cliArgv(["secret", "add-keychain", "--name", "fifo keychain", "--type", "api-token", "--value-stdin"]),
       env,
       [secretValue.slice(0, 10), secretValue.slice(10), "\r\n"],
       700
@@ -176,7 +223,7 @@ describe("--value-stdin reading", () => {
   it.skipIf(onWindows)("a FIFO that closes with no data still reports an empty secret", async () => {
     const dir = await makeTmp();
     const run = await runWithFifoStdin(
-      ["secret", "add", "--name", "empty fifo", "--type", "api-token", "--value-stdin"],
+      cliArgv(["secret", "add", "--name", "empty fifo", "--type", "api-token", "--value-stdin"]),
       cliEnv(dir),
       [],
       0
@@ -184,6 +231,19 @@ describe("--value-stdin reading", () => {
     expect(run.timedOut).toBe(false);
     expect(run.code).not.toBe(0);
     expect(run.stderr).toContain("Cannot add an empty secret");
+  }, 40_000);
+
+  it.skipIf(onWindows)("harness: a child that exits early while the writer is still writing does not hang", async () => {
+    const run = await runWithFifoStdin(["-e", "process.exit(3)"], process.env, ["x".repeat(512 * 1024), "y"], 50);
+    expect(run.timedOut).toBe(false);
+    expect(run.code).toBe(3);
+  }, 40_000);
+
+  it.skipIf(onWindows)("harness: the deadline kills a child that never reads or exits", async () => {
+    const started = Date.now();
+    const run = await runWithFifoStdin(["-e", "setInterval(() => {}, 1000)"], process.env, ["data"], 0, 1_500);
+    expect(run.timedOut).toBe(true);
+    expect(Date.now() - started).toBeLessThan(15_000);
   }, 40_000);
 
   it("still reads an ordinary piped stdin and strips one trailing CRLF", async () => {
