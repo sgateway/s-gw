@@ -9,8 +9,13 @@ Notable changes to s-gw are documented here. The project follows [Semantic Versi
 - The npm package now bundles Anthropic sandbox-runtime 0.0.50 resolved against Zod 4.6.7 instead of the nested Zod 3 copy affected by GHSA-mrhx-c7xc-m3w5. A packed-consumer check verifies the installed tree and its audit before publishing. The package tarball grows from about 5.1 MB to 7.6 MB.
 - Updated body-parser to 2.4.0, Hono to 4.13.19, @hono/node-server to 2.1.9, fast-uri to 3.1.9, ip-address to 10.7.6, qs to 6.17.1, Vitest to 4.1.12, and the desktop app's `url` crate to 2.5.9.
 
+### Added
+
+- `s-gw onepassword import --item <title or id>` imports one item instead of the whole vault, and dry runs mark each candidate `new` or `existing`.
+
 ### Fixed
 
+- Re-running `s-gw onepassword import` no longer resets existing 1Password handles. Before, a re-import cleared each matched handle's command allowlist, swapped its env name for the suggested one and reset its output limit. Existing handles now keep their policy unless `--inject-env`, `--allow-command` or `--max-output-bytes` is passed, and the output reports which handles were new and which already existed.
 - Documented the AppArmor settings the Anthropic sandbox needs on Ubuntu 24.04 and 26.04.
 - Approved 1Password reads and `s-gw onepassword import` work again on machines with a local op gate. When the resolved `op` has an executable `op.sgw-real` beside it, s-gw now uses that real CLI for approved executions and for import metadata listing instead of the agent-facing wrapper, which refused s-gw with "Direct 1Password CLI access is blocked by the s-gw op gate." Direct `op` calls and the unapproved `secret add-1password --verify` and `onepassword capture` paths still go through the gate.
 - Approving a request with "Always allow this request scope", or with a timed, until-logout or unlimited grant, now also approves the other pending requests that the new policy or grant covers, with an audit entry for each. Requests from other agents, other credentials, or actions the policy or grant does not match stay pending.
