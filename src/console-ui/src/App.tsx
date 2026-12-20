@@ -51,6 +51,7 @@ import { AgentIcon } from "@/components/AgentIcon";
 import { ProviderIdentity } from "@/components/ProviderIdentity";
 import { EventFlowDiagram, describeEventFlow, isAgentActivityEvent } from "@/components/ActivityFlowRow";
 import { UsageFlowSankey } from "@/components/UsageFlowSankey";
+import { CredentialUsageView } from "@/components/CredentialUsageView";
 import { MultiSelectField, type MultiSelectOption } from "@/components/MultiSelectField";
 import { useElementSize } from "@/hooks/use-element-size";
 import { useReducedMotion } from "@/hooks/use-reduced-motion";
@@ -197,7 +198,7 @@ import { cn } from "@/lib/utils";
 
 const ResponsiveGridLayout = Responsive;
 
-type ViewId = "overview" | "approvals" | "credentials" | "usage-flow" | "policies" | "agents" | "activity" | "audit" | "settings";
+type ViewId = "overview" | "approvals" | "credentials" | "credential-usage" | "usage-flow" | "policies" | "agents" | "activity" | "audit" | "settings";
 
 type NavItem = {
   id: ViewId;
@@ -211,6 +212,7 @@ const navItems: NavItem[] = [
   { id: "overview", label: "Overview", detail: "System posture", icon: LayoutDashboard },
   { id: "approvals", label: "Approvals", detail: "Requests waiting", icon: Bell },
   { id: "credentials", label: "Credentials", detail: "Local handles", icon: KeyRound },
+  { id: "credential-usage", label: "Credential Usage", detail: "Last use and stale handles", icon: Clock3 },
   { id: "usage-flow", label: "Usage Flow", detail: "Credential paths", icon: Network, dataNav: "flow" },
   { id: "policies", label: "Policies", detail: "Reusable rules", icon: ShieldCheck },
   { id: "agents", label: "Agents", detail: "Integration profiles", icon: UsersRound },
@@ -220,7 +222,7 @@ const navItems: NavItem[] = [
 ];
 
 const navGroups: Array<{ label: string; items: ViewId[] }> = [
-  { label: "Operate", items: ["overview", "approvals", "credentials", "usage-flow", "activity", "audit"] },
+  { label: "Operate", items: ["overview", "approvals", "credentials", "credential-usage", "usage-flow", "activity", "audit"] },
   { label: "Configure", items: ["policies", "agents", "settings"] }
 ];
 
@@ -945,6 +947,8 @@ function ViewContent({
       return <ApprovalsView state={ctx.state} setApproval={setApproval} search={search} setSearch={setSearch} metadataSearch={metadataSearch} setMetadataSearch={setMetadataSearch} stale={Boolean(ctx.error)} onDecided={() => ctx.refresh(true)} />;
     case "credentials":
       return <CredentialsView state={ctx.state} setCredential={setCredential} search={search} setSearch={setSearch} />;
+    case "credential-usage":
+      return <CredentialUsageView state={ctx.state} setCredential={setCredential} search={search} setSearch={setSearch} />;
     case "usage-flow":
       return <UsageFlowView state={ctx.state} />;
     case "policies":
