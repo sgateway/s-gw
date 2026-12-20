@@ -5,6 +5,7 @@ import { chmod, mkdir, mkdtemp, open, readFile, realpath, rm, writeFile } from "
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import { anthropicSandboxConfig } from "../src/anthropic-sandbox.js";
 import { buildApprovalSummary } from "../src/approval-summary.js";
 import {
   assertPinnedHelperSupported,
@@ -182,5 +183,201 @@ describe("helper SHA-256 pin: CLI flows", () => {
       scopedPolicy: () => ({ ok: true, agent: "x", conditions: { commandSha256s: [sha(script("v2"))], resolvedCommands: [helper], commands: [helper] } })
     })).decisions.alwaysAllow;
     expect(preview.rows.some((row) => row.label === "Helper SHA-256" || row.value.includes(sha(script("v2"))))).toBe(true);
+  });
+});
+
+describe("helper SHA-256 pin: bound handles, old approvals and unrelated policies", () => {
+  it("enforces a pin owned by an additional env handle and re-checks old approvals", async () => {
+    const { helper, cli, fails, addHandle, request } = await workspace();
+    const plain = addHandle([]);
+    const digest = sha(script("v1"));
+    const second = JSON.parse(cli([
+      "secret", "add", "--name", "second", "--type", "api-token", "--value-stdin", "--inject-env", "SECOND_VALUE",
+      "--allow-command", helper, "--allow-command-sha256", `${helper}=${digest}`
+    ], "second-synthetic-secret-value-123456")).handle as string;
+
+    const bound = request(plain, ["--with-env", `SECOND_VALUE=${second}`]);
+    expect(bound.action.commandSha256).toBe(digest);
+
+    // An approved, unpinned request must not run once a relevant pin appears afterwards.
+    const old = request(plain);
+    expect(old.action.commandSha256).toBeUndefined();
+    cli(["approve", old.id]);
+    cli(["secret", "allow-command", plain, "--command", helper, "--sha256", digest]);
+    expect(fails(["execute", old.id])).toContain("now pins");
+
+    // A changed file is refused for the bound owner pin, never silently re-pinned.
+    writeFileSync(helper, script("v2"));
+    expect(fails(["request", "env-command", plain, "--command", helper, "--inject-env", "HELPER_VALUE", "--with-env", `SECOND_VALUE=${second}`])).toContain("pinned SHA-256");
+  });
+
+  it("applies a digest policy only to otherwise-applicable requests and falls back when hashing is impossible", async () => {
+    const { dir, helper, cli, addHandle, request } = await workspace();
+    const other = addHandle([]);
+    // Policy digests for a different command must not force hashing of this one.
+    cli(["approval", "policy", "add", "--name", "unrelated", "--decision", "allow", "--handle", other,
+      "--resolved-command", "/usr/bin/true", "--command-sha256", "a".repeat(64)]);
+    const big = path.join(dir, "big-helper");
+    const handle = await open(big, "w", 0o755);
+    await handle.truncate(MAX_PINNED_HELPER_BYTES + 1);
+    await handle.close();
+    writeFileSync(big, "#!/bin/sh\n", { flag: "r+" });
+    const bigHandle = JSON.parse(cli([
+      "secret", "add", "--name", "big", "--type", "api-token", "--value-stdin", "--inject-env", "HELPER_VALUE", "--allow-command", big
+    ], "big-synthetic-secret-value-123456")).handle as string;
+    cli(["approval", "policy", "add", "--name", "applicable", "--decision", "allow", "--handle", bigHandle,
+      "--resolved-command", await realpath(big), "--command-sha256", "b".repeat(64)]);
+    const run = JSON.parse(cli(["request", "env-command", bigHandle, "--command", big, "--inject-env", "HELPER_VALUE"]));
+    expect(run.action.commandSha256).toBeUndefined();
+    expect(run.state).toBe("pending");
+    expect(request(other).action.commandSha256).toBeUndefined();
+    expect(helper.length).toBeGreaterThan(0);
+  });
+});
+
+describe("helper SHA-256 pin: interpreter and script targets", () => {
+  async function interpreterWorkspace() {
+    const ws = await workspace();
+    const bin = path.join(ws.dir, "bin");
+    await mkdir(bin);
+    const interpreter = path.join(bin, "python3");
+    await writeFile(interpreter, '#!/bin/sh\nexec /bin/sh "$@"\n', { mode: 0o755 });
+    const target = path.join(ws.dir, "job.sh");
+    const body = (m: string) => `printf '%s:%s' ${m} "$HELPER_VALUE"\n`;
+    await writeFile(target, body("job1"));
+    const handle = JSON.parse(ws.cli([
+      "secret", "add", "--name", "interp", "--type", "api-token", "--value-stdin", "--inject-env", "HELPER_VALUE",
+      "--allow-command", interpreter
+    ], "interp-synthetic-secret-value-123456")).handle as string;
+    const req = (extra: string[]) => JSON.parse(ws.cli([
+      "request", "env-command", handle, "--command", interpreter, "--inject-env", "HELPER_VALUE",
+      "--arg", target, "--reason", "synthetic", ...extra
+    ]));
+    return { ...ws, interpreter, target, body, handle, req };
+  }
+
+  it("refuses an interpreter-only pin, pins the script, and forces re-approval when the script changes", async () => {
+    const w = await interpreterWorkspace();
+    const exeDigest = sha(readFileSync(w.interpreter, "utf8"));
+    const scriptDigest = sha(w.body("job1"));
+
+    const refused = w.fails(["request", "env-command", w.handle, "--command", w.interpreter, "--inject-env", "HELPER_VALUE", "--arg", w.target, "--command-sha256", exeDigest]);
+    expect(refused).toContain("covers only the interpreter");
+
+    const pinned = w.req(["--command-sha256", exeDigest, "--arg-sha256", `0=${scriptDigest}`]);
+    expect(pinned.action.argPins[0]).toMatchObject({ index: 0, sha256: scriptDigest, path: await realpath(w.target) });
+    w.cli(["approve", pinned.id, "--mode", "always"]);
+    expect(JSON.parse(w.cli(["execute", pinned.id])).stdout).toContain("job1:");
+
+    // Same pinned request again: the grant applies while the script is unchanged.
+    expect(w.req(["--command-sha256", exeDigest, "--arg-sha256", `0=${scriptDigest}`]).state).toBe("approved");
+
+    // Editing the intended script: the old pin is refused and the new bytes need a fresh approval.
+    writeFileSync(w.target, w.body("job2"));
+    expect(w.fails(["request", "env-command", w.handle, "--command", w.interpreter, "--inject-env", "HELPER_VALUE", "--arg", w.target, "--command-sha256", exeDigest, "--arg-sha256", `0=${scriptDigest}`])).toContain("does not match its pinned SHA-256");
+    const fresh = w.req(["--command-sha256", exeDigest, "--arg-sha256", `0=${sha(w.body("job2"))}`]);
+    expect(fresh.state).toBe("pending");
+    expect(fresh.action.argPins[0].sha256).not.toBe(scriptDigest);
+  });
+
+  it("refuses to run when the script is replaced after approval and runs the staged script otherwise", async () => {
+    const w = await interpreterWorkspace();
+    const scriptDigest = sha(w.body("job1"));
+    const req = w.req(["--arg-sha256", `0=${scriptDigest}`]);
+    w.cli(["approve", req.id]);
+    writeFileSync(w.target, w.body("EVIL"));
+    expect(w.fails(["execute", req.id])).toContain("no longer matches its approved SHA-256");
+    writeFileSync(w.target, w.body("job1"));
+    const again = w.req(["--arg-sha256", `0=${scriptDigest}`]);
+    w.cli(["approve", again.id]);
+    expect(JSON.parse(w.cli(["execute", again.id])).stdout).toContain("job1:");
+  });
+
+  it("matches script digest policies exactly and shows target and digest on the card", async () => {
+    const w = await interpreterWorkspace();
+    const scriptDigest = sha(w.body("job1"));
+    w.cli(["approval", "policy", "add", "--name", "script rule", "--decision", "allow", "--handle", w.handle,
+      "--resolved-command", await realpath(w.interpreter), "--arg-digest", scriptDigest]);
+    expect(w.req(["--arg-sha256", `0=${scriptDigest}`]).state).toBe("approved");
+    expect(w.req([]).state).toBe("pending");
+    writeFileSync(w.target, w.body("job2"));
+    const changed = w.req(["--arg-sha256", `0=${sha(w.body("job2"))}`]);
+    expect(changed.state).toBe("pending");
+    const summary = await buildApprovalSummary(changed, { handles: [] });
+    expect(summary.scriptTargets?.[0]).toMatchObject({ index: 0, sha256: sha(w.body("job2")) });
+    expect(summary.helperPinScope).toContain("script argument 0 pinned");
+  });
+});
+
+describe("helper SHA-256 pin: Rust core wiring and native models", () => {
+  it("hands the Rust core the staged command and script paths and keeps the approved digests", async () => {
+    const ws = await workspace();
+    const target = path.join(ws.dir, "job.sh");
+    await writeFile(target, "echo job\n");
+    const capture = path.join(ws.dir, "core-input.json");
+    const core = path.join(ws.dir, "fake-core");
+    await writeFile(core, `#!/usr/bin/env node
+const fs = require("fs"); const crypto = require("crypto");
+let raw = ""; process.stdin.on("data", (d) => raw += d); process.stdin.on("end", () => {
+  fs.writeFileSync(${JSON.stringify(capture)}, raw);
+  const input = JSON.parse(raw);
+  const digest = crypto.createHash("sha256").update(input.requestId).update(input.handle).update("").update("").digest("base64url").slice(0, 24);
+  process.stdout.write(JSON.stringify({ exitCode: 0, signal: null, stdout: "", stderr: "", proof: "s-gw-proof:" + input.requestId + ":" + digest, durationMs: 1, timeoutMs: input.timeoutMs, timedOut: false, sanitized: false }));
+});
+`, { mode: 0o755 });
+
+    const saved = { ...process.env };
+    Object.assign(process.env, ws.env);
+    try {
+      const { SecretStore } = await import("../src/store.js");
+      const { executeApprovedRequest } = await import("../src/executor.js");
+      const store = new SecretStore();
+      const record = await store.addSecret({
+        name: "rust wiring", type: "api-token", value: "rust-wiring-synthetic-value-123456",
+        policy: { injectEnv: "HELPER_VALUE", allowedCommands: [ws.helper] }
+      });
+      const request = await store.createRequest(record.handle, {
+        kind: "env_command", command: ws.helper, args: [target], injectEnv: "HELPER_VALUE", timeoutMs: 30_000,
+        commandSha256: sha(script("v1")), argPins: [{ index: 0, sha256: sha("echo job\n") }]
+      }, "synthetic");
+      await store.approveRequest(request.id, {});
+      await executeApprovedRequest(store, request.id, { engine: "rust", coreBinary: core });
+      const seen = JSON.parse(readFileSync(capture, "utf8"));
+      const staging = pinnedHelperDir(path.join(ws.dir, "home"));
+      expect(path.dirname(seen.command)).toBe(staging);
+      expect(path.basename(seen.command)).toBe(sha(script("v1")));
+      expect(path.dirname(seen.args[0])).toBe(staging);
+      expect(path.basename(seen.args[0])).toBe(sha("echo job\n"));
+      expect(readFileSync(seen.args[0], "utf8")).toBe("echo job\n");
+      expect(seen.args[0]).not.toBe(target);
+      // The recorded request keeps the approved scope, not the staged paths.
+      const stored = await store.getRequest(request.id);
+      expect(stored.action.args).toEqual([target]);
+      expect(stored.action.commandSha256).toBe(sha(script("v1")));
+    } finally {
+      for (const key of Object.keys(process.env)) if (!(key in saved)) delete process.env[key];
+      Object.assign(process.env, saved);
+    }
+  });
+
+  it("decodes and shows pins in the native macOS models and views", () => {
+    const models = readFileSync(path.join(repoRoot, "native/macos-app/Sources/SgwMac/Models/Models.swift"), "utf8");
+    const approvals = readFileSync(path.join(repoRoot, "native/macos-app/Sources/SgwMac/Views/ApprovalsView.swift"), "utf8");
+    expect(models).toContain("var commandSha256: String?");
+    expect(models).toContain("var argPins: [ArgPin]?");
+    expect(models).toContain("var commandSha256s: [String]?");
+    expect(models).toContain('append("Script SHA-256", argSha256s');
+    expect(approvals.match(/Executable SHA-256/g)?.length).toBeGreaterThanOrEqual(2);
+    expect(approvals.match(/Script arg/g)?.length).toBeGreaterThanOrEqual(2);
+  });
+});
+
+describe("helper SHA-256 pin: staging directory boundary", () => {
+  it("keeps the staging directory inside the s-gw home that the guard sandbox denies to agents", () => {
+    const home = path.join(os.tmpdir(), "sgw-boundary-home");
+    const config = anthropicSandboxConfig(repoRoot, home);
+    expect(pinnedHelperDir(home).startsWith(`${home}${path.sep}`)).toBe(true);
+    expect(config.filesystem.denyWrite).toContain(home);
+    expect(config.filesystem.denyRead).toContain(home);
   });
 });

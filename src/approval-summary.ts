@@ -37,6 +37,9 @@ export interface ApprovalSummary {
   note?: string;
   details: string;
   helperSha256?: string;
+  // What the digest binds: the executable file only, plus any pinned script arguments.
+  helperPinScope?: string;
+  scriptTargets?: Array<{ index: number; path: string; sha256: string }>;
   hiddenValues: number;
   credentials: ApprovalSummaryCredential[];
   destination: string;
@@ -419,7 +422,10 @@ function scopePreview(request: RequestRecord, context: ApprovalSummaryContext, c
     rows.push({ label: "Command path", value: (conditions.commands || []).join(", ") || "any command" });
     rows.push({ label: "Executable", value: (conditions.resolvedCommands || []).join(", ") || "not pinned" });
     if (action.commandSha256) {
-      rows.push({ label: "Helper SHA-256", value: action.commandSha256 });
+      rows.push({ label: "Helper SHA-256", value: `${action.commandSha256} (${pinScopeText(action)})` });
+    }
+    for (const pin of action.argPins || []) {
+      rows.push({ label: `Script argument ${pin.index} SHA-256`, value: `${pin.sha256} (${pin.path || "file"})` });
     }
   }
   if (action.kind === "ssh_session") {
@@ -492,6 +498,16 @@ function extractDestinations(request: RequestRecord): string[] {
   }
 }
 
+function pinScopeText(action: RequestRecord["action"]): string {
+  const parts = [action.commandSha256 ? "executable file bytes only" : "executable not pinned"];
+  if (action.argPins?.length) {
+    parts.push(`script argument${action.argPins.length > 1 ? "s" : ""} ${action.argPins.map((pin) => pin.index).join(", ")} pinned`);
+  } else {
+    parts.push("arguments and any script they name are not pinned");
+  }
+  return parts.join("; ");
+}
+
 export async function buildApprovalSummary(request: RequestRecord, context: ApprovalSummaryContext): Promise<ApprovalSummary> {
   const matcher = context.matchStoredSecret;
   const agent = request.agentName?.trim() || "Unknown agent";
@@ -558,7 +574,11 @@ export async function buildApprovalSummary(request: RequestRecord, context: Appr
     interpreted: described.interpreted,
     ...(described.note ? { note: described.note } : {}),
     details,
-    ...(action.kind === "env_command" && action.commandSha256 ? { helperSha256: action.commandSha256 } : {}),
+    ...(action.kind === "env_command" && (action.commandSha256 || action.argPins?.length) ? {
+      ...(action.commandSha256 ? { helperSha256: action.commandSha256 } : {}),
+      helperPinScope: pinScopeText(action),
+      ...(action.argPins?.length ? { scriptTargets: action.argPins.map((pin) => ({ index: pin.index, path: pin.path || "", sha256: pin.sha256 })) } : {})
+    } : {}),
     hiddenValues: hidden,
     credentials,
     destination,

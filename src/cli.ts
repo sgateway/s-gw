@@ -638,6 +638,15 @@ async function main(): Promise<void> {
     });
     const requestedSha256 = getFlag(parsed.flags, "command-sha256");
     if (requestedSha256) action.commandSha256 = normalizeSha256(requestedSha256);
+    const argPins = getFlagList(parsed.flags, "arg-sha256").map((item) => {
+      const split = item.indexOf("=");
+      const index = Number(item.slice(0, split));
+      if (split < 1 || !Number.isInteger(index) || index < 0) {
+        throw new Error("--arg-sha256 must look like INDEX=SHA256 (INDEX counts --arg values from 0).");
+      }
+      return { index, sha256: normalizeSha256(item.slice(split + 1)) };
+    });
+    if (argPins.length) action.argPins = argPins;
     printJson(await store.createRequest(handle, action, getFlag(parsed.flags, "reason") || "Local CLI request"));
     return;
   }
@@ -741,6 +750,8 @@ const valueFlags = new Set([
   "resolved-command",
   "command-sha256",
   "allow-command-sha256",
+  "arg-sha256",
+  "arg-digest",
   "sha256",
   "secret-handle",
   "service",
@@ -2152,6 +2163,7 @@ const approvalPolicyUpdateFlags = [
   "command",
   "resolved-command",
   "command-sha256",
+  "arg-digest",
   "any-command",
   "inject-env",
   "working-dir",
@@ -2186,6 +2198,7 @@ function approvalPolicyConditionsFromFlags(
     if (hasFlag(flags, "command")) conditions.commands = getFlagList(flags, "command");
     if (hasFlag(flags, "resolved-command")) conditions.resolvedCommands = getFlagList(flags, "resolved-command");
     if (hasFlag(flags, "command-sha256")) conditions.commandSha256s = getFlagList(flags, "command-sha256");
+    if (hasFlag(flags, "arg-digest")) conditions.argSha256s = getFlagList(flags, "arg-digest");
   }
 
   return conditions;
@@ -2205,6 +2218,7 @@ function approvalPolicyConditionPatchFromFlags(
     "command",
     "resolved-command",
     "command-sha256",
+    "arg-digest",
     "any-command",
     "inject-env",
     "working-dir",
@@ -2233,6 +2247,7 @@ function approvalPolicyConditionPatchFromFlags(
     if (hasFlag(flags, "command")) patch.commands = getFlagList(flags, "command");
     if (hasFlag(flags, "resolved-command")) patch.resolvedCommands = getFlagList(flags, "resolved-command");
     if (hasFlag(flags, "command-sha256")) patch.commandSha256s = getFlagList(flags, "command-sha256");
+    if (hasFlag(flags, "arg-digest")) patch.argSha256s = getFlagList(flags, "arg-digest");
   }
   if (hasFlag(flags, "inject-env")) patch.injectEnvs = getFlagList(flags, "inject-env");
   if (hasFlag(flags, "working-dir") || hasFlag(flags, "cwd")) {
@@ -2593,7 +2608,7 @@ ${BROWSER_ENROLLMENT_HELP.trimEnd()}
   s-gw approval set --mode per-transaction|timed-session|login-session|always [--duration 15m]
   s-gw approval grants
   s-gw approval policy list
-  s-gw approval policy add --name NAME --decision allow|ask|deny [--handle HANDLE] [--binding ENV=HANDLE] [--agent Codex] [--command NAME] [--resolved-command /path/to/tool] [--command-sha256 SHA256] [--any-command] [--action-kind env_command|ssh_session|http_request] [--duration 8h]
+  s-gw approval policy add --name NAME --decision allow|ask|deny [--handle HANDLE] [--binding ENV=HANDLE] [--agent Codex] [--command NAME] [--resolved-command /path/to/tool] [--command-sha256 SHA256] [--arg-digest SHA256] [--any-command] [--action-kind env_command|ssh_session|http_request] [--duration 8h]
   s-gw approval policy update --id POLICY_ID [--name NAME] [--decision allow|ask|deny] [--handle HANDLE] [--agent Codex] [--command NAME] [--resolved-command /path/to/tool] [--any-command] [--clear-expiry]
   s-gw approval policy arrange
   s-gw approval policy delete --id POLICY_ID

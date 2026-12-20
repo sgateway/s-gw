@@ -2292,6 +2292,8 @@ function PolicyDetailPanel({
           ["Credentials", bindings.length > 0 ? bindings.join(", ") : policyDetailValue(conditions.handles, (handle) => state.handles.find((item) => item.handle === handle)?.name || shortHandle(handle))],
           ["Action", policyDetailValue([...(conditions.actionKinds || []), ...(conditions.commands || [])])],
           ["Executables", policyAllowsAnyEnvCommand(conditions) ? "Any executable permitted by the credential" : policyDetailValue(conditions.resolvedCommands)],
+          ["Helper SHA-256", policyDetailValue(conditions.commandSha256s)],
+          ["Script SHA-256", policyDetailValue(conditions.argSha256s)],
           ["Scope", policyDetailValue([...(conditions.providers || []), ...(conditions.secretTypes || []), conditions.minSeverity ? `${conditions.minSeverity} and above` : ""])],
           ["Environment", policyDetailValue([...(conditions.injectEnvs || []), ...(conditions.workingDirs || [])])],
           ["Exact operation keys", policyDetailValue(conditions.actionKeys)],
@@ -3757,7 +3759,8 @@ function ApprovalSheet({
                   ["Executable", request.action.kind === "env_command"
                     ? request.action.resolvedCommand || "Not pinned (legacy request)"
                     : "-"],
-                  ...(request.action.commandSha256 ? [["Helper SHA-256", <span className="break-all font-mono text-xs">{request.action.commandSha256}</span>] as [string, React.ReactNode]] : []),
+                  ...(request.action.commandSha256 ? [["Helper SHA-256", <span className="break-all font-mono text-xs">{request.action.commandSha256} (executable file only)</span>] as [string, React.ReactNode]] : []),
+                  ...(request.action.argPins || []).map((pin) => [`Script argument ${pin.index} SHA-256`, <span className="break-all font-mono text-xs">{pin.sha256} {pin.path ? `(${pin.path})` : ""}</span>] as [string, React.ReactNode]),
                   ["Authentication", handle?.name || request.handle],
                   ["Handle", shortHandle(request.handle)],
                   ["Working dir", request.action.workingDir || "-"],

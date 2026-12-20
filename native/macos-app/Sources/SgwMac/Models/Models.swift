@@ -191,6 +191,8 @@ struct ApprovalPolicyConditions: Decodable, Hashable {
   var actionKinds: [String]?
   var commands: [String]?
   var resolvedCommands: [String]?
+  var commandSha256s: [String]? = nil
+  var argSha256s: [String]? = nil
   var injectEnvs: [String]?
   var workingDirs: [String]?
   var sshTargets: [String]?
@@ -209,6 +211,8 @@ struct ApprovalPolicyConditions: Decodable, Hashable {
     append("Action", actionKinds, to: &parts)
     append("Command", commands, to: &parts)
     append("Executable", resolvedCommands, to: &parts)
+    append("Helper SHA-256", commandSha256s, to: &parts)
+    append("Script SHA-256", argSha256s, to: &parts)
     append("Env", injectEnvs, to: &parts)
     append("SSH host", sshTargets, to: &parts)
     if let minSeverity {
@@ -417,11 +421,18 @@ struct HttpRequestSpec: Decodable, Hashable, Sendable {
   }
 }
 
+struct ArgPin: Decodable, Hashable {
+  var index: Int
+  var sha256: String
+  var path: String?
+}
+
 struct CommandAction: Decodable, Hashable {
   var kind: String
   var command: String
   var resolvedCommand: String?
   var commandSha256: String? = nil
+  var argPins: [ArgPin]? = nil
   var args: [String]
   var injectEnv: String
   var workingDir: String?

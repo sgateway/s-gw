@@ -128,6 +128,7 @@ export interface RequestRecord {
     command: string;
     resolvedCommand?: string;
     commandSha256?: string;
+    argPins?: Array<{ index: number; sha256: string; path?: string }>;
     args: string[];
     injectEnv: string;
     workingDir?: string;
@@ -292,6 +293,8 @@ export interface ApprovalPolicyRuleRecord {
     actionKeys?: string[];
     commands?: string[];
     resolvedCommands?: string[];
+    commandSha256s?: string[];
+    argSha256s?: string[];
     injectEnvs?: string[];
     workingDirs?: string[];
     sshTargets?: string[];
