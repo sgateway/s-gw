@@ -14,6 +14,7 @@ import { getAgentCodeGuardPlan, listAgentProfiles, renderAgentMcpSnippet, resolv
 import { BROWSER_ENROLLMENT_HELP, handleBrowserEnrollmentCommand } from "./browser-enrollment-cli.js";
 import { unknownCommandMessage } from "./command-suggest.js";
 import { startConsoleServer } from "./console-server.js";
+import { useProcessDecisionChannel } from "./decision-actor.js";
 import { executeApprovedRequest, executeReusablePermit } from "./executor.js";
 import {
   buildEnvCommandAction,
@@ -115,6 +116,8 @@ async function main(): Promise<void> {
     await import("./mcp-server.js");
     return;
   }
+
+  useProcessDecisionChannel("cli");
 
   if (first === "__windows-login-start") {
     if (process.platform !== "win32") {

@@ -196,6 +196,7 @@ import {
   type BulkOutcome
 } from "@/lib/bulk-decisions";
 import { findShadowingPolicyRule, policyAllowsAnyEnvCommand } from "../../policy-order";
+import { decisionActorLabel } from "../../decision-label";
 import {
   badgeCount,
   commandName,
@@ -2760,7 +2761,7 @@ function AuditLogView({
   );
 }
 
-type EventColumnId = "source" | "eventType" | "status" | "eventId" | "destination" | "reasonCode" | "ruleName" | "timestamp";
+type EventColumnId = "source" | "eventType" | "status" | "eventId" | "destination" | "reasonCode" | "ruleName" | "decidedVia" | "timestamp";
 type EventSortDirection = "asc" | "desc";
 
 interface EventLogRow {
@@ -2783,15 +2784,16 @@ const EVENT_COLUMN_LABELS: Record<EventColumnId, string> = {
   destination: "Destination",
   reasonCode: "Reason code",
   ruleName: "Rule name",
+  decidedVia: "Decided via",
   timestamp: "Date & Time"
 };
 
 const ACTIVITY_EVENT_COLUMN_ORDER: EventColumnId[] = [
-  "source", "eventType", "status", "eventId", "destination", "reasonCode", "ruleName", "timestamp"
+  "source", "eventType", "status", "eventId", "destination", "reasonCode", "ruleName", "decidedVia", "timestamp"
 ];
 
 const AUDIT_EVENT_COLUMN_ORDER: EventColumnId[] = [
-  "eventType", "status", "eventId", "source", "destination", "reasonCode", "ruleName", "timestamp"
+  "eventType", "status", "eventId", "source", "destination", "reasonCode", "ruleName", "decidedVia", "timestamp"
 ];
 
 function EventLogTable({
@@ -3037,6 +3039,7 @@ function EventLogTable({
                     <TableRow className="sgw-event-expanded-row">
                       <TableCell colSpan={columns.length}>
                         <EventFlowDiagram flow={row.flow} />
+                        {row.event.actor ? <DecisionActorDetail actor={row.event.actor} /> : null}
                       </TableCell>
                     </TableRow>
                   ) : null}
@@ -3064,6 +3067,7 @@ function eventColumnValue(row: EventLogRow, column: EventColumnId): string {
   if (column === "destination") return row.flow.destinationLabel;
   if (column === "reasonCode") return row.flow.reasonCode;
   if (column === "ruleName") return row.flow.ruleName;
+  if (column === "decidedVia") return decisionActorLabel(row.event.actor);
   return formatEventTimestamp(row.event.ts);
 }
 
@@ -3142,6 +3146,15 @@ function EventStatusLabel({ tone, status }: { tone: "success" | "pending" | "fai
       {status}
     </span>
   );
+}
+
+function DecisionActorDetail({ actor }: { actor: NonNullable<ConsoleState["audit"][number]["actor"]> }) {
+  const parts = [decisionActorLabel(actor)];
+  if (actor.uid !== undefined) parts.push(`uid ${actor.uid}`);
+  if (actor.pid !== undefined) parts.push(`pid ${actor.pid}`);
+  if (actor.remoteAddress) parts.push(`from ${actor.remoteAddress}`);
+  if (actor.userAgent) parts.push(actor.userAgent);
+  return <p className="sgw-event-actor mt-2 text-xs text-muted-foreground">Decided via {parts.join(" · ")}</p>;
 }
 
 function eventRowKey(event: ConsoleState["audit"][number], index: number): string {

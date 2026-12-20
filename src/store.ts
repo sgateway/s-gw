@@ -4,6 +4,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { constants } from "node:fs";
 import { access, chmod, lstat, mkdir, open, readFile, readdir, rename, rm, rmdir, stat, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
+import { currentDecisionActor } from "./decision-actor.js";
 import { decryptSecret, encryptSecret, fingerprintSecret, shortId } from "./crypto.js";
 import { agentNameFromReason, requestAgentIdentity, requestAgentName, type AgentIdentity, type AgentIdentityContext } from "./agent-context.js";
 import { isAbsoluteCommand, resolveCommandExecutable, verifyPinnedCommand } from "./command-path.js";
@@ -65,6 +66,7 @@ import type {
   ApprovalSettings,
   AgentIdentitySource,
   AuditEvent,
+  DecisionChannel,
   CommandAction,
   CommandEnvBinding,
   ExecutionSummary,
@@ -787,7 +789,7 @@ export class SecretStore {
       store.approvalSettings = settings;
       store.approvalGrants = [];
       clearOnePasswordCaches(store);
-      store.audit.push(audit("approval.settings.updated", `Approval mode changed to ${settings.mode}.`));
+      store.audit.push(decisionAudit("approval.settings.updated", `Approval mode changed to ${settings.mode}.`));
       return settings;
     });
   }
@@ -809,7 +811,7 @@ export class SecretStore {
 
       const [revoked] = store.approvalGrants.splice(index, 1);
       clearOnePasswordCaches(store, new Set([revoked.id]));
-      store.audit.push(audit("approval.grant.revoked", `Revoked approval grant ${id}.`, revoked.handle, revoked.lastRequestId));
+      store.audit.push(decisionAudit("approval.grant.revoked", `Revoked approval grant ${id}.`, revoked.handle, revoked.lastRequestId));
       return revoked;
     });
   }
@@ -821,7 +823,7 @@ export class SecretStore {
       store.approvalGrants = [];
       clearOnePasswordCaches(store);
       if (revoked.length > 0) {
-        store.audit.push(audit("approval.grants.cleared", `Revoked ${revoked.length} approval grant(s).`));
+        store.audit.push(decisionAudit("approval.grants.cleared", `Revoked ${revoked.length} approval grant(s).`));
       }
 
       return {
@@ -887,7 +889,7 @@ export class SecretStore {
         rules.map((candidate) => candidate.id === id ? rule : candidate)
       );
       clearOnePasswordPolicyCaches(store);
-      store.audit.push(audit("approval.policy.updated", `Updated approval policy ${rule.name}.`));
+      store.audit.push(decisionAudit("approval.policy.updated", `Updated approval policy ${rule.name}.`));
       return rule;
     });
   }
@@ -909,7 +911,7 @@ export class SecretStore {
       store.approvalPolicyRules = arranged.rules;
       clearOnePasswordPolicyCaches(store);
       store.audit.push(
-        audit("approval.policy.arranged", `Auto-arranged ${arranged.reordered} approval polic${arranged.reordered === 1 ? "y" : "ies"}.`)
+        decisionAudit("approval.policy.arranged", `Auto-arranged ${arranged.reordered} approval polic${arranged.reordered === 1 ? "y" : "ies"}.`)
       );
       return arranged;
     });
@@ -926,7 +928,7 @@ export class SecretStore {
       const [deleted] = rules.splice(index, 1);
       store.approvalPolicyRules = rules;
       clearOnePasswordPolicyCaches(store);
-      store.audit.push(audit("approval.policy.deleted", `Deleted approval policy ${deleted.name}.`));
+      store.audit.push(decisionAudit("approval.policy.deleted", `Deleted approval policy ${deleted.name}.`));
       return deleted;
     });
   }
@@ -945,7 +947,7 @@ export class SecretStore {
       rule.updatedAt = new Date().toISOString();
       clearOnePasswordPolicyCaches(store);
       store.audit.push(
-        audit("approval.policy.updated", `${enabled ? "Enabled" : "Disabled"} approval policy ${rule.name}.`)
+        decisionAudit("approval.policy.updated", `${enabled ? "Enabled" : "Disabled"} approval policy ${rule.name}.`)
       );
       return { id, enabled };
     });
@@ -1114,7 +1116,7 @@ export class SecretStore {
         clearOnePasswordPolicyCaches(store);
         if (arranged.reordered > 0) {
           store.audit.push(
-            audit("approval.policy.arranged", `Auto-arranged ${arranged.reordered} approval polic${arranged.reordered === 1 ? "y" : "ies"}.`)
+            decisionAudit("approval.policy.arranged", `Auto-arranged ${arranged.reordered} approval polic${arranged.reordered === 1 ? "y" : "ies"}.`)
           );
         }
       }
@@ -1135,7 +1137,8 @@ export class SecretStore {
       request.state = "denied";
       request.deniedAt = now;
       request.updatedAt = now;
-      store.audit.push(audit("request.denied", `Denied execution request ${id}.`, request.handle, id));
+      request.decidedBy = currentDecisionActor();
+      store.audit.push(decisionAudit("request.denied", `Denied execution request ${id}.`, request.handle, id));
     });
   }
 
@@ -1433,7 +1436,7 @@ export class SecretStore {
         intent.error = "Cancelled before capture.";
       }
       const eventType = decision === "approve" ? "browser_enrollment.approved" : decision === "deny" ? "browser_enrollment.denied" : "browser_enrollment.cancelled";
-      store.audit.push(audit(eventType, `Browser enrollment ${intent.id} for ${intent.origin}: ${intent.state}.`, undefined, intent.id));
+      store.audit.push(decisionAudit(eventType, `Browser enrollment ${intent.id} for ${intent.origin}: ${intent.state}.`, undefined, intent.id));
       return structuredClone(intent);
     });
   }
@@ -3255,7 +3258,7 @@ function createApprovalGrant(
     existing.updatedAt = nowIso;
     existing.expiresAt = expiresAt;
     existing.lastRequestId = request.id;
-    store.audit.push(audit("approval.grant.updated", `Updated approval grant ${existing.id}.`, request.handle, request.id));
+    store.audit.push(decisionAudit("approval.grant.updated", `Updated approval grant ${existing.id}.`, request.handle, request.id));
     return existing;
   }
 
@@ -3274,7 +3277,7 @@ function createApprovalGrant(
   };
 
   store.approvalGrants.push(grant);
-  store.audit.push(audit("approval.grant.created", `Created approval grant ${grant.id}.`, request.handle, request.id));
+  store.audit.push(decisionAudit("approval.grant.created", `Created approval grant ${grant.id}.`, request.handle, request.id));
   return grant;
 }
 
@@ -3442,6 +3445,7 @@ function createRequestInStore(
     approvalSource: allowedByPolicy ? "policy" : (grant ? "grant" : undefined),
     approvalGrantId: grant?.id,
     approvalPolicyRuleId: policyRule?.id,
+    decidedBy: deniedByPolicy || allowedByPolicy ? currentDecisionActor("policy") : (grant ? currentDecisionActor("grant") : undefined),
     deniedAt: deniedByPolicy ? now : undefined,
     error: deniedByPolicy ? `Denied by approval policy ${policyRule?.name || policyRule?.id}.` : undefined
   };
@@ -3457,7 +3461,9 @@ function createRequestInStore(
     ? "request.denied_by_policy"
     : (allowedByPolicy ? "request.auto_approved_by_policy" : (grant ? "request.auto_approved" : "request.created"));
   const message = requestCreationMessage(record, grant, policyRule, superseded.length);
-  store.audit.push(audit(eventType, message, secret.handle, record.id));
+  store.audit.push(record.decidedBy
+    ? { ...audit(eventType, message, secret.handle, record.id), actor: { ...record.decidedBy } }
+    : audit(eventType, message, secret.handle, record.id));
   return record;
 }
 
@@ -3615,7 +3621,8 @@ function validatedReusableExecutionRequest(store: StoreFile, permit: ReusableExe
     approvedAt: now,
     approvalSource: permit.authorization.kind,
     approvalGrantId: permit.authorization.kind === "grant" ? permit.authorization.id : undefined,
-    approvalPolicyRuleId: permit.authorization.kind === "policy" ? permit.authorization.id : undefined
+    approvalPolicyRuleId: permit.authorization.kind === "policy" ? permit.authorization.id : undefined,
+    decidedBy: currentDecisionActor(permit.authorization.kind)
   };
 }
 
@@ -4234,7 +4241,7 @@ function addApprovalPolicyRuleInStore(
   );
 
   store.approvalPolicyRules = sortApprovalPolicyRules([...(store.approvalPolicyRules || []), rule]);
-  store.audit.push(audit("approval.policy.created", `Created approval policy ${rule.name}.`, auditContext.handle, auditContext.requestId));
+  store.audit.push(decisionAudit("approval.policy.created", `Created approval policy ${rule.name}.`, auditContext.handle, auditContext.requestId));
   return rule;
 }
 
@@ -4258,12 +4265,13 @@ function approvePendingRequest(
   request.updatedAt = now;
   request.approvalSource = policyRule ? "policy" : "manual";
   request.approvalPolicyRuleId = policyRule?.id;
+  request.decidedBy = currentDecisionActor();
   const grant = createApprovalGrant(store, request, now, options);
   request.approvalGrantId = grant?.id;
   store.audit.push(
     policyRule
-      ? audit("request.approved_by_policy", `Approved execution request ${id} with approval policy ${policyRule.name}.`, request.handle, id)
-      : audit("request.approved", `Approved execution request ${id}.`, request.handle, id)
+      ? decisionAudit("request.approved_by_policy", `Approved execution request ${id} with approval policy ${policyRule.name}.`, request.handle, id)
+      : decisionAudit("request.approved", `Approved execution request ${id}.`, request.handle, id)
   );
 }
 
@@ -4314,11 +4322,13 @@ function settlePendingRequestIfCovered(store: StoreFile, request: RequestRecord,
     request.updatedAt = nowIso;
     request.approvalSource = "policy";
     request.approvalPolicyRuleId = rule.id;
-    store.audit.push(audit(
+    request.decidedBy = currentDecisionActor("policy");
+    store.audit.push(decisionAudit(
       "request.approved_by_policy",
       `Approved pending request ${request.id} with approval policy ${rule.name} after request ${decidedId} was approved.`,
       request.handle,
-      request.id
+      request.id,
+      "policy"
     ));
     return true;
   }
@@ -4334,13 +4344,15 @@ function settlePendingRequestIfCovered(store: StoreFile, request: RequestRecord,
   request.updatedAt = nowIso;
   request.approvalSource = "grant";
   request.approvalGrantId = grant.id;
+  request.decidedBy = currentDecisionActor("grant");
   grant.lastRequestId = request.id;
   grant.updatedAt = nowIso;
-  store.audit.push(audit(
+  store.audit.push(decisionAudit(
     "request.auto_approved",
     `Approved pending request ${request.id} using approval grant ${grant.id} after request ${decidedId} was approved.`,
     request.handle,
-    request.id
+    request.id,
+    "grant"
   ));
   return true;
 }
@@ -5143,6 +5155,17 @@ function audit(type: string, message: string, handle?: string, requestId?: strin
     requestId,
     message
   };
+}
+
+// Same event, plus who made the decision. Additive: older events simply have no actor.
+function decisionAudit(
+  type: string,
+  message: string,
+  handle?: string,
+  requestId?: string,
+  channel?: DecisionChannel
+): AuditEvent {
+  return { ...audit(type, message, handle, requestId), actor: currentDecisionActor(channel) };
 }
 
 function storeLockTimeoutMs(): number {
