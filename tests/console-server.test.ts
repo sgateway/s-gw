@@ -3,7 +3,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { request as httpRequest } from "node:http";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { consoleMcpSnippet, startConsoleServer, type RunningConsoleServer } from "../src/console-server.js";
 import { getSgwInstanceKey } from "../src/paths.js";
 import { ReleaseChecker } from "../src/update-check.js";
@@ -77,7 +77,16 @@ describe("local console server", () => {
     running = await startConsoleServer({ port: 0 });
     const port = new URL(running.url).port;
 
-    for (const host of [`rebind.example:${port}`, `127.0.0.1.rebind.example:${port}`, "127.0.0.1:1", "localhost"]) {
+    const foreign = [
+      `rebind.example:${port}`,
+      `127.0.0.1.rebind.example:${port}`,
+      `localhost.rebind.example:${port}`,
+      `user@127.0.0.1:${port}`,
+      `192.0.2.10:${port}`,
+      "127.0.0.1:1",
+      "localhost"
+    ];
+    for (const host of foreign) {
       const page = await rawRequest("/", { host });
       expect(page.status).toBe(421);
       expect(page.body).not.toContain("SGW_CONSOLE_TOKEN");
@@ -96,7 +105,19 @@ describe("local console server", () => {
     running = await startConsoleServer({ port: 0 });
     const port = new URL(running.url).port;
 
-    for (const host of [`127.0.0.1:${port}`, `localhost:${port}`, `[::1]:${port}`, `LocalHost:${port}`]) {
+    // Forms the native clients send (127.0.0.1, localhost) plus canonical spellings of the same loopback address.
+    const forms = [
+      `127.0.0.1:${port}`,
+      `localhost:${port}`,
+      `[::1]:${port}`,
+      `LocalHost:${port}`,
+      `localhost.:${port}`,
+      `console.localhost:${port}`,
+      `[0:0:0:0:0:0:0:1]:${port}`,
+      `[::ffff:127.0.0.1]:${port}`,
+      `2130706433:${port}`
+    ];
+    for (const host of forms) {
       const page = await rawRequest("/", { host });
       expect(page.status).toBe(200);
       expect(page.body).toContain("SGW_CONSOLE_TOKEN");
@@ -142,6 +163,50 @@ describe("local console server", () => {
 
     const noToken = await rawRequest("/api/secrets", { host, "content-type": "application/json", origin: `http://${host}` }, "POST", body);
     expect(noToken.status).toBe(403);
+  });
+
+  it("refuses a request target whose authority disagrees with Host", async () => {
+    running = await startConsoleServer({ port: 0 });
+    const port = new URL(running.url).port;
+    const host = `127.0.0.1:${port}`;
+
+    const mismatched = await rawRequest(`http://rebind.example:${port}/`, { host });
+    expect(mismatched.status).toBe(421);
+    expect(mismatched.body).not.toContain(running.token);
+
+    const networkPath = await rawRequest(`//rebind.example:${port}/`, { host });
+    expect(networkPath.status).toBe(421);
+
+    const matching = await rawRequest(`http://localhost:${port}/`, { host: `localhost:${port}` });
+    expect(matching.status).toBe(200);
+  });
+
+  it("returns stable messages for malformed JSON and unexpected errors", async () => {
+    const uiDir = path.join(tmpHome, "ui");
+    mkdirSync(uiDir, { recursive: true });
+    writeFileSync(path.join(uiDir, "index.html"), "<html><head></head><body>s-gw</body></html>");
+    running = await startConsoleServer({ port: 0, uiDir });
+
+    const malformed = await fetch(consoleUrl("api/approval/policies"), {
+      method: "POST",
+      headers: authHeaders(),
+      body: "{not json"
+    });
+    expect(malformed.status).toBe(400);
+    expect((await malformed.json()).error).toBe("Malformed JSON request body.");
+
+    const quiet = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const missing = await fetch(consoleUrl("assets/missing.js"));
+      expect(missing.status).toBe(500);
+      const text = await missing.text();
+      expect(text).not.toContain(uiDir);
+      expect(text).not.toContain("ENOENT");
+      expect(JSON.parse(text).error).toMatch(/unexpected error/i);
+      expect(quiet).toHaveBeenCalled();
+    } finally {
+      quiet.mockRestore();
+    }
   });
 
   it("keeps IP literal hosts working on a wildcard bind but still refuses hostnames", async () => {

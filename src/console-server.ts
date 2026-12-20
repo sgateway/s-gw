@@ -190,9 +190,12 @@ export async function startConsoleServer(options: ConsoleServerOptions = {}): Pr
   });
 
   const address = server.address() as AddressInfo;
-  hostGuard = consoleHostGuard(host, address.port);
+  hostGuard = consoleHostGuard(host, address.address, address.port);
+  if (hostGuard.warning) {
+    console.warn(hostGuard.warning);
+  }
   const shownHost = host === "0.0.0.0" || host === "::" ? "127.0.0.1" : host;
-  const url = `http://${shownHost}:${address.port}/`;
+  const url = `http://${bracketHost(shownHost)}:${address.port}/`;
 
   return {
     url,
@@ -371,7 +374,7 @@ async function handleApi(
   }
 
   if (req.method === "POST" && url.pathname === "/api/secrets") {
-    const body = await readJson(req, { normalizeSyntaxError: true });
+    const body = await readJson(req);
     const record = await addLocalSecret(store, {
       name: stringValue(body.name, "name"),
       type: secretType(body.type),
@@ -1104,8 +1107,7 @@ function consoleContentSecurityPolicy(nonce: string): string {
 }
 
 async function readJson(
-  req: IncomingMessage,
-  options: { normalizeSyntaxError?: boolean } = {}
+  req: IncomingMessage
 ): Promise<Record<string, unknown>> {
   const chunks: Buffer[] = [];
   let size = 0;
@@ -1129,7 +1131,7 @@ async function readJson(
   try {
     parsed = JSON.parse(text);
   } catch (error) {
-    if (options.normalizeSyntaxError && error instanceof SyntaxError) {
+    if (error instanceof SyntaxError) {
       throw new HttpError(400, "Malformed JSON request body.");
     }
     throw error;
@@ -1142,61 +1144,89 @@ async function readJson(
 }
 
 interface ConsoleHostGuard {
-  allowed: Set<string>;
   port: number;
+  literals: Set<string>;
   anyIpLiteral: boolean;
+  warning?: string;
+}
+
+interface HostAuthority {
+  hostname: string;
+  port: number;
 }
 
 const UNSAFE_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"]);
+// URL-canonical spellings: [::ffff:127.0.0.1] parses to [::ffff:7f00:1].
+const LOOPBACK_LITERALS = ["127.0.0.1", "[::1]", "[::ffff:7f00:1]"];
 
 function bracketHost(host: string): string {
   return isIP(host) === 6 ? `[${host}]` : host;
 }
 
-function consoleHostGuard(bindHost: string, port: number): ConsoleHostGuard {
-  const names = ["127.0.0.1", "localhost", "[::1]"];
-  const wildcard = bindHost === "0.0.0.0" || bindHost === "::";
-  if (!wildcard) {
-    names.push(bracketHost(bindHost.toLowerCase()));
-  }
-
-  const allowed = new Set<string>();
-  for (const name of names) {
-    allowed.add(`${name}:${port}`);
-    // Browsers drop the default port from Host, so :80 arrives bare.
-    if (port === 80) {
-      allowed.add(name);
-    }
-  }
-
-  // A wildcard bind is reachable on every interface address. DNS rebinding needs a
-  // hostname, so plain IP literals stay safe to accept there.
-  return { allowed, port, anyIpLiteral: wildcard };
-}
-
-function hostAllowed(hostHeader: string, guard: ConsoleHostGuard): boolean {
-  const host = hostHeader.trim().toLowerCase();
-  if (guard.allowed.has(host)) {
-    return true;
-  }
-
-  if (!guard.anyIpLiteral) {
-    return false;
+function parseHostAuthority(raw: string | undefined): HostAuthority | undefined {
+  const text = (raw || "").trim();
+  // Anything beyond host[:port] (userinfo, paths, spaces) is not a Host we answer.
+  if (!text || /[/\\@?#\s]/.test(text)) {
+    return undefined;
   }
 
   let parsed: URL;
   try {
-    parsed = new URL(`http://${host}`);
+    parsed = new URL(`http://${text}`);
   } catch {
-    return false;
+    return undefined;
   }
-  if (parsed.host !== host && parsed.host !== `${host}:80`) {
+
+  return { hostname: parsed.hostname.toLowerCase(), port: parsed.port ? Number(parsed.port) : 80 };
+}
+
+function isLoopbackName(hostname: string): boolean {
+  const name = hostname.endsWith(".") ? hostname.slice(0, -1) : hostname;
+  return name === "localhost" || name.endsWith(".localhost");
+}
+
+function isIpLiteral(hostname: string): boolean {
+  return isIP(hostname.replace(/^\[|\]$/g, "")) !== 0;
+}
+
+function consoleHostGuard(bindHost: string, boundAddress: string, port: number): ConsoleHostGuard {
+  const anyIpLiteral = boundAddress === "0.0.0.0" || boundAddress === "::";
+  const literals = new Set(LOOPBACK_LITERALS);
+  const bound = parseHostAuthority(bracketHost(boundAddress));
+  if (!anyIpLiteral && bound) {
+    literals.add(bound.hostname);
+  }
+
+  const guard: ConsoleHostGuard = { port, literals, anyIpLiteral };
+  const configured = parseHostAuthority(bracketHost(bindHost));
+  if (configured && !isIpLiteral(configured.hostname) && !isLoopbackName(configured.hostname)) {
+    // A DNS name can be re-pointed later, so it never becomes a trusted browser origin.
+    guard.warning =
+      `s-gw console: --host ${bindHost} is a hostname. Browsers must open the console by IP address ` +
+      `(http://${bracketHost(boundAddress)}:${port}/) or localhost; requests addressed to ${bindHost} are refused.`;
+  }
+
+  return guard;
+}
+
+function hostAllowed(authority: HostAuthority | undefined, guard: ConsoleHostGuard): boolean {
+  if (!authority || authority.port !== guard.port) {
     return false;
   }
 
-  const port = parsed.port ? Number(parsed.port) : 80;
-  const bare = parsed.hostname.replace(/^\[|\]$/g, "");
-  return port === guard.port && isIP(bare) !== 0;
+  if (isLoopbackName(authority.hostname)) {
+    return true;
+  }
+
+  if (!isIpLiteral(authority.hostname)) {
+    return false;
+  }
+
+  return guard.anyIpLiteral || guard.literals.has(authority.hostname);
+}
+
+function sameAuthority(a: HostAuthority | undefined, b: HostAuthority): boolean {
+  return !!a && a.hostname === b.hostname && a.port === b.port;
 }
 
 function headerText(req: IncomingMessage, name: string): string | undefined {
@@ -1204,9 +1234,44 @@ function headerText(req: IncomingMessage, name: string): string | undefined {
   return Array.isArray(value) ? value[0] : value;
 }
 
+function targetAuthorityMatches(target: string, host: HostAuthority): boolean {
+  if (target.startsWith("/") && !target.startsWith("//")) {
+    return true;
+  }
+
+  // OPTIONS * carries no authority to compare.
+  if (target === "*") {
+    return true;
+  }
+
+  let parsed: URL;
+  try {
+    parsed = new URL(target, "http://target.invalid");
+  } catch {
+    return false;
+  }
+
+  return parsed.protocol === "http:" && sameAuthority(parseHostAuthority(parsed.host), host);
+}
+
+function originMatches(origin: string, host: HostAuthority): boolean {
+  let parsed: URL;
+  try {
+    parsed = new URL(origin);
+  } catch {
+    return false;
+  }
+
+  if (parsed.protocol !== "http:" || parsed.origin !== origin.trim().toLowerCase()) {
+    return false;
+  }
+
+  return sameAuthority(parseHostAuthority(parsed.host), host);
+}
+
 function checkConsoleRequestSource(req: IncomingMessage, guard: ConsoleHostGuard | undefined): void {
-  const host = headerText(req, "host");
-  if (!guard || !host || !hostAllowed(host, guard)) {
+  const host = parseHostAuthority(headerText(req, "host"));
+  if (!guard || !host || !hostAllowed(host, guard) || !targetAuthorityMatches(req.url || "/", host)) {
     throw new HttpError(421, "This s-gw console only answers on its local address.");
   }
 
@@ -1220,7 +1285,7 @@ function checkConsoleRequestSource(req: IncomingMessage, guard: ConsoleHostGuard
   }
 
   const origin = headerText(req, "origin");
-  if (origin !== undefined && origin.toLowerCase() !== `http://${host.trim().toLowerCase()}`) {
+  if (origin !== undefined && !originMatches(origin, host)) {
     throw new HttpError(403, "Cross-site requests to the s-gw console are not allowed.");
   }
 }
@@ -1753,7 +1818,33 @@ function sendCsv(res: ServerResponse, csv: string): void {
   res.end(csv);
 }
 
+const UNEXPECTED_ERROR_MESSAGE = "The s-gw console hit an unexpected error. Details are in the console log.";
+
+// OS errors carry local paths and runtime errors are bugs; neither belongs in a response.
+function isUnexpectedError(error: unknown): boolean {
+  if (!(error instanceof Error)) {
+    return true;
+  }
+
+  const errno = error as NodeJS.ErrnoException;
+  if (typeof errno.code === "string" && /^E[A-Z0-9_]+$/.test(errno.code)) {
+    return true;
+  }
+  if (errno.syscall !== undefined || errno.path !== undefined) {
+    return true;
+  }
+
+  return error instanceof SyntaxError || error instanceof TypeError || error instanceof ReferenceError ||
+    error instanceof RangeError || error instanceof URIError;
+}
+
 function sendError(res: ServerResponse, error: unknown): void {
+  if (!(error instanceof HttpError) && isUnexpectedError(error)) {
+    console.error("s-gw console request failed:", error);
+    sendJson(res, 500, { error: UNEXPECTED_ERROR_MESSAGE });
+    return;
+  }
+
   const message = error instanceof Error ? error.message : String(error);
   const status = error instanceof HttpError ? error.status : statusForErrorMessage(message);
   sendJson(res, status, { error: message });
