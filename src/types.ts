@@ -1,4 +1,5 @@
 import type { BrowserEnrollmentIntent, BrowserEnrollmentRule } from "./browser-enrollment.js";
+import type { IssueReport } from "./issue-report.js";
 
 export type SecretType =
   | "api-token"
@@ -249,6 +250,8 @@ export interface StoreFile {
   // stores serialize exactly as before.
   browserEnrollments?: BrowserEnrollmentIntent[];
   browserEnrollmentRules?: BrowserEnrollmentRule[];
+  // Local fix and feature requests filed by agents. Absent until the first one.
+  issueReports?: IssueReport[];
 }
 
 export interface ScanCandidate {

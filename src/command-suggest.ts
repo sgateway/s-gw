@@ -75,7 +75,14 @@ export const KNOWN_COMMANDS = [
   "browser-enrollment status",
   "browser-enrollment doctor",
   "browser-enrollment serve",
-  "browser-enrollment install-host"
+  "browser-enrollment install-host",
+  "issues add",
+  "issues list",
+  "issues show",
+  "issues status",
+  "issues link",
+  "issues export",
+  "issues submit"
 ];
 
 export function unknownCommandMessage(command: string[]): string {

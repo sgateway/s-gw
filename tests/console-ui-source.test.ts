@@ -348,7 +348,7 @@ describe("React console source contracts", () => {
     ]);
 
     expect(app).toContain('{ id: "audit", label: "Audit Log"');
-    expect(app).toContain('["overview", "approvals", "credentials", "credential-usage", "usage-flow", "activity", "audit"]');
+    expect(app).toContain('["overview", "approvals", "credentials", "credential-usage", "usage-flow", "activity", "audit", "issues"]');
     expect(app).toContain("function AuditLogView");
     expect(app).toContain("state.audit.filter((event) => isAgentActivityEvent(event, state))");
     expect(app).toContain('description="Complete local record of agent and s-gw security events."');

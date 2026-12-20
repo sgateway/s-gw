@@ -17,4 +17,10 @@ Core rules:
 - If an execution answers with `running: true` and a `runId`, the command is still going. Call `sgw_wait_execution` with that `runId` until the result arrives. Do not start the command again.
 - If a secret-backed action is too broad, ask for a narrower operation instead of requesting blanket access.
 
+Filing s-gw issues:
+
+If you hit a problem or a missing capability with credentials or s-gw, file an s-gw issue with sgw_report_issue as a fix or feature request. Describe the issue and the steps to reproduce in plain words. Never include secret values, code, file contents, personal data, hostnames or paths. Do not work around s-gw to get past the problem.
+
+Only the user can submit an issue to the s-gw maintainers, from the Issues tab in the s-gw console. Do not try to submit it yourself.
+
 s-gw is local-first. The MCP server runs on the user's machine over stdio. Raw secrets should remain in the local encrypted ledger or local OS/vault-backed stores.

@@ -6,6 +6,9 @@ import type {
   AgentIntegrationMutation,
   ConsoleState,
   HandleDetails,
+  IssueReportRecord,
+  IssueReportStatus,
+  IssueSubmissionPreview,
   RequestRecord,
   SecretSeverity
 } from "@/lib/types";
@@ -216,4 +219,32 @@ export function uninstallAgentIntegration(agentId: string) {
 
 export function auditCsvUrl(): string {
   return "/api/audit.csv";
+}
+
+export function listIssues() {
+  return apiJson<IssueReportRecord[]>("/api/issues");
+}
+
+export function setIssueStatus(id: string, status: IssueReportStatus) {
+  return apiJson<IssueReportRecord>(`/api/issues/${encodeURIComponent(id)}/status`, {
+    method: "POST",
+    body: { status }
+  });
+}
+
+export function exportIssues(target: { id?: string; status?: IssueReportStatus | "all" }) {
+  const query = target.id ? `id=${encodeURIComponent(target.id)}` : `status=${encodeURIComponent(target.status || "open")}`;
+  return apiJson<{ count: number; markdown: string }>(`/api/issues/export?${query}`);
+}
+
+export function getIssueSubmission(id: string) {
+  return apiJson<IssueSubmissionPreview>(`/api/issues/${encodeURIComponent(id)}/submission`);
+}
+
+export function markIssueSubmitted(id: string) {
+  return apiJson<IssueReportRecord>(`/api/issues/${encodeURIComponent(id)}/submit`, { method: "POST", body: {} });
+}
+
+export function linkIssueUrl(id: string, url: string) {
+  return apiJson<IssueReportRecord>(`/api/issues/${encodeURIComponent(id)}/link`, { method: "POST", body: { url } });
 }

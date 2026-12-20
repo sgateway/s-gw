@@ -25,6 +25,18 @@ import {
 import { appendLedgerJournal, hasLedgerJournal, readLedgerJournal } from "./ledger-journal.js";
 import { CURRENT_VERSION } from "./version.js";
 import {
+  defaultSanitizeOptions,
+  isValidStoredIssueReport,
+  ISSUE_REPORT_STATUSES,
+  osFamily,
+  sameReportTitle,
+  sanitizeIssueReport,
+  type IssueReport,
+  type IssueReportInput,
+  type IssueReportStatus
+} from "./issue-report.js";
+import { buildIssueSubmission, parseSubmittedIssueUrl, type IssueSubmission } from "./issue-submit.js";
+import {
   BrowserEnrollmentError,
   cleanCapturedValue,
   clampIntentTtl,
@@ -138,6 +150,15 @@ const emptyStore = (): StoreFile => ({
   approvalGrants: [],
   approvalPolicyRules: []
 });
+
+export interface FileIssueReportResult {
+  merged: boolean;
+  report: IssueReport;
+  replaced: string[];
+}
+
+const ISSUE_REPORT_REPEAT_WINDOW_MS = 24 * 60 * 60 * 1000;
+const MAX_ISSUE_REPORTS = 500;
 
 export interface AddSecretInput {
   name: string;
@@ -1531,6 +1552,128 @@ export class SecretStore {
     return kept;
   }
 
+  async fileIssueReport(
+    input: IssueReportInput,
+    agentContext: AgentIdentityContext = {}
+  ): Promise<FileIssueReportResult> {
+    const sanitized = await sanitizeIssueReport(input, await this.issueGuardOptions());
+    const agent = requestAgentIdentity("", agentContext);
+
+    return this.mutate((store) => {
+      const now = new Date();
+      const nowIso = now.toISOString();
+      const reports = store.issueReports || [];
+      const repeat = reports.find((item) => item.status === "open"
+        && item.agentName === agent.name
+        && sameReportTitle(item.title, sanitized.report.title)
+        && now.getTime() - Date.parse(item.lastReportedAt) < ISSUE_REPORT_REPEAT_WINDOW_MS);
+
+      if (repeat) {
+        repeat.repeatCount += 1;
+        repeat.lastReportedAt = nowIso;
+        repeat.updatedAt = nowIso;
+        store.audit.push(audit("issue_report.repeated", `Issue ${repeat.id} (${repeat.kind}) repeated by ${agent.name}.`));
+        return { merged: true, report: structuredClone(repeat), replaced: sanitized.replaced };
+      }
+
+      const report: IssueReport = {
+        id: shortId("rpt"),
+        ...sanitized.report,
+        status: "open",
+        agentName: agent.name,
+        sgwVersion: CURRENT_VERSION,
+        osFamily: osFamily(),
+        createdAt: nowIso,
+        updatedAt: nowIso,
+        lastReportedAt: nowIso,
+        repeatCount: 1
+      };
+      reports.push(report);
+      store.issueReports = pruneIssueReports(reports);
+      store.audit.push(audit("issue_report.filed", `Issue ${report.id} (${report.kind}) filed by ${agent.name}.`));
+      return { merged: false, report: structuredClone(report), replaced: sanitized.replaced };
+    });
+  }
+
+  private async issueGuardOptions() {
+    let matcher: Awaited<ReturnType<SecretStore["storedSecretMatcher"]>> = null;
+    try {
+      matcher = await this.storedSecretMatcher();
+    } catch {
+      // a locked store still takes issues; the shape checks run either way
+      matcher = null;
+    }
+    return {
+      ...defaultSanitizeOptions(),
+      isStoredSecret: matcher ? (value: string) => Boolean(matcher!(value)) : undefined
+    };
+  }
+
+  // Builds the prefilled GitHub link from the stored record only. Changes nothing.
+  async prepareIssueSubmission(id: string): Promise<IssueSubmission> {
+    const report = await this.getIssueReport(id);
+    return buildIssueSubmission(report, await this.issueGuardOptions());
+  }
+
+  async markIssueSubmitted(id: string): Promise<IssueReport> {
+    // refuse here too, so a direct API call cannot mark something the guard would stop
+    await this.prepareIssueSubmission(id);
+    return this.mutate((store) => {
+      const found = (store.issueReports || []).find((item) => item.id === id);
+      if (!found) throw new Error(`Unknown issue: ${id}`);
+      const nowIso = new Date().toISOString();
+      found.status = "submitted";
+      found.submittedAt = nowIso;
+      found.updatedAt = nowIso;
+      store.audit.push(audit("issue_report.submitted", `Issue ${found.id} opened on GitHub for submission.`));
+      return structuredClone(found);
+    });
+  }
+
+  async linkIssueUrl(id: string, url: unknown): Promise<IssueReport> {
+    const canonical = parseSubmittedIssueUrl(url);
+    return this.mutate((store) => {
+      const found = (store.issueReports || []).find((item) => item.id === id);
+      if (!found) throw new Error(`Unknown issue: ${id}`);
+      const nowIso = new Date().toISOString();
+      found.issueUrl = canonical;
+      if (found.status === "open") found.status = "submitted";
+      if (!found.submittedAt) found.submittedAt = nowIso;
+      found.updatedAt = nowIso;
+      store.audit.push(audit("issue_report.linked", `Issue ${found.id} linked to ${canonical}.`));
+      return structuredClone(found);
+    });
+  }
+
+  async listIssueReports(status?: IssueReportStatus): Promise<IssueReport[]> {
+    const store = await this.read();
+    const reports = (store.issueReports || []).filter((item) => !status || item.status === status);
+    return structuredClone(reports).sort((a, b) => b.lastReportedAt.localeCompare(a.lastReportedAt));
+  }
+
+  async getIssueReport(id: string): Promise<IssueReport> {
+    const store = await this.read();
+    const found = (store.issueReports || []).find((item) => item.id === id);
+    if (!found) throw new Error(`Unknown issue: ${id}`);
+    return structuredClone(found);
+  }
+
+  async setIssueReportStatus(id: string, status: IssueReportStatus): Promise<IssueReport> {
+    if (!ISSUE_REPORT_STATUSES.includes(status)) {
+      throw new Error(`Report status must be one of: ${ISSUE_REPORT_STATUSES.join(", ")}.`);
+    }
+    return this.mutate((store) => {
+      const found = (store.issueReports || []).find((item) => item.id === id);
+      if (!found) throw new Error(`Unknown issue: ${id}`);
+      if (found.status === status) return structuredClone(found);
+      found.status = status;
+      found.updatedAt = new Date().toISOString();
+      if (status === "submitted" && !found.submittedAt) found.submittedAt = found.updatedAt;
+      store.audit.push(audit("issue_report.status", `Issue ${found.id} marked ${status}.`));
+      return structuredClone(found);
+    });
+  }
+
   async auditLog(): Promise<AuditEvent[]> {
     const store = await this.read();
     return store.audit;
@@ -2917,8 +3060,30 @@ function normalizeStoreFile(parsed: Partial<StoreFile>): StoreFile {
       ? parsed.approvalGrants.filter(isValidApprovalGrant)
       : [],
     approvalPolicyRules: storedApprovalPolicyRules(parsed.approvalPolicyRules),
-    ...storedBrowserEnrollmentState(parsed)
+    ...storedBrowserEnrollmentState(parsed),
+    ...storedIssueReports(parsed)
   };
+}
+
+function storedIssueReports(parsed: Partial<StoreFile>): Pick<StoreFile, "issueReports"> {
+  const reports = Array.isArray(parsed.issueReports) ? parsed.issueReports.filter(isValidStoredIssueReport) : [];
+  return reports.length ? { issueReports: reports } : {};
+}
+
+// Closed reports go first when the list is full. Open ones are what the user still has to read.
+function pruneIssueReports(reports: IssueReport[]): IssueReport[] {
+  if (reports.length <= MAX_ISSUE_REPORTS) return reports;
+  const byAge = [...reports].sort((a, b) => a.updatedAt.localeCompare(b.updatedAt));
+  const drop = new Set<string>();
+  for (const item of byAge) {
+    if (reports.length - drop.size <= MAX_ISSUE_REPORTS) break;
+    if (item.status !== "open") drop.add(item.id);
+  }
+  for (const item of byAge) {
+    if (reports.length - drop.size <= MAX_ISSUE_REPORTS) break;
+    drop.add(item.id);
+  }
+  return reports.filter((item) => !drop.has(item.id));
 }
 
 function storedBrowserEnrollmentState(parsed: Partial<StoreFile>): Pick<StoreFile, "browserEnrollments" | "browserEnrollmentRules"> {

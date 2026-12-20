@@ -207,6 +207,31 @@ s-gw run codex -- --ask-for-approval never
 
 MCP registration does not intercept every prompt, file read, shell, or environment variable. See [agent integration](docs/integrations.md) and the [agent profile matrix](docs/agents.md) for the supported paths and current limitations.
 
+## s-gw Issues
+
+When an agent runs into a credential problem it cannot solve (a bug, a missing capability, a confusing or blocking behaviour), it files an s-gw issue with the `sgw_report_issue` MCP tool instead of working around s-gw. The skill and MCP instructions tell agents:
+
+> If you hit a problem or a missing capability with credentials or s-gw, file an s-gw issue with sgw_report_issue as a fix or feature request. Describe the issue and the steps to reproduce in plain words. Never include secret values, code, file contents, personal data, hostnames or paths. Do not work around s-gw to get past the problem.
+
+Issues are stored in the local s-gw store. Each one holds a kind (`fix` or `feature`), a title, what happened or what is missing, steps to reproduce, expected and actual results, and optionally what was tried. s-gw adds only its version, the OS family, the agent name and the time.
+
+s-gw enforces the privacy rules itself. It refuses an issue that contains anything the secret scanner recognizes, a value matching a stored credential, private key material, long token-like strings, code blocks, multi-line code or stack traces, and says what to remove so the agent can rewrite it. It replaces email addresses, home directory paths and usernames, IP addresses, hostnames, URLs (only the scheme is kept) and handle IDs with placeholders, caps field lengths, and returns the exact saved text. A repeat of an open issue with the same title from the same agent within a day raises its repeat count instead of adding a new record.
+
+### Submitting an issue
+
+Only a person can submit. In the console, open **Issues** and choose **Submit** on a row or in the detail panel. s-gw shows the exact title and body that will leave the machine, with a reminder that GitHub issues are public, and runs the privacy guard again on that text. **Open on GitHub** opens a prefilled new-issue page on `github.com/sgateway/s-gw` in your browser. You review it there and post it under your own account. s-gw holds no GitHub token, makes no network call, and the destination is fixed in code. A body too long for a GitHub link is trimmed with a note, and **Copy body** gives you the full text. The body ends with "Filed from s-gw VERSION on OS"; the agent name and machine details are not included. After you post it, paste the created issue URL to link it.
+
+Agents cannot submit: the MCP tool only files issues. From a terminal:
+
+```bash
+s-gw issues list --status open
+s-gw issues show ISSUE_ID
+s-gw issues export ISSUE_ID          # Markdown to review by hand
+s-gw issues submit ISSUE_ID          # prints the prefilled GitHub link; opens it in an interactive terminal
+s-gw issues status ISSUE_ID done     # open, submitted, done or dismissed
+s-gw issues link ISSUE_ID https://github.com/sgateway/s-gw/issues/123
+```
+
 ## Example Request Flow
 
 1. An agent sees `s-gw:credential:prod-readonly` and asks to run `aws sts get-caller-identity`.
