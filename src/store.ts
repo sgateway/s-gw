@@ -2,11 +2,12 @@ import { assertHttpDestination, buildHttpRequestAction, SGW_HTTP_COMMAND } from 
 import { parseAllowedDestination } from "./destinations.js";
 import { createHash, randomUUID } from "node:crypto";
 import { constants } from "node:fs";
+import { realpathSync } from "node:fs";
 import { access, chmod, lstat, mkdir, open, readFile, readdir, rename, rm, rmdir, stat, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { decryptSecret, encryptSecret, fingerprintSecret, shortId } from "./crypto.js";
 import { agentNameFromReason, requestAgentIdentity, requestAgentName, type AgentIdentity, type AgentIdentityContext } from "./agent-context.js";
-import { normalizeSha256, sha256OfHelper } from "./helper-pin.js";
+import { normalizeSha256, readHelperBytes, sha256OfHelper } from "./helper-pin.js";
 import { isAbsoluteCommand, resolveCommandExecutable, verifyPinnedCommand } from "./command-path.js";
 import { normalizeOnePasswordReference, readOnePasswordReference } from "./onepassword.js";
 import {
@@ -66,6 +67,7 @@ import type {
   ApprovalSettings,
   AgentIdentitySource,
   AuditEvent,
+  ArgPin,
   CommandAction,
   CommandEnvBinding,
   ExecutionSummary,
@@ -124,6 +126,7 @@ const approvalPolicyConditionFields: Array<keyof ApprovalPolicyConditions> = [
   "commands",
   "resolvedCommands",
   "commandSha256s",
+  "argSha256s",
   "injectEnvs",
   "workingDirs",
   "sshTargets",
@@ -3538,7 +3541,7 @@ function executionAdmissionContext(
   const loginSessionId = currentLoginSessionId();
   assertActionAllowed(secret, normalizedAction);
   assertBoundHandlesAllowed(store, handle, normalizedAction);
-  const admittedAction = pinHelperDigest(store, secret, actionForAdmission(normalizedAction));
+  const admittedAction = pinHelperDigest(store, secret, agent.name, now, actionForAdmission(normalizedAction));
   assertCredentialBackedExecutableAllowed(admittedAction);
   const policyRule = matchingApprovalPolicyRuleForAction(store, secret, admittedAction, agent.name, now);
   const grant = activeApprovalGrant(store, handle, admittedAction, agent.name, now, loginSessionId);
@@ -3997,6 +4000,9 @@ function approvalActionKey(handle: string, action: CommandAction): string {
     command: normalizeCommandGrant(normalized.command),
     resolvedCommand: normalized.kind === "env_command" ? normalized.resolvedCommand || "" : "",
     ...(normalized.kind === "env_command" && normalized.commandSha256 ? { commandSha256: normalized.commandSha256 } : {}),
+    ...(normalized.kind === "env_command" && normalized.argPins?.length
+      ? { argPins: normalized.argPins.map((pin) => ({ index: pin.index, path: pin.path || "", sha256: pin.sha256 })) }
+      : {}),
     ...(normalized.kind === "env_command" ? { args: normalized.args } : {}),
     injectEnv: normalized.injectEnv,
     env: normalized.env || [],
@@ -4150,6 +4156,10 @@ function approvalPolicyMatches(
         !policyAllowsAnyEnvCommand(rule.conditions)) {
       return false;
     }
+    if (conditions.argSha256s?.length) {
+      const have = [...new Set((action.argPins || []).map((pin) => pin.sha256))].sort().join(",");
+      if (have !== [...new Set(conditions.argSha256s)].sort().join(",")) return false;
+    }
     if (conditions.commandSha256s?.length &&
         (!action.commandSha256 || !conditions.commandSha256s.includes(action.commandSha256))) {
       return false;
@@ -4158,7 +4168,7 @@ function approvalPolicyMatches(
         (!resolved || !conditions.resolvedCommands.some((candidate) => samePolicyExecutable(candidate, resolved)))) {
       return false;
     }
-  } else if (conditions.resolvedCommands?.length || conditions.commandSha256s?.length) {
+  } else if (conditions.resolvedCommands?.length || conditions.commandSha256s?.length || conditions.argSha256s?.length) {
     return false;
   }
   if (conditions.injectEnvs?.length) {
@@ -4406,6 +4416,7 @@ function scopedAllowPolicyInput(request: RequestRecord, agent: string): AddAppro
       commands: [action.command],
       resolvedCommands: action.kind === "env_command" ? [action.resolvedCommand!] : [],
       ...(action.kind === "env_command" && action.commandSha256 ? { commandSha256s: [action.commandSha256] } : {}),
+      ...(action.kind === "env_command" && action.argPins?.length ? { argSha256s: action.argPins.map((pin) => pin.sha256) } : {}),
       injectEnvs,
       workingDirs: action.workingDir ? [action.workingDir] : [],
       sshTargets: action.ssh?.target ? [action.ssh.target] : [],
@@ -4471,6 +4482,12 @@ function normalizeApprovalPolicyConditions(
   if (input && hasOwn(input, "commandSha256s")) {
     const digests = policyStringValues(input.commandSha256s, "commandSha256s", strict);
     normalized.commandSha256s = strict
+      ? digests.map(normalizeSha256)
+      : digests.map((digest) => { try { return normalizeSha256(digest); } catch { return ""; } }).filter(Boolean);
+  }
+  if (input && hasOwn(input, "argSha256s")) {
+    const digests = policyStringValues(input.argSha256s, "argSha256s", strict);
+    normalized.argSha256s = strict
       ? digests.map(normalizeSha256)
       : digests.map((digest) => { try { return normalizeSha256(digest); } catch { return ""; } }).filter(Boolean);
   }
@@ -4933,6 +4950,7 @@ function normalizeAction(action: CommandAction): CommandAction {
     command: action.command,
     resolvedCommand: action.resolvedCommand,
     ...(action.commandSha256 ? { commandSha256: normalizeSha256(action.commandSha256) } : {}),
+    ...(action.argPins?.length ? { argPins: normalizeArgPins(action.argPins) } : {}),
     args: Array.isArray(action.args) ? action.args : [],
     injectEnv: action.injectEnv,
     env: normalizeEnvBindings(action.env),
@@ -4949,28 +4967,129 @@ function actionForAdmission(action: CommandAction): CommandAction {
   };
 }
 
-// Binds the helper's content digest to the action when the handle pins it, the caller asked for a pin,
-// or a saved policy matches on digests. Unpinned actions with no digest policy are left exactly as before.
-function pinHelperDigest(store: StoreFile, secret: SecretRecord, action: CommandAction): CommandAction {
+// Binds helper content digests to the action. Owner pins on the primary handle or any bound handle can
+// never be bypassed; a request digest or a digest policy that is otherwise applicable can add one.
+// Requests no pin or digest policy applies to are left exactly as before.
+function pinHelperDigest(
+  store: StoreFile,
+  secret: SecretRecord,
+  agentName: string,
+  nowIso: string,
+  action: CommandAction
+): CommandAction {
   if (action.kind !== "env_command" || !action.resolvedCommand) return action;
   const grant = normalizeCommandGrant(action.command);
-  const handlePin = secret.policy.commandSha256?.[grant];
-  if (handlePin && action.commandSha256 && handlePin !== action.commandSha256) {
-    throw new Error(`The requested SHA-256 does not match the digest pinned for ${grant} on this handle.`);
+  const owners = [secret, ...(action.env || []).map((binding) => store.secrets.find((item) => item.handle === binding.handle))]
+    .filter((item): item is SecretRecord => Boolean(item));
+  const ownerPins = [...new Set(owners.map((item) => item.policy.commandSha256?.[grant]).filter(Boolean) as string[])];
+  if (ownerPins.length > 1) {
+    throw new Error(`Handles bound to this request pin different SHA-256 digests for ${grant}.`);
   }
-  const wanted = handlePin || action.commandSha256;
-  const rulesUseDigests = (store.approvalPolicyRules || []).some(
-    (rule) => rule.enabled && rule.conditions.commandSha256s?.length
-  );
-  if (!wanted && !rulesUseDigests) return action;
+  const ownerPin = ownerPins[0];
+  if (ownerPin && action.commandSha256 && ownerPin !== action.commandSha256) {
+    throw new Error(`The requested SHA-256 does not match the digest pinned for ${grant} on a bound handle.`);
+  }
+  const wanted = ownerPin || action.commandSha256;
 
-  const actual = sha256OfHelper(action.resolvedCommand);
-  if (wanted && actual !== wanted) {
+  let digest = wanted;
+  if (!digest && digestRulesApplicable(store, secret, action, agentName, nowIso)) {
+    try {
+      digest = sha256OfHelper(action.resolvedCommand);
+    } catch {
+      digest = undefined; // unsupported or oversized here: the digest policy cannot apply, behaviour as before
+    }
+  }
+
+  let pinned: CommandAction = action;
+  if (digest) {
+    const actual = sha256OfHelper(action.resolvedCommand);
+    if (wanted && actual !== wanted) {
+      throw new Error(
+        `Helper ${action.resolvedCommand} does not match its pinned SHA-256 (pinned ${wanted}, found ${actual}).`
+      );
+    }
+    pinned = { ...action, commandSha256: wanted || actual };
+  }
+
+  const argPins = action.argPins?.length ? resolveArgPins(action) : undefined;
+  if (argPins) pinned = { ...pinned, argPins };
+  if (wanted && !argPins && interpreterNames.test(path.basename(action.resolvedCommand))) {
     throw new Error(
-      `Helper ${action.resolvedCommand} does not match its pinned SHA-256 (pinned ${wanted}, found ${actual}).`
+      `A SHA-256 pin on ${path.basename(action.resolvedCommand)} covers only the interpreter, not the script it runs. ` +
+      `Pin the script argument with --arg-sha256 INDEX=SHA256, or remove the executable pin.`
     );
   }
-  return { ...action, commandSha256: wanted || actual };
+  return pinned;
+}
+
+function digestRulesApplicable(
+  store: StoreFile,
+  secret: SecretRecord,
+  action: CommandAction,
+  agentName: string,
+  nowIso: string
+): boolean {
+  const bindings = policyEnvBindingsForAction(secret.handle, action);
+  return (store.approvalPolicyRules || []).some((rule) => {
+    if (!rule.enabled || !isValidApprovalPolicyRule(rule) || (rule.expiresAt && rule.expiresAt <= nowIso)) return false;
+    if (!rule.conditions.commandSha256s?.length) return false;
+    return approvalPolicyMatches(
+      { ...rule, conditions: { ...rule.conditions, commandSha256s: [] } },
+      secret,
+      action,
+      agentName,
+      bindings
+    );
+  });
+}
+
+// Each pinned argument must be an existing regular file whose bytes hash to the pin. The canonical path
+// is recorded so execution stages exactly the file that was checked, whatever the later cwd.
+function resolveArgPins(action: CommandAction): ArgPin[] {
+  const base = action.workingDir ? path.resolve(action.workingDir) : process.cwd();
+  return normalizeArgPins(action.argPins || []).map((pin) => {
+    const arg = action.args[pin.index];
+    if (typeof arg !== "string" || !arg) {
+      throw new Error(`Argument ${pin.index} does not exist, so it cannot be pinned.`);
+    }
+    const canonical = realpathSync(path.resolve(base, arg));
+    const actual = readHelperBytes(canonical).sha256;
+    if (actual !== pin.sha256) {
+      throw new Error(`Argument ${pin.index} (${canonical}) does not match its pinned SHA-256 (pinned ${pin.sha256}, found ${actual}).`);
+    }
+    return { index: pin.index, sha256: pin.sha256, path: canonical };
+  });
+}
+
+// Execution-time check: a pin added to any bound handle after approval must not be skipped by an
+// older, unpinned approved action.
+export function assertHandlePinsHonored(secret: SecretRecord, action: CommandAction): void {
+  if (action.kind !== "env_command") return;
+  const pin = secret.policy.commandSha256?.[normalizeCommandGrant(action.command)];
+  if (pin && action.commandSha256 !== pin) {
+    throw new Error(
+      `Handle ${secret.handle} now pins ${action.command} to a SHA-256 that this approved request does not carry. Create a new request.`
+    );
+  }
+}
+
+const maxArgPins = 8;
+const interpreterNames = /^(python[\d.]*|pypy[\d.]*|node(js)?|deno|bun|ruby|perl|php|lua[\d.]*|Rscript|bash|sh|zsh|dash|ksh|fish|pwsh|env)$/i;
+
+function normalizeArgPins(pins: ArgPin[]): ArgPin[] {
+  if (!Array.isArray(pins) || pins.length > maxArgPins) {
+    throw new Error(`At most ${maxArgPins} argument pins are supported.`);
+  }
+  const seen = new Set<number>();
+  const out: ArgPin[] = [];
+  for (const pin of pins) {
+    if (!Number.isInteger(pin?.index) || pin.index < 0 || seen.has(pin.index)) {
+      throw new Error("Argument pins need distinct, non-negative argument indexes.");
+    }
+    seen.add(pin.index);
+    out.push({ index: pin.index, sha256: normalizeSha256(pin.sha256), ...(pin.path ? { path: pin.path } : {}) });
+  }
+  return out.sort((a, b) => a.index - b.index);
 }
 
 function actionReadyForExecution(action: CommandAction, allowLegacyAbsolute = false): CommandAction {

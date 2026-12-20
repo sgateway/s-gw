@@ -50,6 +50,7 @@ export interface ApprovalPolicyConditions {
   commands?: string[];
   resolvedCommands?: string[];
   commandSha256s?: string[];
+  argSha256s?: string[];
   injectEnvs?: string[];
   workingDirs?: string[];
   sshTargets?: string[];
@@ -176,11 +177,19 @@ export interface CommandEnvBinding {
   injectEnv: string;
 }
 
+export interface ArgPin {
+  index: number;
+  sha256: string;
+  path?: string;
+}
+
 export interface CommandAction {
   kind: ApprovalPolicyActionKind;
   command: string;
   resolvedCommand?: string;
   commandSha256?: string;
+  // Script or other file arguments pinned by content; execution runs a private copy of each.
+  argPins?: ArgPin[];
   args: string[];
   injectEnv: string;
   env?: CommandEnvBinding[];
