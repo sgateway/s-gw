@@ -6,6 +6,7 @@ import type { AddressInfo } from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
+import ts from "typescript";
 import { KNOWN_COMMANDS, suggestCommands, unknownCommandMessage } from "../src/command-suggest.js";
 import { CURRENT_VERSION } from "../src/version.js";
 
@@ -21,6 +22,99 @@ function fakeAwsAccessKey(): string {
 }
 
 describe("command suggestions", () => {
+  it("covers the public command branches in the main dispatcher", async () => {
+    const source = ts.createSourceFile("cli.ts", await readFile(path.join(repoRoot, "src/cli.ts"), "utf8"), ts.ScriptTarget.Latest, true);
+    const main = source.statements.find((node): node is ts.FunctionDeclaration => ts.isFunctionDeclaration(node) && node.name?.text === "main");
+    expect(main?.body).toBeDefined();
+    for (const statement of main!.body!.statements) {
+      if (!ts.isIfStatement(statement)) continue;
+      const values: Record<string, string[]> = { first: [], second: [], third: [] };
+      const visit = (node: ts.Node) => {
+        if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.EqualsEqualsEqualsToken && ts.isIdentifier(node.left) && ts.isStringLiteral(node.right)) {
+          values[node.left.text]?.push(node.right.text);
+        }
+        ts.forEachChild(node, visit);
+      };
+      visit(statement.expression);
+      for (const first of values.first.filter((value) => !value.startsWith("__") && !value.startsWith("-"))) {
+        if (!values.second.length || values.second.some((value) => value.startsWith("-"))) {
+          expect(KNOWN_COMMANDS.some((command) => command === first || command.startsWith(`${first} `)), first).toBe(true);
+          continue;
+        }
+        for (const second of values.second) {
+          const variants = values.third.length ? values.third.map((third) => `${first} ${second} ${third}`) : [`${first} ${second}`];
+          for (const command of variants) expect(KNOWN_COMMANDS, command).toContain(command);
+        }
+      }
+    }
+  });
+
+  it("covers subcommands handled outside the main dispatcher", async () => {
+    const source = ts.createSourceFile("cli.ts", await readFile(path.join(repoRoot, "src/cli.ts"), "utf8"), ts.ScriptTarget.Latest, true);
+    const handlers: Record<string, string[]> = {
+      handleServiceCommand: ["service"],
+      handleMenuBarCommand: ["menubar", "helper"],
+      handleOnePasswordCommand: ["onepassword"],
+      handleSshCommand: ["ssh"],
+      handleAwsCommand: ["aws"],
+      handleApprovalCommand: ["approval"],
+      handleApprovalPolicyCommand: ["approval policy", "approval policies"],
+      handleAppCommand: ["app"],
+      handleGuardCommand: ["guard"]
+    };
+    for (const [name, prefixes] of Object.entries(handlers)) {
+      const fn = source.statements.find((node): node is ts.FunctionDeclaration => ts.isFunctionDeclaration(node) && node.name?.text === name);
+      expect(fn?.body, name).toBeDefined();
+      const visit = (node: ts.Node) => {
+        if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.EqualsEqualsEqualsToken && ts.isIdentifier(node.left) && node.left.text === "action" && ts.isStringLiteral(node.right)) {
+          for (const prefix of prefixes) {
+            const command = `${prefix} ${node.right.text}`;
+            expect(KNOWN_COMMANDS.some((candidate) => candidate === command || candidate.startsWith(`${command} `)), command).toBe(true);
+          }
+        }
+        ts.forEachChild(node, visit);
+      };
+      visit(fn!.body!);
+    }
+    const browserSource = ts.createSourceFile("browser-enrollment-cli.ts", await readFile(path.join(repoRoot, "src/browser-enrollment-cli.ts"), "utf8"), ts.ScriptTarget.Latest, true);
+    const browser = browserSource.statements.find((node): node is ts.FunctionDeclaration => ts.isFunctionDeclaration(node) && node.name?.text === "handleBrowserEnrollmentCommand");
+    expect(browser?.body).toBeDefined();
+    const visitBrowser = (node: ts.Node) => {
+      if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.EqualsEqualsEqualsToken && ts.isIdentifier(node.left) && ts.isStringLiteral(node.right)) {
+        const prefix = node.left.text === "sub" ? "browser-enrollment" : node.left.text === "target" ? "browser-enrollment policy" : undefined;
+        if (prefix) {
+          const command = `${prefix} ${node.right.text}`;
+          expect(KNOWN_COMMANDS.some((candidate) => candidate === command || candidate.startsWith(`${command} `)), command).toBe(true);
+        }
+      }
+      ts.forEachChild(node, visitBrowser);
+    };
+    visitBrowser(browser!.body!);
+  });
+
+  it.each([
+    ["allow-command", "secret allow-command"],
+    ["allow-destination", "secret allow-destination"],
+    ["set-inject-env", "secret set-inject-env"],
+    ["add-keychain", "secret add-keychain"],
+    ["env-command", "run env-command"]
+  ])("includes %s in the catalog", (_verb, command) => {
+    expect(KNOWN_COMMANDS).toContain(command);
+  });
+
+  it("suggests the missing noun and a misspelled subcommand", () => {
+    expect(suggestCommands(["allow-command", "synthetic-handle"])[0]).toBe("secret allow-command");
+    expect(suggestCommands(["secret", "allow-comand", "synthetic-handle"])[0]).toBe("secret allow-command");
+  });
+
+  it("does not put positional input into the error or affect the suggestion", () => {
+    const sensitive = "synthetic-private-value-123";
+    const message = unknownCommandMessage(["secret", "allow-comand", sensitive]);
+    expect(message).not.toContain(sensitive);
+    expect(message).not.toContain("allow-comand");
+    expect(message).toContain("s-gw secret allow-command");
+    expect(unknownCommandMessage(["allow-command", sensitive])).not.toContain(sensitive);
+  });
   it("maps a one-letter status typo to status", () => {
     expect(suggestCommands(["statu"])).toContain("status");
   });
@@ -111,6 +205,26 @@ describe("desktop instance identity command", () => {
 });
 
 describe("CLI unknown-command behavior (end to end)", () => {
+  it.each([
+    ["allow-command", "synthetic-private-handle"],
+    ["secret", "allow-comand", "synthetic-private-handle"]
+  ])("suggests the intended command without printing positional input: %s", (...args) => {
+    try {
+      runCliSync(["src/cli.ts", ...args], {
+        cwd: repoRoot,
+        env: { ...process.env, SGW_DISABLE_UPDATE_CHECK: "1" },
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "pipe"]
+      });
+      throw new Error("Expected the CLI to reject the unknown command");
+    } catch (error) {
+      const err = error as { status?: number; stderr?: string };
+      expect(err.status).toBe(1);
+      expect(err.stderr).toContain("s-gw secret allow-command");
+      expect(err.stderr).not.toContain("synthetic-private-handle");
+    }
+  });
+
   it.each(["--help", "-h"])("prints setup help for %s without running setup", async (helpFlag) => {
     const root = await mkdtemp(path.join(os.tmpdir(), "sgw-cli-setup-help-"));
     const home = path.join(root, "home");
