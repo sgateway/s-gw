@@ -1460,7 +1460,7 @@ async function handleServiceCommand(
       printJson(await uninstallWindowsLoginService());
       return;
     }
-    throw new Error("service requires install, start, stop, status, or uninstall.");
+    throw new Error(`service requires install, start, stop, status, or uninstall.${action ? ` ${unknownCommandMessage(["service", action])}` : ""}`);
   }
 
   if (process.platform === "linux") {
@@ -1487,7 +1487,7 @@ async function handleServiceCommand(
       printJson(await uninstallSystemdUserService());
       return;
     }
-    throw new Error("service requires install, start, stop, status, or uninstall.");
+    throw new Error(`service requires install, start, stop, status, or uninstall.${action ? ` ${unknownCommandMessage(["service", action])}` : ""}`);
   }
 
   if (action === "install") {
@@ -1520,7 +1520,7 @@ async function handleServiceCommand(
     return;
   }
 
-  throw new Error("service requires install, start, stop, status, or uninstall.");
+  throw new Error(`service requires install, start, stop, status, or uninstall.${action ? ` ${unknownCommandMessage(["service", action])}` : ""}`);
 }
 
 async function handleMenuBarCommand(
@@ -2035,7 +2035,7 @@ async function handleApprovalCommand(
     return;
   }
 
-  throw new Error("approval requires settings/get, grants/list, policy, revoke, clear, or set.");
+  throw new Error(`approval requires settings/get, grants/list, policy, revoke, clear, or set. ${unknownCommandMessage(["approval", action, ...(target ? [target] : [])])}`);
 }
 
 async function handleApprovalPolicyCommand(
@@ -2103,7 +2103,7 @@ async function handleApprovalPolicyCommand(
     return;
   }
 
-  throw new Error("approval policy requires list, add, update, arrange, delete, enable, or disable.");
+  throw new Error(`approval policy requires list, add, update, arrange, delete, enable, or disable. ${unknownCommandMessage(["approval", "policy", action])}`);
 }
 
 const approvalPolicyUpdateFlags = [

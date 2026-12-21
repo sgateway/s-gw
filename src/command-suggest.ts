@@ -2,7 +2,7 @@
 // `s-gw secrets list`). Kept out of cli.ts so it can be unit-tested without importing
 // the CLI entry point, which runs main() on import.
 
-// The full vocabulary of top-level + two-word commands.
+// Public commands and their aliases.
 export const KNOWN_COMMANDS = [
   "init",
   "setup",
@@ -116,22 +116,22 @@ export const KNOWN_COMMANDS = [
 ];
 
 export function unknownCommandMessage(command: string[]): string {
-  const typed = command[0] || "";
   const suggestions = suggestCommands(command);
   const tail = suggestions.length
     ? ` Did you mean: ${suggestions.map((s) => `s-gw ${s}`).join(", ")}? Run \`s-gw help\` for all commands.`
     : " Run `s-gw help` to see all commands.";
-  return `Unknown command: ${typed}.${tail}`;
+  return `Unknown command.${tail}`;
 }
 
 // Ignore trailing arguments while scoring each command's own number of words.
 export function suggestCommands(command: string[], limit = 3): string[] {
-  const typed = (command[0] || "").trim().toLowerCase();
+  const input = command.slice(0, 3).map((word) => word.slice(0, 128).toLowerCase());
+  const typed = (input[0] || "").trim();
   if (!typed) {
     return [];
   }
 
-  const first = (command[0] || "").toLowerCase();
+  const first = typed;
   if (command.length === 1 && !KNOWN_COMMANDS.includes(first)) {
     const sameNoun = KNOWN_COMMANDS.filter((candidate) => candidate.startsWith(`${first} `));
     const closeStandalone = KNOWN_COMMANDS.some((candidate) => !candidate.includes(" ") && editDistance(first, candidate) <= 1);
@@ -140,16 +140,23 @@ export function suggestCommands(command: string[], limit = 3): string[] {
 
   const scored = KNOWN_COMMANDS.map((candidate) => {
     const words = candidate.split(" ");
-    const phrase = command.slice(0, words.length).join(" ").toLowerCase();
+    const phrase = input.slice(0, words.length).join(" ");
     let distance = editDistance(phrase, candidate);
     if (words.length === 1) distance = editDistance(first, candidate);
-    if (words.length === 2 && first !== words[0]) {
-      distance = Math.min(distance, editDistance(first, words[1]) + 1);
+    if (words.length > 1 && first !== words[0]) {
+      const withoutNoun = input.slice(0, words.length - 1).join(" ");
+      distance = Math.min(distance, editDistance(withoutNoun, words.slice(1).join(" ")) + 1);
     }
-    return { candidate, distance };
-  }).sort((a, b) => a.distance - b.distance);
+    return { candidate, distance, sameNoun: words.length > 1 && words[0] === first };
+  });
 
   const threshold = Math.max(2, Math.ceil(typed.length / 3) + 1);
+  const hasCloseNoun = scored.some((entry) => entry.sameNoun && entry.distance <= threshold);
+  scored.sort((a, b) => {
+    if (hasCloseNoun && a.sameNoun !== b.sameNoun) return a.sameNoun ? -1 : 1;
+    return a.distance - b.distance;
+  });
+
   const best = scored[0]?.distance ?? Infinity;
   if (best <= threshold) {
     // Keep only suggestions within 1 edit of the best match so a clear winner

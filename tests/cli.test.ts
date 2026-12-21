@@ -17,6 +17,25 @@ function runCliSync(args: string[], options: ExecFileSyncOptionsWithStringEncodi
   return execFileSync(process.execPath, [tsxCli, ...args], options);
 }
 
+function isolatedCliEnv(root: string): NodeJS.ProcessEnv {
+  return {
+    PATH: process.env.PATH,
+    SystemRoot: process.env.SystemRoot,
+    TMPDIR: os.tmpdir(),
+    TEMP: os.tmpdir(),
+    TMP: os.tmpdir(),
+    HOME: root,
+    USERPROFILE: root,
+    XDG_CONFIG_HOME: path.join(root, "config"),
+    SGW_HOME: path.join(root, "state"),
+    SGW_RECOVERY_HOME: path.join(root, "recovery"),
+    SGW_TEST_HOME_ROOT: root,
+    SGW_TEST_MODE: "1",
+    SGW_DISABLE_KEYCHAIN: "1",
+    SGW_DISABLE_UPDATE_CHECK: "1"
+  };
+}
+
 function fakeAwsAccessKey(): string {
   return ["A", "KIA", "IOSFODNN7EXAMPLE"].join("");
 }
@@ -114,6 +133,7 @@ describe("command suggestions", () => {
     expect(message).not.toContain("allow-comand");
     expect(message).toContain("s-gw secret allow-command");
     expect(unknownCommandMessage(["allow-command", sensitive])).not.toContain(sensitive);
+    expect(suggestCommands(["allow-command", "x".repeat(500)])[0]).toBe("secret allow-command");
   });
   it("maps a one-letter status typo to status", () => {
     expect(suggestCommands(["statu"])).toContain("status");
@@ -156,7 +176,7 @@ describe("command suggestions", () => {
 
   it("builds an actionable unknown-command message", () => {
     const msg = unknownCommandMessage(["statu"]);
-    expect(msg).toMatch(/^Unknown command: statu\./);
+    expect(msg).toMatch(/^Unknown command\./);
     expect(msg).toContain("s-gw status");
     expect(msg).toContain("s-gw help");
   });
@@ -208,11 +228,12 @@ describe("CLI unknown-command behavior (end to end)", () => {
   it.each([
     ["allow-command", "synthetic-private-handle"],
     ["secret", "allow-comand", "synthetic-private-handle"]
-  ])("suggests the intended command without printing positional input: %s", (...args) => {
+  ])("suggests the intended command without printing positional input: %s", async (...args) => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "sgw-cli-suggestion-"));
     try {
       runCliSync(["src/cli.ts", ...args], {
         cwd: repoRoot,
-        env: { ...process.env, SGW_DISABLE_UPDATE_CHECK: "1" },
+        env: isolatedCliEnv(root),
         encoding: "utf8",
         stdio: ["ignore", "pipe", "pipe"]
       });
@@ -222,8 +243,54 @@ describe("CLI unknown-command behavior (end to end)", () => {
       expect(err.status).toBe(1);
       expect(err.stderr).toContain("s-gw secret allow-command");
       expect(err.stderr).not.toContain("synthetic-private-handle");
+    } finally {
+      await rm(root, { recursive: true, force: true });
     }
   });
+
+  it("handles suggestions and sensitive input without touching the real store", async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "sgw-cli-suggestion-cases-"));
+    const env = isolatedCliEnv(root);
+    const run = (args: string[]) => {
+      try {
+        return { status: 0, stdout: runCliSync(["src/cli.ts", ...args], { cwd: repoRoot, env, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }), stderr: "" };
+      } catch (error) {
+        const err = error as { status?: number; stdout?: string; stderr?: string };
+        return { status: err.status, stdout: err.stdout || "", stderr: err.stderr || "" };
+      }
+    };
+    const secret = "synthetic-private-value-123";
+    try {
+      expect(run(["browser-enrollment", "enable"]).status).toBe(0);
+      for (const args of [[secret], ["browser-enrollment", secret], ["browser-enrollment", "policy", secret]]) {
+        const result = run(args);
+        expect(result.status).toBe(1);
+        expect(result.stdout + result.stderr).not.toContain(secret);
+      }
+      for (const [args, expected] of [
+        [["service", "statuz"], "service status"],
+        [["approval", "polciy", "list"], "approval policy list"],
+        [["store", "backpu"], "store backup"],
+        [["policy", "list"], "approval policy list"],
+        [["keychain", "repai"], "unlock keychain repair"],
+        [["browser-enrollment", "policy", "lis"], "browser-enrollment policy list"]
+      ] as Array<[string[], string]>) {
+        const result = run(args);
+        expect(result.status).toBe(1);
+        expect(result.stderr).toContain(`Did you mean: s-gw ${expected}`);
+      }
+      const ambiguous = run(["run", "env-comand", "--dry-run"]);
+      const guard = run(["guard", "run", "env-comand", "--dry-run"]);
+      expect(ambiguous.status).toBe(guard.status);
+      expect(ambiguous.stderr).toBe(guard.stderr);
+      const validRun = run(["run", "codex", "--dry-run", "--command", process.execPath]);
+      const validGuard = run(["guard", "run", "codex", "--dry-run", "--command", process.execPath]);
+      expect(validRun.status).toBe(0);
+      expect(JSON.parse(validRun.stdout)).toEqual(JSON.parse(validGuard.stdout));
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  }, 30_000);
 
   it.each(["--help", "-h"])("prints setup help for %s without running setup", async (helpFlag) => {
     const root = await mkdtemp(path.join(os.tmpdir(), "sgw-cli-setup-help-"));
@@ -612,7 +679,7 @@ describe("CLI unknown-command behavior (end to end)", () => {
     }
 
     expect(code).toBe(1);
-    expect(stderr).toContain("s-gw error: Unknown command: statu");
+    expect(stderr).toContain("s-gw error: Unknown command.");
     expect(stderr).toContain("Did you mean: s-gw status");
   });
 
