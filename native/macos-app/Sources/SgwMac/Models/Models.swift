@@ -353,8 +353,14 @@ struct StatusPayload: Decodable, Hashable {
   var menuBarBinaryPath: PathStatus
   var storePath: String
   var consoleUrl: String
+  // Only sent by the CLI when console pairing is on.
+  var consolePairing: Bool?
   var unlock: UnlockStatus
   var launchAgents: LaunchAgents
+}
+
+struct ConsolePairCode: Decodable {
+  var code: String
 }
 
 struct SecretPolicy: Decodable, Hashable {

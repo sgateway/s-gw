@@ -14,6 +14,13 @@ import { getAgentCodeGuardPlan, listAgentProfiles, renderAgentMcpSnippet, resolv
 import { BROWSER_ENROLLMENT_HELP, handleBrowserEnrollmentCommand } from "./browser-enrollment-cli.js";
 import { unknownCommandMessage } from "./command-suggest.js";
 import { startConsoleServer } from "./console-server.js";
+import {
+  consolePairingSupported,
+  pairedLaunchUrl,
+  readConsoleSettings,
+  requestPairingCode,
+  writeConsoleSettings
+} from "./console-pairing.js";
 import { executeApprovedRequest, executeReusablePermit } from "./executor.js";
 import {
   buildEnvCommandAction,
@@ -64,7 +71,7 @@ import {
 import { onePasswordStatus, readOnePasswordReference } from "./onepassword.js";
 import { importOnePasswordItems, previewOnePasswordImport } from "./onepassword-import.js";
 import { installPackageUpdate, planPackageUpdate } from "./package-update.js";
-import { getSgwInstanceKey } from "./paths.js";
+import { getSgwHome, getSgwInstanceKey } from "./paths.js";
 import { SGW_SSH_SESSION_COMMAND, closeOwnedSshSession, defaultSshInjectEnv } from "./ssh.js";
 import { normalizeCommandGrant, SecretStore } from "./store.js";
 import {
@@ -182,6 +189,11 @@ async function main(): Promise<void> {
     return;
   }
 
+  if (first === "console" && second && ["pairing", "open", "launch-url", "pair-code"].includes(second)) {
+    await handleConsolePairingCommand(second, third, parsed.flags);
+    return;
+  }
+
   if (first === "console") {
     const host = getFlag(parsed.flags, "host") || "127.0.0.1";
     const port = numericFlag(parsed.flags, "port", 8718);
@@ -203,7 +215,7 @@ async function main(): Promise<void> {
     }
 
     if (!hasFlag(parsed.flags, "no-open")) {
-      await openBrowser(running.url);
+      await openBrowser(running.mintPairingCode ? pairedLaunchUrl(running.url, running.mintPairingCode()) : running.url);
     }
 
     process.stdout.write(`s-gw console running at ${running.url}\n`);
@@ -214,7 +226,9 @@ async function main(): Promise<void> {
   }
 
   if (first === "doctor" || first === "status") {
-    printJson(packageHealth(numericFlag(parsed.flags, "port", 8718)));
+    const health = packageHealth(numericFlag(parsed.flags, "port", 8718));
+    // Only present when pairing is on, so status output is unchanged for everyone else.
+    printJson(consolePairingOnForStatus() ? { ...health, consolePairing: true } : health);
     return;
   }
 
@@ -2292,7 +2306,7 @@ async function handleAppCommand(
     if (hasFlag(flags, "browser")) {
       const service = await ensureBrowserConsole(port);
       await waitForConsoleAuthority(consoleUrl);
-      await openBrowser(consoleUrl);
+      await openBrowser(await browserLaunchUrl(port, consoleUrl));
       printJson({ kind: "web-console", consoleUrl, service });
       return;
     }
@@ -2402,6 +2416,84 @@ async function handleGuardRun(
   process.exitCode = code;
 }
 
+function consolePairingOn(): boolean {
+  return readConsoleSettings(getSgwHome()).pairing;
+}
+
+// Status must keep working for the native apps even if the settings file is damaged;
+// report pairing as on then, because that is the side the console itself fails closed on.
+function consolePairingOnForStatus(): boolean {
+  let home: string;
+  try {
+    home = getSgwHome();
+  } catch {
+    return false;
+  }
+  try {
+    return readConsoleSettings(home).pairing;
+  } catch {
+    return true;
+  }
+}
+
+// The plain console URL unless pairing is on; then a one-time launch link from the running console.
+async function browserLaunchUrl(port: number, consoleUrl: string, pathname?: string): Promise<string> {
+  if (!consolePairingOn()) {
+    if (!pathname) return consoleUrl;
+    const plain = new URL(consoleUrl);
+    plain.pathname = pathname.startsWith("/") ? pathname : `/${pathname}`;
+    return plain.toString();
+  }
+  const code = await requestPairingCode(getSgwHome(), port);
+  return pairedLaunchUrl(consoleUrl, code, pathname);
+}
+
+async function handleConsolePairingCommand(
+  action: string,
+  value: string | undefined,
+  flags: Record<string, string | boolean | string[]>
+): Promise<void> {
+  if (action === "pairing") {
+    if (!value || value === "status") {
+      printJson({ pairing: consolePairingOn(), supported: consolePairingSupported() });
+      return;
+    }
+    if (value !== "on" && value !== "off") {
+      throw new Error("Use `s-gw console pairing on`, `off` or `status`.");
+    }
+    if (value === "on" && !consolePairingSupported()) {
+      throw new Error("Console pairing is available on macOS only for now.");
+    }
+    await writeConsoleSettings(getSgwHome(), { pairing: value === "on" });
+    printJson({
+      pairing: value === "on",
+      next: "Restart the console so it picks this up: run `s-gw stop`, then `s-gw start`."
+    });
+    return;
+  }
+
+  const { port, url: consoleUrl } = appConsoleEndpoint(flags);
+  const pathname = getFlag(flags, "path");
+  if (pathname && !/^\/[A-Za-z0-9/_-]*$/u.test(pathname)) {
+    throw new Error("--path must be a console path such as /approvals.");
+  }
+
+  if (action === "pair-code") {
+    if (!consolePairingOn()) throw new Error("Console pairing is off; the console does not use pairing codes.");
+    printJson({ code: await requestPairingCode(getSgwHome(), port), expiresInSeconds: 120 });
+    return;
+  }
+
+  const url = await browserLaunchUrl(port, consoleUrl, pathname);
+  if (action === "launch-url") {
+    printJson({ url });
+    return;
+  }
+
+  await openBrowser(url);
+  printJson({ kind: "web-console", consoleUrl, paired: consolePairingOn() });
+}
+
 async function openPreferredUi(port: number, consoleUrl: string) {
   if (process.platform === "win32" || process.platform === "linux") {
     try {
@@ -2419,7 +2511,7 @@ async function openPreferredUi(port: number, consoleUrl: string) {
   } catch {
     const service = await ensureBrowserConsole(port);
     await waitForConsoleAuthority(consoleUrl);
-    await openBrowser(consoleUrl);
+    await openBrowser(await browserLaunchUrl(port, consoleUrl));
     return { kind: "web-console", consoleUrl, service };
   }
 }
@@ -2521,6 +2613,10 @@ Commands:
   s-gw update install [--package PATH_OR_SPEC] [--dry-run]
   s-gw mcp
   s-gw console [--host 127.0.0.1] [--port 8718] [--no-open]
+  s-gw console pairing [status|on|off]
+  s-gw console open [--port 8718] [--path /approvals]
+  s-gw console launch-url [--port 8718] [--path /approvals]
+  s-gw console pair-code [--port 8718]
   s-gw app app-path
   s-gw app install
   s-gw app open [--port 8718] [--console-url URL] [--browser]

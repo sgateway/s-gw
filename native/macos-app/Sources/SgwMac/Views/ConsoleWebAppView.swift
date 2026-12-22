@@ -4,6 +4,14 @@ import WebKit
 
 struct ConsoleWebAppView: NSViewRepresentable {
   let url: URL
+  // Set only when console pairing is on: turns the URL into a one-time launch link.
+  var prepare: (@MainActor (URL) async -> URL)? = nil
+
+  func pairing(_ prepare: (@MainActor (URL) async -> URL)?) -> ConsoleWebAppView {
+    var copy = self
+    copy.prepare = prepare
+    return copy
+  }
 
   func makeCoordinator() -> Coordinator {
     Coordinator()
@@ -16,11 +24,13 @@ struct ConsoleWebAppView: NSViewRepresentable {
     webView.navigationDelegate = context.coordinator
     webView.allowsBackForwardNavigationGestures = true
     webView.underPageBackgroundColor = NSColor(red: 0.02, green: 0.04, blue: 0.07, alpha: 1)
+    context.coordinator.prepare = prepare
     context.coordinator.load(url, in: webView)
     return webView
   }
 
   func updateNSView(_ webView: WKWebView, context: Context) {
+    context.coordinator.prepare = prepare
     context.coordinator.load(url, in: webView)
   }
 
@@ -28,10 +38,12 @@ struct ConsoleWebAppView: NSViewRepresentable {
   final class Coordinator: NSObject, WKNavigationDelegate {
     private var requestedURL: URL?
     private var retryTask: Task<Void, Never>?
+    var prepare: (@MainActor (URL) async -> URL)?
+    private var prepareTask: Task<Void, Never>?
 
     func load(_ url: URL, in webView: WKWebView) {
       if requestedURL == url {
-        if webView.isLoading || webView.url == url || retryTask != nil {
+        if webView.isLoading || shownURL(webView) == url || retryTask != nil || prepareTask != nil {
           return
         }
       } else {
@@ -39,7 +51,31 @@ struct ConsoleWebAppView: NSViewRepresentable {
         retryTask = nil
         requestedURL = url
       }
-      webView.load(URLRequest(url: url))
+      start(url, in: webView)
+    }
+
+    private func shownURL(_ webView: WKWebView) -> URL? {
+      // A paired launch link differs from the requested URL only by its one-time fragment.
+      guard prepare != nil, let shown = webView.url,
+            var components = URLComponents(url: shown, resolvingAgainstBaseURL: false) else {
+        return webView.url
+      }
+      components.fragment = nil
+      return components.url
+    }
+
+    private func start(_ url: URL, in webView: WKWebView) {
+      guard let prepare else {
+        webView.load(URLRequest(url: url))
+        return
+      }
+      prepareTask?.cancel()
+      prepareTask = Task { @MainActor [weak self, weak webView] in
+        let target = await prepare(url)
+        guard let self, !Task.isCancelled else { return }
+        self.prepareTask = nil
+        webView?.load(URLRequest(url: target))
+      }
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
@@ -73,7 +109,7 @@ struct ConsoleWebAppView: NSViewRepresentable {
         }
         guard let self, let webView, let requestedURL else { return }
         retryTask = nil
-        webView.load(URLRequest(url: requestedURL))
+        start(requestedURL, in: webView)
       }
     }
   }

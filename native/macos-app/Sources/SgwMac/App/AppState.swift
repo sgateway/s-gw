@@ -581,7 +581,37 @@ final class AppState {
     guard let urlText = status?.consoleUrl, let url = URL(string: urlText) else {
       return
     }
+    if consolePairingEnabled {
+      Task { _ = await cli.run(arguments: ["console", "open", "--console-url", urlText]) }
+      return
+    }
     NSWorkspace.shared.open(url)
+  }
+
+  var consolePairingEnabled: Bool {
+    status?.consolePairing == true
+  }
+
+  var consolePrepare: (@MainActor (URL) async -> URL)? {
+    guard consolePairingEnabled else { return nil }
+    return { [weak self] url in
+      guard let self else { return url }
+      return await self.pairedConsoleURL(url)
+    }
+  }
+
+  // Console pairing is opt-in. When it is off this is never called and the console loads as before.
+  func pairedConsoleURL(_ url: URL) async -> URL {
+    guard consolePairingEnabled, let consoleUrl = status?.consoleUrl else { return url }
+    guard let paired = try? await cli.runJSON(
+      ConsolePairCode.self,
+      arguments: ["console", "pair-code", "--console-url", consoleUrl]
+    ) else {
+      return url
+    }
+    var components = URLComponents(url: url, resolvingAgainstBaseURL: false)
+    components?.fragment = "pair=\(paired.code)"
+    return components?.url ?? url
   }
 
   func consoleURL(for panel: PanelID? = nil) -> URL? {

@@ -19,6 +19,14 @@ import { normalizeSecretDetails } from "./secret-details.js";
 import { requestAgentName } from "./agent-context.js";
 import { buildCredentialUsage } from "./credential-usage.js";
 import {
+  consolePairingSupported,
+  PairingState,
+  readConsoleSettings,
+  sameSecret,
+  sessionCookie,
+  startPairingSocket
+} from "./console-pairing.js";
+import {
   addLocalSecret,
   buildEnvCommandAction,
   preferredLocalSecretBackend,
@@ -62,14 +70,26 @@ export interface ConsoleServerOptions {
   agentHomeDir?: string;
   agentPathEnv?: string;
   agentSkillSourcePath?: string;
+  /** Opt-in pairing. Undefined reads the store's console setting, which defaults to off. */
+  pairing?: boolean;
 }
 
 export interface RunningConsoleServer {
   url: string;
+  /** Empty when pairing is on: no static token is accepted in that mode. */
   token: string;
   server: Server;
   close: () => Promise<void>;
+  /** Present only when pairing is on. */
+  mintPairingCode?: () => string;
 }
+
+interface PairingContext {
+  state: PairingState;
+  port: number;
+}
+
+const loopbackPairingHosts = new Set(["127.0.0.1"]);
 
 interface ProviderSummary {
   provider: string;
@@ -158,12 +178,23 @@ export async function startConsoleServer(options: ConsoleServerOptions = {}): Pr
 
   await store.init();
   const instanceKey = getSgwInstanceKey(path.dirname(store.storePath));
+  const pairingOn = options.pairing ?? readConsoleSettings(path.dirname(store.storePath)).pairing;
+  if (pairingOn) {
+    // The setting is macOS-only because only the macOS clients know how to open a paired console.
+    if (options.pairing === undefined && !consolePairingSupported()) {
+      throw new Error("Console pairing is available on macOS only for now. Turn it off with `s-gw console pairing off`.");
+    }
+    if (!loopbackPairingHosts.has(host)) {
+      throw new Error("Console pairing needs the console on 127.0.0.1. Start it without --host, or turn pairing off.");
+    }
+  }
+  const pairing: PairingContext | undefined = pairingOn ? { state: new PairingState(), port: 0 } : undefined;
   void updateChecker.check();
   const updateTimer = setInterval(() => void updateChecker.check(true), UPDATE_CHECK_INTERVAL_MS);
   updateTimer.unref();
 
   const server = createServer((req, res) => {
-    handleRequest(req, res, store, token, uiDir, updateChecker, agentOptions, instanceKey).catch((error) => {
+    handleRequest(req, res, store, token, uiDir, updateChecker, agentOptions, instanceKey, pairing).catch((error) => {
       sendError(res, error);
     });
   });
@@ -180,13 +211,36 @@ export async function startConsoleServer(options: ConsoleServerOptions = {}): Pr
   const shownHost = host === "0.0.0.0" || host === "::" ? "127.0.0.1" : host;
   const url = `http://${shownHost}:${address.port}/`;
 
+  if (!pairing) {
+    return {
+      url,
+      token,
+      server,
+      close: () => {
+        clearInterval(updateTimer);
+        return closeServer(server);
+      }
+    };
+  }
+
+  pairing.port = address.port;
+  let socket: Awaited<ReturnType<typeof startPairingSocket>>;
+  try {
+    socket = await startPairingSocket(path.dirname(store.storePath), address.port, pairing.state);
+  } catch (error) {
+    clearInterval(updateTimer);
+    await closeServer(server);
+    throw error;
+  }
   return {
-    url,
-    token,
+    url: `http://127.0.0.1:${address.port}/`,
+    token: "",
     server,
-    close: () => {
+    mintPairingCode: () => pairing.state.mintCode().code,
+    close: async () => {
       clearInterval(updateTimer);
-      return closeServer(server);
+      await socket.close();
+      await closeServer(server);
     }
   };
 }
@@ -209,9 +263,15 @@ async function handleRequest(
   uiDir: string,
   updateChecker: Pick<ReleaseChecker, "check" | "current">,
   agentOptions: AgentIntegrationOptions,
-  instanceKey: string
+  instanceKey: string,
+  pairing?: PairingContext
 ): Promise<void> {
   const url = new URL(req.url || "/", "http://127.0.0.1");
+  if (pairing) {
+    await handlePairedRequest(req, res, url, store, uiDir, updateChecker, agentOptions, instanceKey, pairing);
+    return;
+  }
+
   if (url.pathname.startsWith("/api/")) {
     if (url.pathname !== "/api/health" && !validConsoleToken(req, token)) {
       throw new HttpError(403, "Missing or invalid local console token.");
@@ -228,6 +288,172 @@ async function handleRequest(
   }
 
   await serveUi(req, res, url.pathname, uiDir, token);
+}
+
+async function handlePairedRequest(
+  req: IncomingMessage,
+  res: ServerResponse,
+  url: URL,
+  store: SecretStore,
+  uiDir: string,
+  updateChecker: Pick<ReleaseChecker, "check" | "current">,
+  agentOptions: AgentIntegrationOptions,
+  instanceKey: string,
+  pairing: PairingContext
+): Promise<void> {
+  const origin = `http://127.0.0.1:${pairing.port}`;
+  const hostHeader = headerText(req.headers.host);
+  if (hostHeader !== `127.0.0.1:${pairing.port}` && hostHeader !== `localhost:${pairing.port}`) {
+    throw new HttpError(421, "This console only answers on its own loopback address.");
+  }
+
+  const unsafe = req.method !== "GET" && req.method !== "HEAD";
+  const requestOrigin = req.headers.origin;
+  if (Array.isArray(requestOrigin)
+    || (requestOrigin && requestOrigin !== origin && requestOrigin !== `http://localhost:${pairing.port}`)) {
+    throw new HttpError(403, "Requests from other sites are not accepted.");
+  }
+
+  res.setHeader("X-Frame-Options", "DENY");
+  res.setHeader("Cross-Origin-Resource-Policy", "same-origin");
+
+  // Liveness probes from the native apps and tray helpers carry no credential.
+  if (url.pathname === "/api/health") {
+    await handleApi(req, res, url, store, updateChecker, agentOptions, instanceKey);
+    return;
+  }
+
+  if (url.pathname === "/auth/pair") {
+    if (req.method !== "POST" || url.search) {
+      throw new HttpError(405, "Pair with a POST request.");
+    }
+    const code = await readPairingCode(req);
+    const session = pairing.state.redeem(code);
+    if (!session) {
+      throw new HttpError(401, "This pairing code is invalid or has expired. Open the console again from s-gw.");
+    }
+    res.writeHead(200, {
+      "Content-Type": "application/json; charset=utf-8",
+      "Cache-Control": "no-store",
+      "Set-Cookie": sessionCookie(session)
+    });
+    res.end(JSON.stringify({ ok: true }));
+    return;
+  }
+
+  const session = pairing.state.sessionFromCookie(headerText(req.headers.cookie));
+  if (url.pathname.startsWith("/api/")) {
+    if (!session) {
+      throw new HttpError(401, "Pair this browser with s-gw first.");
+    }
+    const header = headerText(req.headers["x-sgw-console-token"]);
+    if (!header || !sameSecret(header, session.proof)) {
+      throw new HttpError(403, "Missing or invalid local console token.");
+    }
+    await handleApi(req, res, url, store, updateChecker, agentOptions, instanceKey);
+    return;
+  }
+
+  if (unsafe) {
+    throw new HttpError(405, "Only GET is supported for local console assets.");
+  }
+
+  if (url.pathname === "/favicon.ico") {
+    res.writeHead(204, { "Cache-Control": "no-store" });
+    res.end();
+    return;
+  }
+
+  if (!session && servesConsoleDocument(url.pathname, uiDir)) {
+    servePairingPage(req, res);
+    return;
+  }
+
+  // Scripts, styles and images hold no credential; only the HTML document gets the session proof.
+  await serveUi(req, res, url.pathname, uiDir, session ? session.proof : "");
+}
+
+function headerText(value: string | string[] | undefined): string | undefined {
+  return Array.isArray(value) ? value[0] : value;
+}
+
+function servesConsoleDocument(pathname: string, uiDir: string): boolean {
+  if (pathname === "/" || pathname === "" || pathname === "/index.html" || pathname.endsWith("/local-console.html")) {
+    return true;
+  }
+  const target = path.resolve(uiDir, uiRelativePath(pathname, uiDir));
+  return !existsSync(target) && shouldServeSpaFallback(pathname, uiDir);
+}
+
+async function readPairingCode(req: IncomingMessage): Promise<string> {
+  if (!/^application\/json(?:\s*;|$)/iu.test(headerText(req.headers["content-type"]) || "")) {
+    throw new HttpError(415, "Pairing needs a JSON body.");
+  }
+  const chunks: Buffer[] = [];
+  let size = 0;
+  for await (const chunk of req) {
+    const data = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    size += data.length;
+    if (size > 1024) throw new HttpError(413, "Pairing request is too large.");
+    chunks.push(data);
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+  } catch {
+    throw new HttpError(400, "Invalid pairing request.");
+  }
+  const code = (parsed as { code?: unknown } | null)?.code;
+  if (typeof code !== "string" || !/^[A-Za-z0-9_-]{32}$/u.test(code)) {
+    throw new HttpError(400, "Invalid pairing request.");
+  }
+  return code;
+}
+
+function servePairingPage(req: IncomingMessage, res: ServerResponse): void {
+  const nonce = randomBytes(18).toString("base64");
+  const html = `<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>s-gw console</title>
+<style>body{font:16px system-ui,sans-serif;max-width:34rem;margin:12vh auto;padding:1.5rem;background:#0b1220;color:#f1f5f9}code{background:#1e293b;padding:.1rem .3rem;border-radius:4px}input,button{font:inherit;padding:.7rem;width:100%;box-sizing:border-box;margin:.4rem 0}input{background:#1e293b;border:1px solid #475569;color:inherit}button{background:#2563eb;border:0;color:#fff;cursor:pointer}p{line-height:1.5}</style></head>
+<body><main><h1>Open the s-gw console from s-gw</h1>
+<p id="status">This console is paired: it opens from the s-gw app, the menu bar, or <code>s-gw console open</code>, not from a typed or bookmarked address.</p>
+<form id="pair"><label for="code">Or paste a code from <code>s-gw console pair-code</code></label><input id="code" type="password" autocomplete="off" required><button type="submit">Pair this browser</button></form>
+<p id="error" role="alert"></p></main>
+<script nonce="${nonce}">
+(function () {
+  async function pair(code) {
+    const response = await fetch("/auth/pair", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ code: code }) });
+    if (!response.ok) throw new Error("pair failed");
+    window.location.replace(window.location.pathname + window.location.search);
+  }
+  const fromLink = /(?:^#|&)pair=([A-Za-z0-9_-]{32})(?:&|$)/.exec(window.location.hash);
+  history.replaceState(null, "", window.location.pathname + window.location.search);
+  if (fromLink) {
+    document.getElementById("status").textContent = "Pairing this browser with s-gw...";
+    pair(fromLink[1]).catch(function () {
+      document.getElementById("error").textContent = "That link has expired or was already used. Open the console again from s-gw.";
+    });
+  }
+  document.getElementById("pair").addEventListener("submit", function (event) {
+    event.preventDefault();
+    const input = document.getElementById("code");
+    const value = input.value.trim();
+    input.value = "";
+    pair(value).catch(function () {
+      document.getElementById("error").textContent = "That code is invalid or has expired.";
+    });
+  });
+})();
+</script></body></html>`;
+  res.writeHead(200, {
+    "Content-Type": "text/html; charset=utf-8",
+    "Content-Security-Policy": consoleContentSecurityPolicy(nonce),
+    "Cache-Control": "no-store",
+    "Referrer-Policy": "no-referrer",
+    "X-Content-Type-Options": "nosniff"
+  });
+  res.end(req.method === "HEAD" ? undefined : html);
 }
 
 async function handleApi(

@@ -319,6 +319,26 @@ Use `--no-menubar` to suppress the tray helper. `--no-service` requires `--no-me
 
 The Windows Credential Manager helper is staged at `dist\windows\s-gw-credential.ps1`. It uses the Windows credential APIs and receives new values on stdin, so unlock passphrases and secret values are not passed as process arguments. The native app adds a per-user NSIS package, but Authenticode signing and broader Windows QA remain required before supported distribution.
 
+### Console Pairing (Opt-In, macOS)
+
+By default the browser console page carries the token that authorizes its API calls, so anything that can load `http://127.0.0.1:8718/` can use the console. Console pairing changes that for people who want the console tied to the browser they opened from s-gw:
+
+```sh
+s-gw console pairing on     # then restart: s-gw stop && s-gw start
+s-gw console pairing status
+s-gw console pairing off    # back to the default
+```
+
+With pairing on:
+
+- A typed or bookmarked console address shows a short page instead of the console. Open the console from the s-gw app, the menu bar, `s-gw console open [--path /approvals]` or `s-gw app open --browser`. Each of these asks the running console for a one-time launch link (valid for two minutes, single use, carried in the URL fragment) and the browser exchanges it for a session cookie (HttpOnly, SameSite=Strict, twelve hours). Restarting the console ends existing sessions.
+- `s-gw console pair-code` prints a code you can paste into that page instead.
+- Codes are handed out over a Unix socket in `~/.s-gw/run/`, a directory only your account can open. Other accounts on the Mac and other machines cannot get one.
+- `/api/health` stays open for the native liveness checks; every other API call needs the session cookie and the per-session token the page receives.
+- The console must listen on 127.0.0.1; `--host` with another address is refused while pairing is on.
+
+Pairing keeps other OS users, other machines and web pages away from the console. It does not tell your own account's processes apart from you. For that, launch agents in the [Anthropic sandbox](anthropic-sandbox.md). Pairing is available on macOS only for now; on Windows and Linux `s-gw console pairing on` is refused and the console behaves as before.
+
 ### Existing Release Installer Artifacts
 
 Build both platform downloads from the current source and package version:
