@@ -222,10 +222,28 @@ export interface RequestRecord {
   approvalSource?: RequestApprovalSource;
   approvalGrantId?: string;
   approvalPolicyRuleId?: string;
+  /** Set when the request is approved or denied; absent on records written before this field existed. */
+  decidedBy?: DecisionActor;
   deniedAt?: string;
   executedAt?: string;
   resultSummary?: ExecutionSummary;
   error?: string;
+}
+
+// Who made an approval or policy decision, as far as s-gw can tell without
+// authenticating the caller. Self-reported and best effort: evidence, not proof.
+export type DecisionChannel = "console-api" | "cli" | "native-app" | "policy" | "grant" | "library";
+
+export interface DecisionActor {
+  channel: DecisionChannel;
+  /** Native surface that ran the CLI, or the kind of HTTP client for the console API. */
+  client?: string;
+  /** Agent detected in the deciding process's environment or ancestors. */
+  agent?: string;
+  uid?: number;
+  pid?: number;
+  remoteAddress?: string;
+  userAgent?: string;
 }
 
 export interface AuditEvent {
@@ -235,6 +253,7 @@ export interface AuditEvent {
   handle?: string;
   requestId?: string;
   message: string;
+  actor?: DecisionActor;
 }
 
 export interface StoreFile {

@@ -156,6 +156,18 @@ function knownAgentNameFromText(value: string): string | undefined {
   return undefined;
 }
 
+// Ancestor command lines, nearest first. Same fixture and opt-out as agent detection.
+export function parentProcessCommands(env: NodeJS.ProcessEnv = process.env): string[] {
+  const fixture = env.SGW_AGENT_PROCESS_TREE;
+  if (fixture) {
+    return fixture.split("\n").filter(Boolean);
+  }
+  if (env.SGW_DISABLE_PROCESS_AGENT_DETECTION === "1") {
+    return [];
+  }
+  return readParentProcessTree().split("\n").filter(Boolean);
+}
+
 function readParentProcessTree(): string {
   let pid = process.ppid;
   const rows: string[] = [];

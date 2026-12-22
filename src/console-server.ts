@@ -18,6 +18,8 @@ import { importOnePasswordItems, previewOnePasswordImport } from "./onepassword-
 import { normalizeSecretDetails } from "./secret-details.js";
 import { requestAgentName } from "./agent-context.js";
 import { buildCredentialUsage } from "./credential-usage.js";
+import { consoleRequestActor, runWithDecisionActor } from "./decision-actor.js";
+import { decisionActorLabel } from "./decision-label.js";
 import {
   addLocalSecret,
   buildEnvCommandAction,
@@ -217,7 +219,8 @@ async function handleRequest(
       throw new HttpError(403, "Missing or invalid local console token.");
     }
 
-    await handleApi(req, res, url, store, updateChecker, agentOptions, instanceKey);
+    const actor = consoleRequestActor(req.socket?.remoteAddress, headerValue(req.headers["user-agent"]), headerValue(req.headers["sec-fetch-site"]));
+    await runWithDecisionActor(actor, () => handleApi(req, res, url, store, updateChecker, agentOptions, instanceKey));
     return;
   }
 
@@ -987,9 +990,10 @@ function shortHandle(handle: string): string {
 
 async function auditCsv(store: SecretStore): Promise<string> {
   const audit = await store.auditLog();
-  const rows = [["time", "event", "handle", "request", "message"]];
+  // New columns go at the end so tools that read by position keep working.
+  const rows = [["time", "event", "handle", "request", "message", "decided_via"]];
   for (const event of audit) {
-    rows.push([event.ts, event.type, event.handle || "", event.requestId || "", event.message]);
+    rows.push([event.ts, event.type, event.handle || "", event.requestId || "", event.message, decisionActorLabel(event.actor)]);
   }
 
   return rows.map((row) => row.map(csvCell).join(",")).join("\n") + "\n";
@@ -1125,6 +1129,10 @@ async function readJson(
   }
 
   return parsed as Record<string, unknown>;
+}
+
+function headerValue(value: string | string[] | undefined): string | undefined {
+  return Array.isArray(value) ? value[0] : value;
 }
 
 function validConsoleToken(req: IncomingMessage, expected: string): boolean {

@@ -1,3 +1,6 @@
+import type { DecisionActor } from "../../../types";
+
+export type { DecisionActor };
 export type SecretSeverity = "low" | "medium" | "high" | "critical";
 export type RequestState = "pending" | "approved" | "executing" | "denied" | "executed" | "failed";
 export type ApprovalMode = "per-transaction" | "timed-session" | "login-session" | "always";
@@ -142,6 +145,7 @@ export interface RequestRecord {
   updatedAt: string;
   approvedAt?: string;
   approvalSource?: "manual" | "policy";
+  decidedBy?: DecisionActor;
   deniedAt?: string;
   executedAt?: string;
   error?: string;
@@ -183,6 +187,7 @@ export interface AuditEvent {
   handle?: string;
   requestId?: string;
   message: string;
+  actor?: DecisionActor;
 }
 
 export interface AgentSummary {
