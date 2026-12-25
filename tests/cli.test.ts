@@ -267,8 +267,25 @@ describe("CLI unknown-command behavior (end to end)", () => {
         expect(result.status).toBe(1);
         expect(result.stdout + result.stderr).not.toContain(secret);
       }
+      for (const args of [
+        ["run", secret, "--dry-run"], ["guard", "run", secret, "--dry-run"],
+        ["agent", "show", secret], ["agent", "mcp-snippet", secret]
+      ]) {
+        const result = run(args);
+        expect(result.status).toBe(1);
+        expect(result.stderr).toContain("Unknown agent.");
+        expect(result.stdout + result.stderr).not.toContain(secret);
+      }
       for (const [args, expected] of [
         [["service", "statuz"], "service status"],
+        [["update", "chek"], "update check"],
+        [["app", "openn"], "app open"],
+        [["menubar", "statuz"], "menubar status"],
+        [["helper", "statuz"], "helper status"],
+        [["onepassword", "statuz"], "onepassword status"],
+        [["ssh", "requst"], "ssh request"],
+        [["aws", "reqest"], "aws request"],
+        [["guard", "docter"], "guard doctor"],
         [["approval", "polciy", "list"], "approval policy list"],
         [["store", "backpu"], "store backup"],
         [["policy", "list"], "approval policy list"],
@@ -287,10 +304,11 @@ describe("CLI unknown-command behavior (end to end)", () => {
       const validGuard = run(["guard", "run", "codex", "--dry-run", "--command", process.execPath]);
       expect(validRun.status).toBe(0);
       expect(JSON.parse(validRun.stdout)).toEqual(JSON.parse(validGuard.stdout));
+      expect(run(["run", "claude-code", "--dry-run", "--command", process.execPath]).status).toBe(0);
     } finally {
       await rm(root, { recursive: true, force: true });
     }
-  }, 30_000);
+  }, 60_000);
 
   it.each(["--help", "-h"])("prints setup help for %s without running setup", async (helpFlag) => {
     const root = await mkdtemp(path.join(os.tmpdir(), "sgw-cli-setup-help-"));
