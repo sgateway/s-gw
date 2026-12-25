@@ -288,6 +288,10 @@ describe("CLI unknown-command behavior (end to end)", () => {
         [["guard", "docter"], "guard doctor"],
         [["approval", "polciy", "list"], "approval policy list"],
         [["store", "backpu"], "store backup"],
+        [["stor", "backup"], "store backup"],
+        [["helpe", "stop"], "helper stop"],
+        [["request", "cleanup"], "requests cleanup"],
+        [["request", "cleanu"], "requests cleanup"],
         [["policy", "list"], "approval policy list"],
         [["keychain", "repai"], "unlock keychain repair"],
         [["browser-enrollment", "policy", "lis"], "browser-enrollment policy list"]

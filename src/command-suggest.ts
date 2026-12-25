@@ -147,7 +147,11 @@ export function suggestCommands(command: string[], limit = 3): string[] {
       const withoutNoun = input.slice(0, words.length - 1).join(" ");
       distance = Math.min(distance, editDistance(withoutNoun, words.slice(1).join(" ")) + 1);
     }
-    return { candidate, distance, sameNoun: words.length > 1 && words[0] === first };
+    const sameNoun = words.length > 1 && (
+      words[0] === first ||
+      (input.length > 1 && editDistance(first, words[0]) <= 1 && editDistance(input[1], words[1]) <= 1)
+    );
+    return { candidate, distance, sameNoun };
   });
 
   const threshold = Math.max(2, Math.ceil(typed.length / 3) + 1);
