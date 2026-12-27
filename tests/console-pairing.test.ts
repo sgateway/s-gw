@@ -1,4 +1,4 @@
-import { chmodSync, existsSync, mkdirSync, readFileSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, closeSync, existsSync, fstatSync, mkdirSync, openSync, readFileSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { createServer, request as httpRequest } from "node:http";
 import { connect } from "node:net";
@@ -23,6 +23,15 @@ let saved: Record<string, string | undefined> = {};
 let tmpHome = "";
 let running: RunningConsoleServer | undefined;
 const unixSockets = process.platform !== "win32";
+
+function readLaunchFile(file: string): { mode: number; content: string } {
+  const fd = openSync(file, "r");
+  try {
+    return { mode: fstatSync(fd).mode & 0o777, content: readFileSync(fd, "utf8") };
+  } finally {
+    closeSync(fd);
+  }
+}
 
 beforeEach(async () => {
   saved = Object.fromEntries(envKeys.map((key) => [key, process.env[key]]));
@@ -176,8 +185,9 @@ describe("pairing codes and sessions", () => {
     const dir = path.join(tmpHome, "run");
     mkdirSync(dir, { mode: 0o700 });
     const spent = state.mintCode(0, { dir, consoleUrl: "http://127.0.0.1:8718/", target: "/approvals" });
-    expect(statSync(spent.launchFile!).mode & 0o777).toBe(0o600);
-    expect(readFileSync(spent.launchFile!, "utf8")).toContain(launchUrlFor("http://127.0.0.1:8718/", spent.code, "/approvals"));
+    const launch = readLaunchFile(spent.launchFile!);
+    expect(launch.mode).toBe(0o600);
+    expect(launch.content).toContain(launchUrlFor("http://127.0.0.1:8718/", spent.code, "/approvals"));
     expect(state.redeem(spent.code, 1).ok).toBe(true);
     expect(existsSync(spent.launchFile!)).toBe(false);
 
@@ -322,8 +332,9 @@ describe.skipIf(!unixSockets)("console with pairing on", () => {
     const port = portOf(running);
     const minted = await requestPairingCode(tmpHome, port, { launch: { target: "/approvals?native-shell=1" } });
     expect(path.dirname(minted.launchFile!)).toBe(path.dirname(pairingSocketPath(tmpHome, port)));
-    expect(statSync(minted.launchFile!).mode & 0o777).toBe(0o600);
-    expect(readFileSync(minted.launchFile!, "utf8")).toContain(minted.code);
+    const launch = readLaunchFile(minted.launchFile!);
+    expect(launch.mode).toBe(0o600);
+    expect(launch.content).toContain(minted.code);
     await pairBrowser(running, minted.code);
     expect(existsSync(minted.launchFile!)).toBe(false);
   });
