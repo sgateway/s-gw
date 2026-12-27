@@ -363,11 +363,6 @@ struct ConsoleLaunchURL: Decodable {
   var url: String
 }
 
-enum ConsoleLaunchOutcome {
-  case ready(URL)
-  case failed(String)
-}
-
 struct SecretPolicy: Decodable, Hashable {
   var injectEnv: String?
   var allowedCommands: [String]

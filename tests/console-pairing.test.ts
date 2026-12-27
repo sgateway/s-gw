@@ -401,10 +401,24 @@ describe.skipIf(!unixSockets)("console with pairing on", () => {
   });
 
   it("serves static assets without a session but never a token", async () => {
+    const uiDir = path.join(tmpHome, "ui");
+    mkdirSync(path.join(uiDir, "assets"), { recursive: true });
+    writeFileSync(path.join(uiDir, "index.html"), '<script src="/assets/app.js"></script>');
+    writeFileSync(path.join(uiDir, "assets", "app.js"), 'console.log("fixture");');
+    running = await startConsoleServer({ port: 0, pairing: true, uiDir });
+    const response = await fetch(`${running.url}assets/app.js`);
+    expect(response.status).toBe(200);
+    expect(await response.text()).toBe('console.log("fixture");');
+  });
+
+  it("serves an asset from the selected console UI without a session", async () => {
+    const built = [path.resolve("src/console-ui"), path.resolve("dist/console-ui")]
+      .find((dir) => existsSync(path.join(dir, "index.html")) && existsSync(path.join(dir, "assets")));
+    const uiDir = built || path.resolve("docs/ui");
+    const html = await readFile(path.join(uiDir, built ? "index.html" : "local-console.html"), "utf8");
+    const asset = /(?:src|href)="\/?((?:assets|vendor)\/[^"?#]+)(?:[?#][^"]*)?"/u.exec(html)?.[1];
+    expect(asset).toBeTruthy();
     running = await startConsoleServer({ port: 0, pairing: true });
-    const html = await readFile(path.resolve("docs/ui/local-console.html"), "utf8").catch(() => "");
-    const asset = /(?:src|href)="\/?((?:assets|vendor)\/[^"]+)"/u.exec(html)?.[1];
-    if (!asset) return;
     const response = await fetch(`${running.url}${asset}`);
     expect(response.status).toBe(200);
     expect(await response.text()).not.toContain("SGW_CONSOLE_TOKEN=");
