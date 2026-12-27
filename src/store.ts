@@ -35,6 +35,7 @@ import {
   ISSUE_REPORT_STATUSES,
   osFamily,
   sanitizeIssueReport,
+  TEXT_FIELDS,
   type IssueReport,
   type IssueReportInput,
   type IssueReportStatus,
@@ -386,6 +387,14 @@ interface ControlPlaneHead {
 
 interface VerifiedRecoveryCandidate extends RecoveryCandidate {
   fingerprint: string;
+}
+
+function sameIssueText(a: IssueReport, b: IssueReport): boolean {
+  if (a.kind !== b.kind) return false;
+  for (const field of TEXT_FIELDS) {
+    if ((a[field] ?? null) !== (b[field] ?? null)) return false;
+  }
+  return true;
 }
 
 export class SecretStore {
@@ -1726,8 +1735,9 @@ export class SecretStore {
     return this.mutate((store) => {
       const found = (store.issueReports || []).find((item) => item.id === id);
       if (!found) throw new Error(`Unknown issue: ${id}`);
-      // the record changed while the check ran; let the person try again on the new text
-      if (issueContentKey(found) !== issueContentKey(saved) || found.title !== saved.title) {
+      // the record changed while the check ran; compare exactly, since a case or spacing edit
+      // is still an edit, and let the person try again on the new text
+      if (!sameIssueText(found, saved)) {
         throw new Error("The issue changed while it was being re-checked. Try again.");
       }
       Object.assign(found, sanitized.report);

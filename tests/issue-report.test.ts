@@ -574,6 +574,51 @@ describe("s-gw issues in the store", () => {
       expect(again.replaced).toEqual([]);
     });
 
+    // the edit lands after re-check read the record and before it writes
+    const interleaved = (store: SecretStore, fn: () => Promise<void>) => {
+      const target = store as unknown as { issueGuardOptions: () => Promise<unknown> };
+      const original = target.issueGuardOptions.bind(store);
+      return vi.spyOn(target, "issueGuardOptions").mockImplementationOnce(async () => {
+        await fn();
+        return original();
+      });
+    };
+
+    const concurrentEdits: Array<[string, (item: IssueReport) => void]> = [
+      ["a case-only edit", (item) => { item.actual = item.actual.toUpperCase(); }],
+      ["a whitespace-only edit", (item) => { item.actual = item.actual.replace(" ", "  "); }],
+      ["a new line in place of a space", (item) => { item.stepsToReproduce = item.stepsToReproduce.replace(" ", "\n"); }],
+      ["a kind change", (item) => { item.kind = item.kind === "fix" ? "feature" : "fix"; }],
+      ["a removed optional field", (item) => { delete item.tried; }]
+    ];
+    for (const [label, change] of concurrentEdits) {
+      it(`refuses re-check and keeps ${label} made while it ran`, async () => {
+        const store = new SecretStore(home);
+        const filed = await store.fileIssueReport(clean({ tried: "Restarted it once." }), { agentName: "Codex" });
+        let edited: IssueReport | undefined;
+        interleaved(store, async () => {
+          await edit(store, filed.report.id, change);
+          edited = structuredClone(await store.getIssueReport(filed.report.id));
+        });
+        await expect(store.recheckIssueReport(filed.report.id)).rejects.toThrow(/changed while it was being re-checked/);
+        expect(await store.getIssueReport(filed.report.id)).toEqual(edited);
+      });
+    }
+
+    it("re-checks when only status or link changed while it ran", async () => {
+      const store = new SecretStore(home);
+      await store.addSecret({ name: "inside", type: "password", value: "le>", policy });
+      const filed = await store.fileIssueReport(clean({ whatHappened: `The tool printed ${handleId()} once.` }), { agentName: "Codex" });
+      await edit(store, filed.report.id, (item) => { delete item.sgwPlaceholderDigest; });
+      interleaved(store, async () => {
+        await store.setIssueReportStatus(filed.report.id, "done");
+      });
+      const rechecked = await store.recheckIssueReport(filed.report.id);
+      expect(rechecked.report.status).toBe("done");
+      expect(rechecked.report.whatHappened).toBe("The tool printed <hand<credential> once.");
+      await expect(store.prepareIssueSubmission(filed.report.id)).resolves.toBeTruthy();
+    });
+
     it("refuses re-check like filing when a stored value spans two saved fields", async () => {
       const store = new SecretStore(home);
       const filed = await store.fileIssueReport(clean({ expected: "The request runs pkw", actual: "qzt stays pending." }), { agentName: "Codex" });
