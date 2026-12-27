@@ -31,19 +31,29 @@ export function maskSubmittedValue(message: string, submitted: string, masks: re
   const forms = submittedValueForms(submitted);
   if (forms.length === 0) return message;
 
-  const markers = masks.filter((candidate) => !containsAny(candidate, forms));
-  // "#" is shorter than any masked form, so it can always stand in.
-  if (markers.length === 0) markers.push("#");
   const covered = coveredByForms(message, forms);
-  // A marker next to leftover text can still spell the value. Try the other markers
-  // first, then hide one more neighbouring character per round. Text away from the
-  // value is never touched, and a fully covered message is just a marker.
-  for (;;) {
-    for (const marker of markers) {
-      const masked = renderMasked(message, covered, marker);
-      if (!containsAny(masked, forms)) return masked;
-    }
-    if (!widenCovered(covered)) return markers[0];
+  const markers = masks.filter((candidate) => !containsAny(candidate, forms));
+  for (const marker of markers) {
+    const masked = renderMasked(message, covered, marker);
+    if (!containsAny(masked, forms)) return masked;
+  }
+  // Every given marker spells the value again next to leftover text. Uncovered text
+  // alone never holds a form, so any re-spelled form has to include a marker
+  // character. A marker made of a character no form uses can't do that, so this
+  // always hides the value without touching any other text.
+  return renderMasked(message, covered, unusedCharMarker(forms));
+}
+
+const SPARE_MARKER_CHARS = "*~^#";
+
+function unusedCharMarker(forms: string[]): string {
+  for (const char of SPARE_MARKER_CHARS) {
+    if (!forms.some((form) => form.includes(char))) return char;
+  }
+  // A value can't use every code point, so this ends quickly.
+  for (let code = 0x2022; ; code++) {
+    const char = String.fromCharCode(code);
+    if (!forms.some((form) => form.includes(char))) return char;
   }
 }
 
@@ -58,19 +68,6 @@ function coveredByForms(message: string, forms: string[]): boolean[] {
     }
   }
   return covered;
-}
-
-function widenCovered(covered: boolean[]): boolean {
-  const before = covered.slice();
-  let grew = false;
-  for (let i = 0; i < covered.length; i++) {
-    if (before[i]) continue;
-    if (before[i - 1] || before[i + 1]) {
-      covered[i] = true;
-      grew = true;
-    }
-  }
-  return grew;
 }
 
 function renderMasked(message: string, covered: boolean[], marker: string): string {
