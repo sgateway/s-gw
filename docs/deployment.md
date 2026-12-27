@@ -259,6 +259,28 @@ s-gw approval policy add \
 
 Policy rules can match credential handles, types, providers, minimum severity, agent names, action kinds, commands, injected environment names, working directories, SSH targets, and SSH ports. `allow` skips the approval popup for matching requests, `ask` keeps the normal approval/grant flow, and `deny` blocks matching requests before local execution.
 
+### Review Reusable Approval Grants
+
+List the active reusable grants as JSON:
+
+```bash
+s-gw approval grants
+```
+
+The output includes each grant's `id` and scoped credential `handle`. For example, `grant_demo_7f3a9k2m` and `s-gw:api-token:demo_handle` are synthetic values. Revoke one grant by passing its `id`:
+
+```bash
+s-gw approval revoke grant_demo_7f3a9k2m
+```
+
+Revoking a grant removes that reusable approval, so a future request that matches it prompts for approval again. To revoke every active reusable grant:
+
+```bash
+s-gw approval clear
+```
+
+Clearing grants also makes future matching requests prompt again. These commands revoke approval grants without deleting the credential handles themselves.
+
 Run the browser console in the foreground when needed:
 
 ```bash
