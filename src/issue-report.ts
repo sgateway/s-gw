@@ -52,8 +52,10 @@ export interface IssueReport extends IssueReportText {
   repeatCount: number;
   // "pending" when the store was locked at filing, so stored values were not compared yet
   credentialCheck?: "pending";
-  // where s-gw wrote its own placeholders at filing; only these are trusted on submit
+  // where s-gw wrote its own placeholders at filing; only these are trusted on submit, and only
+  // while sgwPlaceholderDigest still matches the saved text
   sgwPlaceholders?: PlaceholderOffsets;
+  sgwPlaceholderDigest?: string;
   lastRepeatAuditAt?: string;
   // set by a person, never by an agent
   openedAt?: string;
@@ -511,8 +513,8 @@ function placeholderStarts(text: string): number[] {
   return starts;
 }
 
-// Keeps only offsets that still point at a placeholder, so a stale or hand-edited list can
-// only trust less.
+// Keeps only offsets that point at a placeholder. This is a shape check, not proof that s-gw
+// wrote it; placeholderDigest binds the offsets to the saved text.
 export function checkedOffsets(text: string, offsets: unknown): number[] {
   if (!Array.isArray(offsets)) return [];
   const kept: number[] = [];
@@ -521,6 +523,28 @@ export function checkedOffsets(text: string, offsets: unknown): number[] {
     if (placeholderLengthAt(text, at)) kept.push(at);
   }
   return kept;
+}
+
+// Binds the recorded offsets to the exact saved text of every field and to the placeholder
+// spelled at each offset. A stale list, an edited field or a different placeholder at the same
+// position no longer matches, and submit then trusts no placeholder in the issue. It is a plain
+// hash, not a key: anyone who can rewrite the s-gw store under the same OS account can
+// recompute it, which the threat model leaves out of scope.
+export function placeholderDigest(report: Partial<Record<TextField, string>>, offsets: PlaceholderOffsets): string {
+  const material: unknown[] = [];
+  for (const field of TEXT_FIELDS) {
+    const text = typeof report[field] === "string" ? report[field]! : "";
+    const marks: Array<[number, string]> = [];
+    const list = offsets[field];
+    if (Array.isArray(list)) {
+      for (const at of list) {
+        const length = Number.isInteger(at) ? placeholderLengthAt(text, at) : 0;
+        marks.push([Number(at), text.slice(at, at + length)]);
+      }
+    }
+    material.push([field, text, marks]);
+  }
+  return createHash("sha256").update(JSON.stringify(["s-gw issue placeholders v1", material])).digest("hex");
 }
 
 // Typed placeholders after stored masking: ones a span touched are gone, the rest move.

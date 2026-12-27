@@ -1,5 +1,6 @@
 import {
   outgoingTextProblems,
+  placeholderDigest,
   plainTextBlock,
   sanitizeIssueReport,
   type IssueReport,
@@ -91,7 +92,7 @@ export async function buildIssueSubmission(report: IssueReport, options: Sanitiz
   }
   // Only the placeholders s-gw recorded writing at filing are trusted. One the agent typed is
   // compared like any other text, also when the issue was filed while s-gw was locked.
-  const own: PlaceholderOffsets = report.sgwPlaceholders && typeof report.sgwPlaceholders === "object" ? report.sgwPlaceholders : {};
+  const own = recordedPlaceholders(report);
   options = { ...options, trustedPlaceholders: own };
   await assertStillClean(report, options);
 
@@ -118,6 +119,14 @@ export async function buildIssueSubmission(report: IssueReport, options: Sanitiz
     throw new IssueSubmitRefused(["The title is too long for a GitHub link."]);
   }
   return { title, body, fullBody, url, trimmed, warning: PUBLIC_WARNING };
+}
+
+// The offsets saved at filing, only while their digest still matches the saved text.
+function recordedPlaceholders(report: IssueReport): PlaceholderOffsets {
+  const saved = report.sgwPlaceholders;
+  if (!saved || typeof saved !== "object" || typeof report.sgwPlaceholderDigest !== "string") return {};
+  if (placeholderDigest(report, saved) !== report.sgwPlaceholderDigest) return {};
+  return saved;
 }
 
 function offsetsIn(offsets: unknown, shift: number): number[] {

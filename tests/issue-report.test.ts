@@ -8,6 +8,7 @@ import {
   IssueReportRejected,
   issueReportMarkdown,
   sanitizeIssueReport,
+  type IssueReport,
   type IssueReportInput
 } from "../src/issue-report.js";
 import { SecretStore } from "../src/store.js";
@@ -449,6 +450,51 @@ describe("s-gw issues in the store", () => {
     // the <handle> s-gw wrote itself is still trusted
     const submission = await store.prepareIssueSubmission(own.report.id);
     expect(submission.body).toContain("The tool printed <handle> twice.");
+  });
+
+  it("trusts no placeholder in an issue whose saved text or offsets were changed after filing", async () => {
+    const policy = { injectEnv: "SYNTH_VALUE", allowedCommands: [process.execPath] };
+    const store = new SecretStore(home);
+    await store.addSecret({ name: "inside", type: "password", value: "ial>", policy });
+    await store.addSecret({ name: "host", type: "password", value: "ost>", policy });
+    const handleId = ["s-gw", "api-" + "token", joined("AbCd", "Ef12", "3456")].join(":");
+    type Mutable = { mutate: (fn: (data: { issueReports?: IssueReport[] }) => void) => Promise<void> };
+    const edit = (id: string, fn: (item: IssueReport) => void) => (store as unknown as Mutable).mutate((data) => {
+      fn(data.issueReports!.find((item) => item.id === id)!);
+    });
+
+    const genuine = await store.fileIssueReport(clean({ title: "Handle shown", whatHappened: `The tool printed ${handleId} once.` }), { agentName: "Codex" });
+    expect(genuine.report.sgwPlaceholderDigest).toMatch(/^[0-9a-f]{64}$/);
+    await expect(store.prepareIssueSubmission(genuine.report.id)).resolves.toBeTruthy();
+
+    // a forged offset pointing at a typed placeholder, digest left as it was
+    const passphrase = process.env.SGW_MASTER_PASSPHRASE;
+    delete process.env.SGW_MASTER_PASSPHRASE;
+    const typed = await new SecretStore(home).fileIssueReport(clean({ title: "Typed marker", whatHappened: `Typed <credential> and used ${handleId}.` }), { agentName: "Codex" });
+    process.env.SGW_MASTER_PASSPHRASE = passphrase;
+    await edit(typed.report.id, (item) => {
+      item.sgwPlaceholders = { whatHappened: [item.whatHappened.indexOf("<credential>"), item.whatHappened.indexOf("<handle>")] };
+    });
+    await expect(store.prepareIssueSubmission(typed.report.id)).rejects.toThrow(/stored credential/);
+
+    // a different placeholder written where s-gw's own one was
+    await edit(genuine.report.id, (item) => {
+      item.whatHappened = item.whatHappened.replace("<handle>", "<host>");
+    });
+    await expect(store.prepareIssueSubmission(genuine.report.id)).rejects.toThrow(/stored credential/);
+
+    // the original text back makes the digest match again
+    await edit(genuine.report.id, (item) => {
+      item.whatHappened = item.whatHappened.replace("<host>", "<handle>");
+    });
+    await expect(store.prepareIssueSubmission(genuine.report.id)).resolves.toBeTruthy();
+
+    // a record with offsets but no digest trusts nothing either
+    await edit(genuine.report.id, (item) => {
+      item.whatHappened = item.whatHappened.replace("<handle>", "<host>");
+      delete item.sgwPlaceholderDigest;
+    });
+    await expect(store.prepareIssueSubmission(genuine.report.id)).rejects.toThrow(/stored credential/);
   });
 
   it("masks a stored value that trims below 3 characters wherever its exact sequence appears", async () => {
