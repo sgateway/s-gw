@@ -715,7 +715,7 @@ export function resolveAgentProfile(input: string): AgentProfile {
   });
 
   if (!found) {
-    throw new PublicError(`Unknown agent '${input}'. Run 's-gw agent list' to see known profiles.`);
+    throw new PublicError("Unknown agent. Run 's-gw agent list' to see known profiles.");
   }
 
   return found;
