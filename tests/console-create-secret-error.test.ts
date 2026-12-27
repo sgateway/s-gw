@@ -76,7 +76,12 @@ describe("console credential creation diagnostic response", () => {
   });
   it.each([
     { label: "every repeat of the value", value: "SYNTHETIC-REPEAT-VALUE", failure: "Got SYNTHETIC-REPEAT-VALUE, then SYNTHETIC-REPEAT-VALUE.", shown: "Got [submitted value], then [submitted value].", status: 500 },
-    { label: "a value shorter than four characters", value: "ab1", failure: "Helper rejected ab1 twice: ab1.", shown: "Helper rejected ab1 twice: ab1.", status: 500 }
+    { label: "a value shorter than four characters", value: "ab1", failure: "Helper rejected ab1 twice: ab1.", shown: "Helper rejected ab1 twice: ab1.", status: 500 },
+    { label: "a value equal to the default marker", value: "[submitted value]", failure: "Invalid input [submitted value].", shown: "Invalid input [hidden].", status: 400 },
+    { label: "a value inside the default marker", value: "submitted", failure: "Helper denied submitted, Value: submitted", shown: "Helper denied [hidden], Value: [hidden]", status: 409 },
+    { label: "a value inside every marker", value: "hidden", failure: "Helper rejected hidden.", shown: "Helper rejected [submitted value].", status: 500 },
+    { label: "overlapping matches", value: "XYXY", failure: "Unlock failed for XYXYXY then XYXYX.", shown: "Unlock failed for [submitted value] then [submitted value]X.", status: 409 },
+    { label: "a marker that would spell the value again", value: "e]ab", failure: "Helper echoed e]abab.", shown: "The credential helper rejected the value, and its message repeated it, so the message is not shown.", status: 500 }
   ] as const)("masks $label", async ({ value: submitted, failure, shown, status }) => {
     const addKeychainSecret = vi.fn().mockRejectedValue(new Error(failure));
     const store = { init: vi.fn(), storePath: path.join(getSgwHome(), "synthetic-store.json"), addKeychainSecret };
@@ -98,6 +103,14 @@ describe("console credential creation diagnostic response", () => {
         "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store"
       });
       expect(response === JSON.stringify({ error: shown }, null, 2) + "\n").toBe(true);
+      if (submitted.length >= 4) {
+        const decoded = (JSON.parse(response) as { error: string }).error;
+        for (const raw of [submitted, submitted.replaceAll("\r\n", "\n")]) {
+          for (const form of [raw, raw.trim(), JSON.stringify(raw.trim()).slice(1, -1)]) {
+            if (form.length >= 4) expect(decoded.includes(form)).toBe(false);
+          }
+        }
+      }
     } finally {
       await consoleServer.close();
     }
