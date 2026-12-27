@@ -34,6 +34,7 @@ import {
 } from "jsonc-parser";
 import { agentProfiles, renderAgentMcpSnippet, resolveAgentProfile, type AgentProfile } from "./agents.js";
 import { getPackageLayout } from "./install.js";
+import { PublicError } from "./public-error.js";
 
 export type AgentIntegrationState = "not-detected" | "manual" | "available" | "partial" | "installed" | "conflict";
 export type AgentResourceState = "unsupported" | "missing" | "installed" | "existing" | "conflict";
@@ -482,7 +483,7 @@ function withAgentIntegrationLock<T>(options: AgentIntegrationOptions, body: () 
   const started = Date.now();
   const timeoutMs = options.lockTimeoutMs ?? agentLockTimeoutMs;
   if (!Number.isFinite(timeoutMs) || timeoutMs < 0) {
-    throw new Error("Agent integration lock timeout must be a non-negative number.");
+    throw new PublicError("Agent integration lock timeout must be a non-negative number.");
   }
   const waiter = new Int32Array(new SharedArrayBuffer(4));
 
@@ -792,7 +793,7 @@ export function mcpAuthorityEnvironment(
   if (backend) {
     const normalized = backend.trim().toLowerCase();
     if (normalized !== "local" && normalized !== "keychain") {
-      throw new Error(`Unsupported SGW_SECRET_BACKEND value: ${backend}`);
+      throw new PublicError(`Unsupported SGW_SECRET_BACKEND value: ${backend}`);
     }
     result.SGW_SECRET_BACKEND = normalized;
   }
@@ -801,7 +802,7 @@ export function mcpAuthorityEnvironment(
   if (engine) {
     const normalized = engine.trim().toLowerCase();
     if (normalized !== "auto" && normalized !== "rust" && normalized !== "typescript") {
-      throw new Error(`Unsupported SGW_EXECUTION_ENGINE value: ${engine}`);
+      throw new PublicError(`Unsupported SGW_EXECUTION_ENGINE value: ${engine}`);
     }
     result.SGW_EXECUTION_ENGINE = normalized;
   }
@@ -814,7 +815,7 @@ function optionalManagedAuthorityValue(
 ): string | undefined {
   if (value === undefined || value === "") return undefined;
   if (value.length > 4_096 || /[\u0000-\u001f\u007f-\u009f]/u.test(value)) {
-    throw new Error(`Invalid ${key} value for a managed agent integration.`);
+    throw new PublicError(`Invalid ${key} value for a managed agent integration.`);
   }
   return value.trim() ? value : undefined;
 }
@@ -1202,7 +1203,7 @@ function installSkill(
   rollbacks: Array<{ path: string; existed: boolean; content?: Buffer; mode?: number }>
 ): OwnedResource {
   const skillPath = adapter.skillPath?.(ctx.homeDir, ctx.env, ctx.platform);
-  if (!skillPath) throw new Error("This agent does not expose a supported user-level skill directory.");
+  if (!skillPath) throw new PublicError("This agent does not expose a supported user-level skill directory.");
   rememberFile(skillPath, rollbacks);
   if (existsSync(skillPath)) backups.push(backupFile(skillPath, ctx.homeDir, adapter.id, "skill"));
   const content = readFileSync(ctx.skillSourcePath, "utf8");
@@ -1414,7 +1415,7 @@ function expectedJsonEntry(profile: AgentProfile, ctx: WorkContext): Record<stri
   })) as Record<string, unknown>;
   const servers = snippet[container];
   if (!isPlainObject(servers) || !isPlainObject(servers["s-gw"])) {
-    throw new Error(`The ${profile.displayName} MCP snippet is not a supported user-level JSON shape.`);
+    throw new PublicError(`The ${profile.displayName} MCP snippet is not a supported user-level JSON shape.`);
   }
   return servers["s-gw"] as Record<string, unknown>;
 }
@@ -1738,7 +1739,7 @@ function resolveHomePath(input: string, homeDir: string): string | undefined {
 
 function requiredAdapter(agentId: string): AgentAdapter {
   const adapter = adapters.find((candidate) => candidate.id === agentId);
-  if (!adapter) throw new Error(`No safe automatic installer is available for ${agentId}.`);
+  if (!adapter) throw new PublicError(`No safe automatic installer is available for ${agentId}.`);
   return adapter;
 }
 
