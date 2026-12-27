@@ -27,6 +27,7 @@ const updateStateSource = path.resolve(here, "../native/update-state/Sources/Sgw
 const sources = [
   "Sources/SgwMac/App/AppState.swift",
   "Sources/SgwMac/Models/Models.swift",
+  "Sources/SgwMac/Models/ConsoleLaunchOutcome.swift",
   "Sources/SgwMac/Services/CLIRunner.swift",
   "Sources/SgwMac/Services/CommandActivityStore.swift",
   "Sources/SgwMac/Services/CommandRegistry.swift",

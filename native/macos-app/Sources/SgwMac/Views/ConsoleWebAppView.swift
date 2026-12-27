@@ -2,11 +2,6 @@ import AppKit
 import SwiftUI
 import WebKit
 
-enum ConsoleLaunchOutcome {
-  case ready(URL)
-  case failed(String)
-}
-
 struct ConsoleWebAppView: NSViewRepresentable {
   let url: URL
   // Set only when console pairing is on: turns the URL into a one-time launch link.
