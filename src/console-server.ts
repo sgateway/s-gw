@@ -1879,7 +1879,7 @@ function sendError(res: ServerResponse, error: unknown): void {
   }
 
   if (error instanceof PublicError) {
-    sendJson(res, error.status ?? statusForErrorMessage(error.message), { error: error.message });
+    sendJson(res, error.status ?? statusForErrorMessage(error.message), { error: error.clientMessage ?? error.message });
     return;
   }
 

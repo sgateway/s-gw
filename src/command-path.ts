@@ -1,5 +1,6 @@
 import { accessSync, constants, realpathSync, statSync } from "node:fs";
 import path from "node:path";
+import { PublicError } from "./public-error.js";
 
 export interface CommandPathOptions {
   platform?: NodeJS.Platform;
@@ -15,7 +16,7 @@ export function resolveCommandExecutable(command: string, options: CommandPathOp
   const pathApi = platform === "win32" ? path.win32 : path.posix;
   const requested = command.trim();
   if (!requested || requested.includes("\0")) {
-    throw new Error("Command must be a non-empty executable name without null bytes.");
+    throw new PublicError("Command must be a non-empty executable name without null bytes.");
   }
 
   rejectWindowsScript(requested, platform, pathApi);
@@ -25,11 +26,11 @@ export function resolveCommandExecutable(command: string, options: CommandPathOp
       const found = canonicalExecutable(name, platform);
       if (found) return found;
     }
-    throw new Error(`Command executable is unavailable or not executable: ${requested}`);
+    throw commandError("Command executable is unavailable or not executable", requested, pathApi);
   }
 
   if (requested.includes("/") || requested.includes("\\")) {
-    throw new Error(`Relative command paths are not allowed: ${requested}`);
+    throw new PublicError(`Relative command paths are not allowed: ${requested}`);
   }
 
   const env = options.env || process.env;
@@ -44,7 +45,7 @@ export function resolveCommandExecutable(command: string, options: CommandPathOp
     }
   }
 
-  throw new Error(`Command executable could not be resolved on PATH: ${requested}`);
+  throw new PublicError(`Command executable could not be resolved on PATH: ${requested}`);
 }
 
 export function verifyPinnedCommand(
@@ -53,7 +54,7 @@ export function verifyPinnedCommand(
   options: CommandPathOptions = {}
 ): string {
   if (!resolvedCommand) {
-    throw new Error(
+    throw new PublicError(
       "This legacy request has no pinned executable. Create a new request so s-gw can approve the exact command path."
     );
   }
@@ -61,19 +62,21 @@ export function verifyPinnedCommand(
   const platform = options.platform || process.platform;
   const pathApi = platform === "win32" ? path.win32 : path.posix;
   if (!pathApi.isAbsolute(resolvedCommand) || resolvedCommand.includes("\0")) {
-    throw new Error("The request's pinned executable path is invalid. Create a new request.");
+    throw new PublicError("The request's pinned executable path is invalid. Create a new request.");
   }
   rejectWindowsScript(resolvedCommand, platform, pathApi);
 
   const pinned = canonicalExecutable(resolvedCommand, platform);
   if (!pinned || !sameExecutablePath(pinned, resolvedCommand, platform)) {
-    throw new Error("The request's pinned executable is unavailable or no longer canonical. Create a new request.");
+    throw new PublicError("The request's pinned executable is unavailable or no longer canonical. Create a new request.");
   }
 
   const current = resolveCommandExecutable(command, options);
   if (!sameExecutablePath(current, pinned, platform)) {
-    throw new Error(
-      `Command '${command}' resolves to a different executable than the approved request. Create a new request.`
+    throw commandError(
+      "Command '%s' resolves to a different executable than the approved request. Create a new request.",
+      command,
+      pathApi
     );
   }
   return pinned;
@@ -95,7 +98,7 @@ function executableNames(
   const ext = pathApi.extname(requested).toUpperCase();
   if (ext) {
     if (!windowsNativeExtensions.includes(ext)) {
-      throw new Error(`Windows command execution requires a native .exe or .com executable: ${requested}`);
+      throw commandError("Windows command execution requires a native .exe or .com executable", requested, path.win32);
     }
     return [requested];
   }
@@ -150,11 +153,21 @@ function rejectWindowsScript(
   if (platform !== "win32") return;
   const ext = pathApi.extname(command).toUpperCase();
   if (windowsScriptExtensions.has(ext)) {
-    throw new Error(`Windows script launchers are not accepted for credential execution: ${command}`);
+    throw commandError("Windows script launchers are not accepted for credential execution", command, pathApi);
   }
 }
 
 function sameExecutablePath(left: string, right: string, platform: NodeJS.Platform): boolean {
   if (platform === "win32") return left.toLowerCase() === right.toLowerCase();
   return left === right;
+}
+
+// Resolver errors are shown to console users because they tell them what to fix.
+// An absolute path can name local folders, so the console only gets its last part;
+// the CLI and logs keep the full message. "%s" marks where the command goes,
+// otherwise it is appended after a colon.
+function commandError(text: string, command: string, pathApi: typeof path.posix | typeof path.win32): PublicError {
+  const shown = pathApi.isAbsolute(command) ? pathApi.basename(command) : command;
+  const fill = (value: string) => (text.includes("%s") ? text.replace("%s", () => value) : `${text}: ${value}`);
+  return new PublicError(fill(command), undefined, shown === command ? undefined : fill(shown));
 }
