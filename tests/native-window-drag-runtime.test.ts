@@ -15,7 +15,7 @@ function hasSwift(): boolean {
   return spawnSync("swiftc", ["--version"], { stdio: "ignore" }).status === 0;
 }
 
-const describeNative = hasSwift() && existsSync(productionSource) && existsSync(launchOutcomeSource) && existsSync(testSource)
+const describeNative = hasSwift() && existsSync(productionSource) && existsSync(testSource)
   ? describe
   : describe.skip;
 

@@ -24,10 +24,10 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 const here = path.dirname(fileURLToPath(import.meta.url));
 const appRoot = path.resolve(here, "../native/macos-app");
 const updateStateSource = path.resolve(here, "../native/update-state/Sources/SgwUpdateState/UpdateNoticeState.swift");
+const launchOutcomeSource = path.join(appRoot, "Sources/SgwMac/Models/ConsoleLaunchOutcome.swift");
 const sources = [
   "Sources/SgwMac/App/AppState.swift",
   "Sources/SgwMac/Models/Models.swift",
-  "Sources/SgwMac/Models/ConsoleLaunchOutcome.swift",
   "Sources/SgwMac/Services/CLIRunner.swift",
   "Sources/SgwMac/Services/CommandActivityStore.swift",
   "Sources/SgwMac/Services/CommandRegistry.swift",
@@ -82,6 +82,7 @@ describeNative("native macOS AppState (real Swift sources)", () => {
         "-Xlinker", "-rpath",
         "-Xlinker", "@executable_path",
         ...sources,
+        launchOutcomeSource,
         "-o", binary
       ],
       { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }
