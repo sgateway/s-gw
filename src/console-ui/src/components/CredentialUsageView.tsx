@@ -9,6 +9,8 @@ import {
   DEFAULT_STALE_DAYS,
   buildUsageRows,
   dayLabel,
+  expirationStatus,
+  possibleMatches,
   isStaleOrUnused,
   normalizeStaleDays,
   summarizeTally,
@@ -18,7 +20,7 @@ import {
 import { shortHandle } from "@/lib/format";
 import type { ConsoleState, HandleSummary } from "@/lib/types";
 
-type Scope = "stale" | "all";
+type Scope = "stale" | "all" | "expired" | "duplicates" | "reused" | "no-history";
 
 const statusVariant: Record<UsageStatus, "destructive" | "secondary" | "outline"> = {
   "never-used": "destructive",
@@ -49,16 +51,22 @@ export function CredentialUsageView({
     [state.handles, report, staleDays]
   );
   const counts = useMemo(() => countStatuses(allRows), [allRows]);
+  const matches = useMemo(() => possibleMatches(state.handles), [state.handles]);
+  const reused = useMemo(() => new Set(state.audit.filter((event) => !event.demo && event.type === "secret.matched" && event.handle).map((event) => event.handle)), [state.audit]);
   const rows = useMemo(() => {
     const needle = search.trim().toLowerCase();
     return allRows.filter((row) => {
       if (scope === "stale" && !isStaleOrUnused(row)) return false;
+      if (scope === "no-history" && row.status !== "no-history") return false;
+      if (scope === "expired" && expirationStatus(row.credential.details?.expiresAt) !== "expired") return false;
+      if (scope === "duplicates" && !matches.has(row.credential.handle)) return false;
+      if (scope === "reused" && !reused.has(row.credential.handle)) return false;
       return rowMatches(row, needle);
     });
-  }, [allRows, scope, search]);
+  }, [allRows, scope, search, matches, reused]);
 
   const historyNote = report?.historyStartsAt
-    ? `s-gw history starts ${dayLabel(report.historyStartsAt)}. Uses are completed executions in the request and audit history; anything run outside s-gw is not counted.`
+    ? `Earliest retained record: ${dayLabel(report.historyStartsAt)}. Counts are observed completed executions, not lifetime use. History can be incomplete, and some executions may not have a completion record.`
     : report
       ? "s-gw has no request or audit history yet, so it cannot tell which credentials were used."
       : "This console did not receive usage data. Connect to a running s-gw daemon to see credential usage.";
@@ -68,7 +76,7 @@ export function CredentialUsageView({
       <div className="sgw-page-heading">
         <h1 className="text-2xl font-semibold tracking-normal">Credential Usage</h1>
         <p className="mt-1 text-sm text-muted-foreground">
-          When each credential was last used, by which agents and commands, and which ones look stale. Open a credential to edit or delete it.
+          Review recorded credential activity, expiry dates and possible matches. Open a credential for details. Recommendations are advisory.
         </p>
       </div>
 
@@ -76,11 +84,13 @@ export function CredentialUsageView({
 
       <div className="flex flex-wrap gap-2" data-usage-summary>
         <Badge variant="outline" data-usage-count="total">{state.handles.length.toLocaleString()} credentials</Badge>
-        <Badge variant="outline" data-usage-count="never-used">{counts["never-used"].toLocaleString()} never used</Badge>
-        <Badge variant="outline" data-usage-count="no-use-recorded">{counts["no-use-recorded"].toLocaleString()} no use recorded</Badge>
-        <Badge variant="outline" data-usage-count="stale">{counts.stale.toLocaleString()} not used in {staleDays}+ days</Badge>
-        <Badge variant="outline" data-usage-count="active">{counts.active.toLocaleString()} used recently</Badge>
+        {report ? <><Badge variant="outline" data-usage-count="no-use-recorded">{counts["no-use-recorded"].toLocaleString()} no use recorded</Badge>
+        <Badge variant="outline" data-usage-count="stale">{counts.stale.toLocaleString()} last recorded use {staleDays}+ days ago</Badge>
+        <Badge variant="outline" data-usage-count="active">{counts.active.toLocaleString()} other recorded use</Badge></> : <Badge variant="outline">Usage unavailable</Badge>}
+        <Button size="sm" variant="outline" onClick={() => setScope("no-history")}>{counts["no-history"].toLocaleString()} with unknown history</Button>
       </div>
+
+      <p className="text-sm text-muted-foreground">Review candidates include credentials with no retained use record as well as those with an older recorded use. No recorded use does not prove a credential was never used. A retained last-use date does not prove continuous inactivity. Check dependencies before deleting a credential. Archive is not available. Expiry is a user-entered date, not a provider verification. Matching names and metadata indicate possible duplicates only; retained audit handle matches are separate and may be incomplete.</p>
 
       <div className="sgw-event-log-card">
         <div className="sgw-event-log-toolbar flex-wrap gap-2">
@@ -94,16 +104,20 @@ export function CredentialUsageView({
               aria-label="Search credential usage"
             />
           </div>
-          <div className="flex items-center gap-1" role="group" aria-label="Which credentials">
+          <div className="flex flex-wrap items-center gap-1" role="group" aria-label="Which credentials">
             <Button size="sm" variant={scope === "stale" ? "default" : "outline"} data-usage-scope="stale" aria-pressed={scope === "stale"} onClick={() => setScope("stale")}>
-              Stale or unused
+              Review candidates
             </Button>
+            <Button size="sm" variant={scope === "expired" ? "default" : "outline"} aria-pressed={scope === "expired"} onClick={() => setScope("expired")}>Expired dates</Button>
+            <Button size="sm" variant={scope === "duplicates" ? "default" : "outline"} aria-pressed={scope === "duplicates"} onClick={() => setScope("duplicates")}>Possible matches</Button>
+            <Button size="sm" variant={scope === "reused" ? "default" : "outline"} aria-pressed={scope === "reused"} onClick={() => setScope("reused")}>Handle reuse</Button>
+            <Button size="sm" variant={scope === "no-history" ? "default" : "outline"} aria-pressed={scope === "no-history"} onClick={() => setScope("no-history")}>Unknown history</Button>
             <Button size="sm" variant={scope === "all" ? "default" : "outline"} data-usage-scope="all" aria-pressed={scope === "all"} onClick={() => setScope("all")}>
               All
             </Button>
           </div>
           <label className="flex items-center gap-2 text-sm text-muted-foreground">
-            Not used in
+            Last recorded use at least
             <Input
               type="number"
               min={1}
@@ -111,7 +125,7 @@ export function CredentialUsageView({
               value={daysInput}
               onChange={(event) => setDaysInput(event.target.value)}
               className="h-8 w-20"
-              aria-label="Stale after days"
+              aria-label="Days since last recorded use"
               data-usage-stale-days
             />
             days
@@ -120,15 +134,16 @@ export function CredentialUsageView({
         </div>
 
         <div className="sgw-event-table-wrap">
-          <Table className="sgw-event-table" data-usage-table>
+          <Table className="sgw-event-table min-w-[920px]" data-usage-table>
             <TableHeader>
               <TableRow>
                 <TableHead className="w-[26%]">Credential</TableHead>
                 <TableHead className="w-[22%]">Status</TableHead>
-                <TableHead className="w-[70px] text-right">Uses</TableHead>
+                <TableHead className="min-w-[110px] text-right">Recorded uses</TableHead>
+                <TableHead className="min-w-[240px]">Review</TableHead>
                 <TableHead>Agents</TableHead>
                 <TableHead>Commands</TableHead>
-                <TableHead className="w-[110px] text-right">Last used</TableHead>
+                <TableHead className="min-w-[140px] text-right">Last recorded use</TableHead>
               </TableRow>
             </TableHeader>
             <TableBody>
@@ -141,13 +156,22 @@ export function CredentialUsageView({
                   onClick={() => setCredential(row.credential)}
                 >
                   <TableCell className="font-medium" title={row.credential.handle}>
-                    <span className="block truncate">{row.credential.name}</span>
+                    <button type="button" className="block truncate text-left underline-offset-2 hover:underline focus-visible:outline focus-visible:outline-2" onClick={(event) => { event.stopPropagation(); setCredential(row.credential); }}>{row.credential.name}</button>
                     <span className="block truncate font-mono text-xs text-muted-foreground">{shortHandle(row.credential.handle)}</span>
                   </TableCell>
                   <TableCell>
                     <Badge variant={statusVariant[row.status]} className="whitespace-normal text-left" data-usage-label>{row.label}</Badge>
                   </TableCell>
-                  <TableCell className="text-right tabular-nums">{(row.usage?.useCount ?? 0).toLocaleString()}</TableCell>
+                  <TableCell className="text-right tabular-nums">{row.usage ? row.usage.useCount.toLocaleString() : "-"}</TableCell>
+                  <TableCell className="text-xs">
+                    {expirationStatus(row.credential.details?.expiresAt) === "expired" ? <div>Expiry date passed: {row.credential.details?.expiresAt}. Verify and rotate or remove if no longer needed.</div> : null}
+                    {expirationStatus(row.credential.details?.expiresAt) === "current" ? <div>Declared expiry: {row.credential.details?.expiresAt}.</div> : null}
+                    {expirationStatus(row.credential.details?.expiresAt) === "missing" ? <div>No expiry date recorded.</div> : null}
+                    {expirationStatus(row.credential.details?.expiresAt) === "invalid" ? <div>Invalid expiry date. Check credential details.</div> : null}
+                    {matches.has(row.credential.handle) ? <div>Possible metadata matches: {matches.get(row.credential.handle)?.map((match) => <button key={match.handle} type="button" className="mr-2 underline focus-visible:outline focus-visible:outline-2" onClick={(event) => { event.stopPropagation(); setCredential(match); }}>{match.name} ({shortHandle(match.handle)})</button>)} Compare purpose before any removal.</div> : null}
+                    {reused.has(row.credential.handle) ? <div>Existing handle matched during enrollment or storage migration.</div> : null}
+                    {isStaleOrUnused(row) ? <div>Review dependencies before considering deletion.</div> : null}
+                  </TableCell>
                   <TableCell className="truncate text-xs sm:text-sm" title={summarizeTally(row.usage?.agents, 99)}>{summarizeTally(row.usage?.agents)}</TableCell>
                   <TableCell className="truncate font-mono text-xs" title={summarizeTally(row.usage?.commands, 99)}>{summarizeTally(row.usage?.commands)}</TableCell>
                   <TableCell className="text-right text-muted-foreground">{row.usage?.lastUsedAt ? dayLabel(row.usage.lastUsedAt) : "-"}</TableCell>
@@ -156,8 +180,9 @@ export function CredentialUsageView({
             </TableBody>
           </Table>
           {rows.length === 0 ? (
-            <div className="py-8 text-center text-sm text-muted-foreground">
-              {scope === "stale" && !search.trim() ? `No credentials are unused or idle for ${staleDays}+ days.` : "No credentials match your search."}
+            <div className="space-y-2 py-8 text-center text-sm text-muted-foreground">
+              <p>{search.trim() ? "No credentials match this search and filter." : scope === "stale" && !report ? "Usage data is unavailable for review candidates." : scope === "all" ? "No credentials to show." : `No credentials match the ${scopeLabel(scope)} filter.`}</p>
+              {search.trim() || scope !== "all" ? <Button size="sm" variant="outline" onClick={() => { setSearch(""); setScope("all"); }}>Clear search and show all credentials</Button> : null}
             </div>
           ) : null}
         </div>
@@ -178,4 +203,9 @@ function rowMatches(row: UsageRow, needle: string): boolean {
   for (const item of row.usage?.agents || []) values.push(item.name);
   for (const item of row.usage?.commands || []) values.push(item.name);
   return values.some((value) => String(value || "").toLowerCase().includes(needle));
+}
+
+function scopeLabel(scope: Scope): string {
+  const labels: Record<Scope, string> = { stale: "review candidates", all: "all", expired: "expired dates", duplicates: "possible matches", reused: "handle reuse", "no-history": "unknown history" };
+  return labels[scope];
 }
