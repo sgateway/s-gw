@@ -215,7 +215,7 @@ When an agent runs into a credential problem it cannot solve (a bug, a missing c
 
 Issues are stored in the local s-gw store. Each one holds a kind (`fix` or `feature`), a title, what happened or what is missing, steps to reproduce, expected and actual results, and optionally what was tried. s-gw adds only its version, the OS family, the agent name and the time.
 
-s-gw enforces privacy rules itself, as a best-effort guard; the person who reviews the exact text before it leaves the machine is the final check. Text is normalized (Unicode NFKC, invisible and bidi characters removed) before any check. s-gw refuses an issue, and says what to remove so the agent can rewrite it, when a field contains any of these (all fields read together get the checks that do not depend on letter case, so a secret split across fields is still caught):
+s-gw enforces privacy rules itself, as a best-effort guard; the person who reviews the exact text before it leaves the machine is the final check. Text is normalized (Unicode NFKC, invisible and bidi characters removed) before any check. Fields over their length cap are refused before anything else runs. s-gw refuses an issue, and says what to remove so the agent can rewrite it, when a field contains any of these (all fields read together get the checks that do not depend on letter case, so a secret split across fields is still caught):
 
 - anything the secret scanner recognizes
 - private key material
@@ -225,8 +225,8 @@ s-gw enforces privacy rules itself, as a best-effort guard; the person who revie
 It replaces these with placeholders:
 
 - email addresses, `user@host` accounts and mentions
-- values of credentials stored in s-gw, as `<credential>`: any piece of a word from 6 to 256 characters, or a whole word of 3 to 5 characters, that matches a stored value (a value split across fields is refused instead)
-- absolute paths (Unix, Windows drive and UNC, whatever character follows the slash) and the local username
+- values of credentials stored in s-gw, as `<credential>`: s-gw compares the text with the decrypted stored values inside its own process, the way it redacts command output, so nothing is sent anywhere. Every value of 3 characters or more is matched at any position, including inside words and values with spaces, at any length. Values of 1 or 2 characters are not matched, and 1Password values only while s-gw holds a cached copy. A value split across fields is refused instead
+- absolute paths and the local username: a slash that is not preceded by a letter or digit (and is not part of `://`) starts a path, and Windows drive paths and UNC paths such as `\\server` are masked too
 - IP addresses
 - hostnames with any TLD, including anything after them
 - URLs (only the scheme is kept) and protocol-relative links

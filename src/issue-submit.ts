@@ -81,7 +81,7 @@ export function newIssueUrl(title: string, body: string): string {
 
 export async function buildIssueSubmission(report: IssueReport, options: SanitizeOptions = {}): Promise<IssueSubmission> {
   // Rule 7: nothing leaves without the stored-credential comparison.
-  if (!options.isStoredSecret) {
+  if (!options.storedValues) {
     throw new IssueSubmitRefused(["Unlock s-gw first so this issue can be checked against stored credentials before it leaves the machine."]);
   }
   await assertStillClean(report, options);

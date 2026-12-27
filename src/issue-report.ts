@@ -97,8 +97,9 @@ export class IssueReportRejected extends Error {
 }
 
 export interface SanitizeOptions {
-  // Matches an exact stored secret value. Absent when the store is locked.
-  isStoredSecret?: (value: string) => boolean;
+  // Decrypted stored credential values, compared in this process only. Absent when the store
+  // is locked or a value could not be read.
+  storedValues?: string[];
   homeDir?: string;
   username?: string;
 }
@@ -123,9 +124,19 @@ export async function sanitizeIssueReport(input: IssueReportInput, options: Sani
       problems.push({ field, code: "invalid_type", message: `${field} must be text.` });
       continue;
     }
+    // caps first, on the raw and the normalized text, so nothing expensive runs on oversized input
+    if (value.length > FIELD_LIMITS[field]) {
+      problems.push(tooLong(field, FIELD_LIMITS[field]));
+      continue;
+    }
     const text = normalizeText(value);
+    if (text.length > FIELD_LIMITS[field]) {
+      problems.push(tooLong(field, FIELD_LIMITS[field]));
+      continue;
+    }
     if (text) raw[field] = text;
   }
+  if (problems.some((item) => item.code === "too_long")) throw new IssueReportRejected(problems);
 
   for (const field of REQUIRED_FIELDS) {
     if (!raw[field]) problems.push({ field, code: "required", message: `${field} is required.` });
@@ -141,9 +152,10 @@ export async function sanitizeIssueReport(input: IssueReportInput, options: Sani
   }
 
   // Stored credential values are masked wherever they appear, before any other check sees them.
-  if (options.isStoredSecret) {
+  const storedValues = options.storedValues ? matchableValues(options.storedValues) : undefined;
+  if (storedValues) {
     for (const field of TEXT_FIELDS) {
-      if (raw[field]) raw[field] = maskStoredSecrets(raw[field]!, options.isStoredSecret, replaced);
+      if (raw[field]) raw[field] = maskStoredSecrets(raw[field]!, storedValues, replaced);
     }
   }
 
@@ -158,7 +170,7 @@ export async function sanitizeIssueReport(input: IssueReportInput, options: Sani
     if (!problems.some((item) => item.code === problem.code)) problems.push(problem);
   }
   // anything still matching here is split across fields, so it cannot be masked in place
-  if (options.isStoredSecret && storedSecretSpans(together, options.isStoredSecret).length) {
+  if (storedValues && storedSecretSpans(together, storedValues).length) {
     problems.push(storedProblem("all"));
   }
 
@@ -273,47 +285,49 @@ function storedProblem(field: string): GuardProblem {
   return { field, code: "stored_secret", message: `${fieldLabel(field)} contains a value that matches a credential stored in s-gw. Remove it.` };
 }
 
-// Rule 7. Stored values are only known by fingerprint, so every piece of every word is tried:
-// substrings from 6 to 256 characters anywhere in a word (longest first), and whole words of
-// 3 to 5 characters once surrounding punctuation is trimmed. Values with spaces are not found.
-// A false positive only masks text, so the bounds lean toward masking.
-const STORED_MIN_SUBSTRING = 6;
-const STORED_MIN_WORD = 3;
-const STORED_MAX_LENGTH = 256;
+// Rule 7. Stored values are compared in this process, the same way command output is redacted:
+// NFKC forms of both sides, anywhere in the text (inside words and across spaces), for every
+// value of 3 characters or more and any length. Values of 1 or 2 characters are not matched;
+// they would mask ordinary text everywhere. Placeholders s-gw wrote are never matched into.
+const STORED_MIN_LENGTH = 3;
+const PLACEHOLDER = /<(?:credential|path|host|url|email|user|ip|handle|package)>/g;
 
-function storedSecretSpans(text: string, isStoredSecret: (value: string) => boolean): Array<[number, number]> {
+function matchableValues(values: string[]): string[] {
+  const seen = new Set<string>();
+  for (const value of values) {
+    if (typeof value !== "string") continue;
+    const norm = value.normalize("NFKC").replace(INVISIBLE, "");
+    if (norm.length >= STORED_MIN_LENGTH) seen.add(norm);
+  }
+  return [...seen].sort((a, b) => b.length - a.length);
+}
+
+function storedSecretSpans(text: string, values: string[]): Array<[number, number]> {
+  const blocked: Array<[number, number]> = [];
+  for (const match of text.matchAll(PLACEHOLDER)) blocked.push([match.index ?? 0, (match.index ?? 0) + match[0].length]);
+  const overlapsPlaceholder = (start: number, end: number) => blocked.some(([from, to]) => start < to && end > from);
+
+  const found: Array<[number, number]> = [];
+  for (const value of values) {
+    let at = text.indexOf(value);
+    while (at !== -1) {
+      if (!overlapsPlaceholder(at, at + value.length)) found.push([at, at + value.length]);
+      at = text.indexOf(value, at + 1);
+    }
+  }
+  // overlapping matches of different values become one masked run
+  found.sort((a, b) => a[0] - b[0] || b[1] - a[1]);
   const spans: Array<[number, number]> = [];
-  for (const match of text.matchAll(/\S+/g)) {
-    const word = match[0];
-    const at = match.index ?? 0;
-    const lead = word.match(/^[("'`[<{]*/)![0].length;
-    const core = word.slice(lead).replace(/[)"'`\]>}.,;:!?]+$/, "");
-    if (core.length >= STORED_MIN_WORD && core.length < STORED_MIN_SUBSTRING && isStoredSecret(core)) {
-      spans.push([at + lead, at + lead + core.length]);
-      continue;
-    }
-    let i = 0;
-    while (i + STORED_MIN_SUBSTRING <= word.length) {
-      let hit = 0;
-      for (let len = Math.min(STORED_MAX_LENGTH, word.length - i); len >= STORED_MIN_SUBSTRING; len -= 1) {
-        if (isStoredSecret(word.slice(i, i + len))) {
-          hit = len;
-          break;
-        }
-      }
-      if (hit) {
-        spans.push([at + i, at + i + hit]);
-        i += hit;
-      } else {
-        i += 1;
-      }
-    }
+  for (const span of found) {
+    const last = spans[spans.length - 1];
+    if (last && span[0] < last[1]) last[1] = Math.max(last[1], span[1]);
+    else spans.push([span[0], span[1]]);
   }
   return spans;
 }
 
-function maskStoredSecrets(text: string, isStoredSecret: (value: string) => boolean, replaced: Set<string>): string {
-  const spans = storedSecretSpans(text, isStoredSecret);
+function maskStoredSecrets(text: string, values: string[], replaced: Set<string>): string {
+  const spans = storedSecretSpans(text, values);
   if (!spans.length) return text;
   replaced.add("stored credential");
   let out = text;
@@ -424,10 +438,14 @@ function replaceHandles(text: string, replaced: Set<string>): string {
 
 // Rule 4 shapes. Each one is masked whole, trailing sentence punctuation excluded.
 const PATH_TAIL = String.raw`(?:[^\s<>"'${"`"})\]]*[^\s<>"'${"`"})\].,;:!?])?`;
-// a slash at the start or after a space, quote, bracket or similar opens a path, whatever follows
-const UNIX_PATH = new RegExp(String.raw`(?<=^|[\s"'${"`"}([{<=,;*|])\/(?=[^\s/<>"'${"`"})\]])` + PATH_TAIL, "g");
+// Path rule, shared with the s-gw.com intake. URLs are masked before it runs. A slash opens a path
+// when it is not preceded by a letter or digit, is not one of the two slashes of "://", and is
+// followed by a character that is not whitespace or one of < > " ' ` ) ]. The path runs to the
+// next whitespace or one of those characters, minus trailing . , ; : ! ?
+const UNIX_PATH = new RegExp(String.raw`(?<![\p{L}\p{N}])(?!(?<=:)\/\/)(?<!:\/)\/(?=[^\s<>"'${"`"})\]])` + PATH_TAIL, "gu");
 const WINDOWS_PATH = new RegExp(String.raw`(?<![\w])[A-Za-z]:[\\/](?![\\/])` + PATH_TAIL, "g");
-const UNC_PATH = new RegExp(String.raw`(?<![\w\\])\\\\[^\s\\<>"'${"`"})\]]+\\` + PATH_TAIL, "g");
+// \\server alone or \\server\share\...
+const UNC_PATH = new RegExp(String.raw`(?<![\p{L}\p{N}\\])\\\\[^\s\\<>"'${"`"})\]]+(?:\\` + PATH_TAIL + ")?", "gu");
 // user@host with or without a domain; the host must start with a letter so pkg@1.2.3 stays
 const ACCOUNT = /[A-Za-z0-9._%+-]+@[A-Za-z][A-Za-z0-9-]*(?:\.[A-Za-z0-9-]+)*/g;
 
@@ -516,7 +534,7 @@ function escapeRegExp(value: string): string {
 // without the per-field length caps, plus a check that sanitizing again changes nothing.
 export async function outgoingTextProblems(text: string, options: SanitizeOptions = {}): Promise<GuardProblem[]> {
   const problems = await fieldProblems("text", text, options, {});
-  if (options.isStoredSecret && storedSecretSpans(text, options.isStoredSecret).length) problems.push(storedProblem("text"));
+  if (options.storedValues && storedSecretSpans(text, matchableValues(options.storedValues)).length) problems.push(storedProblem("text"));
   const again = replacePrivateDetails(replaceHandles(text, new Set()), new Set(), options);
   if (again !== text) {
     problems.push({ field: "text", code: "not_clean", message: "The text still contains details that would be replaced with placeholders." });

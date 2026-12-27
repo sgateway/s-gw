@@ -109,9 +109,10 @@ export function boundaryInputs(): CaseInput[] {
 
   // rule 4 paths, including Unicode and punctuation right after the slash
   const paths = ["/\u{1F98A}private", "/!secret", "/\u65e5\u672c/\u8a2d\u5b9a", "/\u00fc/x", "\"/quoted/path\"", "(/in/parens)",
-    "/a", "C:\\\u{1F98A}\\x", "c:/lower/drive", "\\\\\u{1F98A}srv\\share\\x", "\\\\srv\\share"];
+    "/a", "C:\\\u{1F98A}\\x", "c:/lower/drive", "\\\\\u{1F98A}srv\\share\\x", "\\\\srv\\share", "\\\\server",
+    "path#/private/x", "path?/private/x", "note:/private/x", "~/private/x", "_/private/x", "./run/x", "-/private/x"];
   for (const value of paths) add(`path ${value}`, { whatHappened: `It read ${value} first.` });
-  for (const value of ["and/or", "1/2", "a / b"]) add(`not a path: ${value}`, { whatHappened: `It read ${value} first.` });
+  for (const value of ["and/or", "1/2", "a / b", "\u00e9t\u00e9/hiver", "s-gw/cli"]) add(`not a path: ${value}`, { whatHappened: `It read ${value} first.` });
 
   // rule 4 allowlist spellings
   const links = [

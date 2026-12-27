@@ -1,11 +1,11 @@
 {
   "version": 3,
-  "description": "Shared corpus for the s-gw issue privacy guard. The client (src/issue-report.ts) and the s-gw.com intake must give the same result for every case. Inputs are written by hand (guardCases) or generated at boundaries (generatedCases: length caps, rule 3 thresholds, Unicode and punctuation paths, allowlist spellings); every expected result is produced by the real client sanitizer by tests/issue-guard-corpus-build.ts, and a test fails when this file is out of date (regenerate with: npx tsx tests/issue-guard-corpus-build.ts --write). Input fields override 'base'. A field given as {\"join\": [...]} is joined at runtime so the repository secret scan stays clean. Accept cases give the complete client output (kind and every text field); the server guard must accept that output unchanged. Refuse cases list the exact {field, code} refusals in order; field 'all' means the fields read together (title, whatHappened, stepsToReproduce, expected, actual, tried, joined with no separator). On 'all' only the case-independent checks run: secret scanner, key and token shapes, private keys, hex runs, mixed letter and digit tokens, base64 runs with a digit, +, / or =, and stored values. Case-based blob checks (mixed case, single-case runs of 32 or more, key-like segment groups) run per field only. Allowlisted links come out lowercase and on https. Render cases give the exact fenced block for a user field in GitHub Markdown (rule 6).",
+  "description": "Shared corpus for the s-gw issue privacy guard. The client (src/issue-report.ts) and the s-gw.com intake must give the same result for every case. Inputs are written by hand (guardCases) or generated at boundaries (generatedCases: length caps, rule 3 thresholds, Unicode and punctuation paths, allowlist spellings); every expected result is produced by the real client sanitizer by tests/issue-guard-corpus-build.ts, and a test fails when this file is out of date (regenerate with: npx tsx tests/issue-guard-corpus-build.ts --write). Input fields override 'base'. A field given as {\"join\": [...]} is joined at runtime so the repository secret scan stays clean. Accept cases give the complete client output (kind and every text field); the server guard must accept that output unchanged. Refuse cases list the exact {field, code} refusals in order; field 'all' means the fields read together (title, whatHappened, stepsToReproduce, expected, actual, tried, joined with no separator). On 'all' only the case-independent checks run: secret scanner, key and token shapes, private keys, hex runs, mixed letter and digit tokens, base64 runs with a digit, +, / or =, and stored values. Case-based blob checks (mixed case, single-case runs of 32 or more, key-like segment groups) run per field only. Allowlisted links come out lowercase and on https. Path rule (applied after URLs are masked): a slash opens a path when it is not preceded by a Unicode letter or digit, is not one of the two slashes of '://', and is followed by a character that is not whitespace or one of < > \" ' ` ) ]; the path runs to the next whitespace or one of those characters, minus trailing . , ; : ! ?. Windows drive paths (C:\\ or C:/) and UNC paths (\\\\server, with or without \\share\\...) are masked too. Render cases give the exact fenced block for a user field in GitHub Markdown (rule 6).",
   "options": "Run guard cases with no stored-credential matcher, no home directory and no username, so both sides see the same input.",
   "differences": [
     {
       "rule": 7,
-      "client": "Masks stored credential values as <credential>: substrings of 6 to 256 characters anywhere inside a word, and whole words of 3 to 5 characters after trimming punctuation. A value split across fields is refused (stored_secret on 'all'). Submit refuses until the store is unlocked and the comparison passes.",
+      "client": "Masks stored credential values as <credential>, compared in the client process against the decrypted values (NFKC forms of both sides): every value of 3 characters or more, at any position (inside words and across spaces) and any length. Values of 1 or 2 characters are not matched. 1Password values count only while s-gw holds a cached copy. A value split across fields is refused (stored_secret on 'all'). Field caps are enforced before the comparison. Submit refuses until the store is unlocked and the comparison passes.",
       "server": "Has no stored credentials, so it cannot run this check.",
       "corpus": "Not covered here; the client tests it separately."
     },
@@ -2135,6 +2135,150 @@
       ]
     },
     {
+      "name": "path \\\\server",
+      "input": {
+        "whatHappened": "It read \\\\server first."
+      },
+      "expect": "accept",
+      "output": {
+        "kind": "fix",
+        "title": "Approval never arrives for an HTTPS request",
+        "whatHappened": "It read <path> first.",
+        "stepsToReproduce": "1. Request an HTTPS operation with an API token handle.\n2. Approve it in the console.\n3. Ask for the result.",
+        "expected": "The request runs once it is approved.",
+        "actual": "The request stays pending."
+      },
+      "replaced": [
+        "path"
+      ]
+    },
+    {
+      "name": "path path#/private/x",
+      "input": {
+        "whatHappened": "It read path#/private/x first."
+      },
+      "expect": "accept",
+      "output": {
+        "kind": "fix",
+        "title": "Approval never arrives for an HTTPS request",
+        "whatHappened": "It read path#<path> first.",
+        "stepsToReproduce": "1. Request an HTTPS operation with an API token handle.\n2. Approve it in the console.\n3. Ask for the result.",
+        "expected": "The request runs once it is approved.",
+        "actual": "The request stays pending."
+      },
+      "replaced": [
+        "path"
+      ]
+    },
+    {
+      "name": "path path?/private/x",
+      "input": {
+        "whatHappened": "It read path?/private/x first."
+      },
+      "expect": "accept",
+      "output": {
+        "kind": "fix",
+        "title": "Approval never arrives for an HTTPS request",
+        "whatHappened": "It read path?<path> first.",
+        "stepsToReproduce": "1. Request an HTTPS operation with an API token handle.\n2. Approve it in the console.\n3. Ask for the result.",
+        "expected": "The request runs once it is approved.",
+        "actual": "The request stays pending."
+      },
+      "replaced": [
+        "path"
+      ]
+    },
+    {
+      "name": "path note:/private/x",
+      "input": {
+        "whatHappened": "It read note:/private/x first."
+      },
+      "expect": "accept",
+      "output": {
+        "kind": "fix",
+        "title": "Approval never arrives for an HTTPS request",
+        "whatHappened": "It read note:<path> first.",
+        "stepsToReproduce": "1. Request an HTTPS operation with an API token handle.\n2. Approve it in the console.\n3. Ask for the result.",
+        "expected": "The request runs once it is approved.",
+        "actual": "The request stays pending."
+      },
+      "replaced": [
+        "path"
+      ]
+    },
+    {
+      "name": "path ~/private/x",
+      "input": {
+        "whatHappened": "It read ~/private/x first."
+      },
+      "expect": "accept",
+      "output": {
+        "kind": "fix",
+        "title": "Approval never arrives for an HTTPS request",
+        "whatHappened": "It read ~<path> first.",
+        "stepsToReproduce": "1. Request an HTTPS operation with an API token handle.\n2. Approve it in the console.\n3. Ask for the result.",
+        "expected": "The request runs once it is approved.",
+        "actual": "The request stays pending."
+      },
+      "replaced": [
+        "path"
+      ]
+    },
+    {
+      "name": "path _/private/x",
+      "input": {
+        "whatHappened": "It read _/private/x first."
+      },
+      "expect": "accept",
+      "output": {
+        "kind": "fix",
+        "title": "Approval never arrives for an HTTPS request",
+        "whatHappened": "It read _<path> first.",
+        "stepsToReproduce": "1. Request an HTTPS operation with an API token handle.\n2. Approve it in the console.\n3. Ask for the result.",
+        "expected": "The request runs once it is approved.",
+        "actual": "The request stays pending."
+      },
+      "replaced": [
+        "path"
+      ]
+    },
+    {
+      "name": "path ./run/x",
+      "input": {
+        "whatHappened": "It read ./run/x first."
+      },
+      "expect": "accept",
+      "output": {
+        "kind": "fix",
+        "title": "Approval never arrives for an HTTPS request",
+        "whatHappened": "It read .<path> first.",
+        "stepsToReproduce": "1. Request an HTTPS operation with an API token handle.\n2. Approve it in the console.\n3. Ask for the result.",
+        "expected": "The request runs once it is approved.",
+        "actual": "The request stays pending."
+      },
+      "replaced": [
+        "path"
+      ]
+    },
+    {
+      "name": "path -/private/x",
+      "input": {
+        "whatHappened": "It read -/private/x first."
+      },
+      "expect": "accept",
+      "output": {
+        "kind": "fix",
+        "title": "Approval never arrives for an HTTPS request",
+        "whatHappened": "It read -<path> first.",
+        "stepsToReproduce": "1. Request an HTTPS operation with an API token handle.\n2. Approve it in the console.\n3. Ask for the result.",
+        "expected": "The request runs once it is approved.",
+        "actual": "The request stays pending."
+      },
+      "replaced": [
+        "path"
+      ]
+    },
+    {
       "name": "not a path: and/or",
       "input": {
         "whatHappened": "It read and/or first."
@@ -2176,6 +2320,38 @@
         "kind": "fix",
         "title": "Approval never arrives for an HTTPS request",
         "whatHappened": "It read a / b first.",
+        "stepsToReproduce": "1. Request an HTTPS operation with an API token handle.\n2. Approve it in the console.\n3. Ask for the result.",
+        "expected": "The request runs once it is approved.",
+        "actual": "The request stays pending."
+      },
+      "replaced": []
+    },
+    {
+      "name": "not a path: été/hiver",
+      "input": {
+        "whatHappened": "It read été/hiver first."
+      },
+      "expect": "accept",
+      "output": {
+        "kind": "fix",
+        "title": "Approval never arrives for an HTTPS request",
+        "whatHappened": "It read été/hiver first.",
+        "stepsToReproduce": "1. Request an HTTPS operation with an API token handle.\n2. Approve it in the console.\n3. Ask for the result.",
+        "expected": "The request runs once it is approved.",
+        "actual": "The request stays pending."
+      },
+      "replaced": []
+    },
+    {
+      "name": "not a path: s-gw/cli",
+      "input": {
+        "whatHappened": "It read s-gw/cli first."
+      },
+      "expect": "accept",
+      "output": {
+        "kind": "fix",
+        "title": "Approval never arrives for an HTTPS request",
+        "whatHappened": "It read s-gw/cli first.",
         "stepsToReproduce": "1. Request an HTTPS operation with an API token handle.\n2. Approve it in the console.\n3. Ask for the result.",
         "expected": "The request runs once it is approved.",
         "actual": "The request stays pending."

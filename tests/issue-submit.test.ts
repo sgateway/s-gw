@@ -10,7 +10,7 @@ import {
 } from "../src/issue-submit.js";
 
 // the stored-credential comparison is required before anything leaves the machine
-const checked = { isStoredSecret: () => false };
+const checked = { storedValues: [] as string[] };
 
 function joined(...parts: string[]): string {
   return parts.join("");
@@ -133,13 +133,13 @@ describe("GitHub submission link", () => {
   });
 
   it("refuses a stored credential inside a longer word at submit time", async () => {
-    await expect(buildIssueSubmission(issue({ tried: "Used build-qzx7kpw-final by hand." }), { isStoredSecret: (word: string) => word === "qzx7kpw" }))
+    await expect(buildIssueSubmission(issue({ tried: "Used build-qzx7kpw-final by hand." }), { storedValues: ["qzx7kpw"] }))
       .rejects.toThrow(/placeholders \(stored credential\)/);
   });
 
   it("refuses a stored credential value at submit time", async () => {
     const value = "storedvaluewithoutanyshape";
-    await expect(buildIssueSubmission(issue({ tried: `Set it to ${value} by hand.` }), { isStoredSecret: (word: string) => word === value }))
+    await expect(buildIssueSubmission(issue({ tried: `Set it to ${value} by hand.` }), { storedValues: [value] }))
       .rejects.toThrow(/placeholders \(stored credential\)/);
   });
 

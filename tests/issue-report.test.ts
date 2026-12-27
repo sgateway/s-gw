@@ -73,11 +73,46 @@ describe("s-gw issue sanitizer", () => {
 
   it("masks a value that matches a stored credential", async () => {
     const stored = "plainwordsecretvalue";
-    const result = await sanitizeIssueReport(clean({ tried: `Set the variable to ${stored} by hand.` }), {
-      isStoredSecret: (value: string) => value === stored
-    });
+    const result = await sanitizeIssueReport(clean({ tried: `Set the variable to ${stored} by hand.` }), { storedValues: [stored] });
     expect(result.report.tried).toBe("Set the variable to <credential> by hand.");
     expect(result.replaced).toEqual(["stored credential"]);
+  });
+
+  it("masks stored values with spaces, fullwidth forms, 3 characters inside a word and 300 characters", async () => {
+    const long = Array.from({ length: 30 }, (_, i) => `seg${i}x`).join(" ").padEnd(300, "q");
+    const result = await sanitizeIssueReport(clean({
+      whatHappened: "It printed a b secret twice.",
+      stepsToReproduce: "1. Type the \uff50\uff41\uff53\uff53\uff57\uff4f\uff52\uff44\uff58 value.",
+      expected: "The word carpet stays readable.",
+      tried: `Pasted ${long} once.`
+    }), { storedValues: ["a b secret", "passwordx", "rpe", long, "zz"] });
+    expect(result.report.whatHappened).toBe("It printed <credential> twice.");
+    expect(result.report.stepsToReproduce).toBe("1. Type the <credential> value.");
+    expect(result.report.expected).toBe("The word ca<credential>t stays readable.");
+    expect(result.report.tried).toBe("Pasted <credential> once.");
+    // values of 1 or 2 characters are a documented limit
+    expect(result.report.actual).toBe(clean().actual);
+  });
+
+  it("matches a fullwidth stored value against plain text", async () => {
+    const result = await sanitizeIssueReport(clean({ tried: "Typed passwordx again." }), { storedValues: ["\uff50\uff41\uff53\uff53\uff57\uff4f\uff52\uff44\uff58"] });
+    expect(result.report.tried).toBe("Typed <credential> again.");
+  });
+
+  it("refuses oversized fields before any credential comparison and stays fast at the caps", async () => {
+    let touched = 0;
+    const values = new Proxy([] as string[], { get(target, key, receiver) { touched += 1; return Reflect.get(target, key, receiver); } });
+    const oversized = await rejection(clean({ whatHappened: "ab ".repeat(7000) }), { storedValues: values });
+    expect(oversized.join(" ")).toMatch(/whatHappened is longer than 2000/);
+    expect(touched).toBe(0);
+
+    const stored = Array.from({ length: 400 }, (_, i) => `v${i}-${"k".repeat(i % 300)}`);
+    const full = (cap: number) => `${"word ".repeat(cap).slice(0, cap - 1)}z`;
+    const started = performance.now();
+    await sanitizeIssueReport(clean({
+      title: full(120), whatHappened: full(2000), stepsToReproduce: full(2000), expected: full(1000), actual: full(1000), tried: full(1000)
+    }), { storedValues: stored });
+    expect(performance.now() - started).toBeLessThan(1500);
   });
 
   it("rejects fenced code blocks and multi-line code", async () => {

@@ -1629,7 +1629,7 @@ export class SecretStore {
         lastReportedAt: nowIso,
         repeatCount: 1
       };
-      if (!guard.isStoredSecret) report.credentialCheck = "pending";
+      if (!guard.storedValues) report.credentialCheck = "pending";
       kept.push(report);
       store.issueReports = kept;
       store.audit.push(audit("issue_report.filed", `Issue ${report.id} (${report.kind}) filed by ${agent.name}.`));
@@ -1651,17 +1651,30 @@ export class SecretStore {
   }
 
   private async issueGuardOptions() {
-    let matcher: Awaited<ReturnType<SecretStore["storedSecretMatcher"]>> = null;
+    // a locked store still takes issues; the shape checks run either way
+    const storedValues = await this.issueGuardSecretValues().catch(() => null);
+    return { ...defaultSanitizeOptions(), storedValues: storedValues ?? undefined };
+  }
+
+  // Stored credential values for the issue guard, compared in this process like command output
+  // redaction; they never leave it. 1Password values count only while s-gw holds a cached copy.
+  // Null while locked or when any value cannot be read, so the issue stays "not yet checked".
+  private async issueGuardSecretValues(): Promise<string[] | null> {
+    const store = await this.read();
+    const values: string[] = [];
     try {
-      matcher = await this.storedSecretMatcher();
+      fingerprintSecret("s-gw-unlock-probe");
+      for (const record of store.secrets) {
+        if (record.backend === "onepassword") {
+          if (record.cache && isValidSecretCache(record.cache)) values.push(decryptSecret(record.cache.encrypted));
+          continue;
+        }
+        values.push(record.backend === "keychain" ? getMacKeychainItem(keychainRefFromRecord(record)) : decryptSecret(record.encrypted));
+      }
     } catch {
-      // a locked store still takes issues; the shape checks run either way
-      matcher = null;
+      return null;
     }
-    return {
-      ...defaultSanitizeOptions(),
-      isStoredSecret: matcher ? (value: string) => Boolean(matcher!(value)) : undefined
-    };
+    return values;
   }
 
   // Builds the prefilled GitHub link from the stored record only. Changes nothing.
