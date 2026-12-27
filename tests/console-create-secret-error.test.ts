@@ -25,6 +25,9 @@ vi.mock("node:http", async (importOriginal) => ({
   }
 }));
 
+let everyCodeUnit = "SYNTH";
+for (let code = 0; code < 0x10000; code++) everyCodeUnit += String.fromCharCode(code);
+
 describe("console credential creation diagnostic response", () => {
   const value = "  \tSYNTHETIC-INVALID-VALUE\r\n\r\nsynthetic café \t\r\n";
   const diagnostic = "Credential helper status 17. Unlock the user keyring.";
@@ -81,6 +84,7 @@ describe("console credential creation diagnostic response", () => {
     { label: "a value inside the default marker", value: "submitted", failure: "Helper denied submitted, Value: submitted", shown: "Helper denied [hidden], Value: [hidden]", status: 409 },
     { label: "a value inside every marker", value: "hidden", failure: "Helper rejected hidden.", shown: "Helper rejected [submitted value].", status: 500 },
     { label: "overlapping matches", value: "XYXY", failure: "Unlock failed for XYXYXY then XYXYX.", shown: "Unlock failed for [submitted value] then [submitted value]X.", status: 409 },
+    { label: "a value holding every UTF-16 code unit", value: everyCodeUnit, failure: `Invalid input ${everyCodeUnit}.`, shown: "Invalid input [submitted value].", status: 400 },
     { label: "a marker that would spell the value again", value: "e]ab", failure: "Helper echoed e]abab.", shown: "Helper echoed [hidden]ab.", status: 500 }
   ] as const)("masks $label", async ({ value: submitted, failure, shown, status }) => {
     const addKeychainSecret = vi.fn().mockRejectedValue(new Error(failure));

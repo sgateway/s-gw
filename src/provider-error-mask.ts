@@ -41,20 +41,52 @@ export function maskSubmittedValue(message: string, submitted: string, masks: re
   // alone never holds a form, so any re-spelled form has to include a marker
   // character. A marker made of a character no form uses can't do that, so this
   // always hides the value without touching any other text.
-  return renderMasked(message, covered, unusedCharMarker(forms));
+  const unused = unusedCodeUnit(forms);
+  if (unused !== undefined) return renderMasked(message, covered, unused);
+  // The value uses every UTF-16 code unit. A re-spelled form that touches a marker
+  // longer than every form has to start or end inside it, so repeating a character
+  // that no form starts or ends with is still safe.
+  return renderMasked(message, covered, edgeSafeMarker(forms));
 }
 
 const SPARE_MARKER_CHARS = "*~^#";
+const CODE_UNITS = 0x10000;
 
-function unusedCharMarker(forms: string[]): string {
+function codeUnitsIn(forms: string[]): Uint8Array {
+  const seen = new Uint8Array(CODE_UNITS);
+  for (const form of forms) {
+    for (let i = 0; i < form.length; i++) seen[form.charCodeAt(i)] = 1;
+  }
+  return seen;
+}
+
+// Same order as before: the spare characters, then U+2022 upward, then the rest.
+// One pass over the code units at most, so it always ends.
+function unusedCodeUnit(forms: string[]): string | undefined {
+  const seen = codeUnitsIn(forms);
   for (const char of SPARE_MARKER_CHARS) {
-    if (!forms.some((form) => form.includes(char))) return char;
+    if (!seen[char.charCodeAt(0)]) return char;
   }
-  // A value can't use every code point, so this ends quickly.
-  for (let code = 0x2022; ; code++) {
-    const char = String.fromCharCode(code);
-    if (!forms.some((form) => form.includes(char))) return char;
+  for (let step = 0; step < CODE_UNITS; step++) {
+    const code = (0x2022 + step) % CODE_UNITS;
+    if (!seen[code]) return String.fromCharCode(code);
   }
+  return undefined;
+}
+
+function edgeSafeMarker(forms: string[]): string {
+  const edges = new Set<number>();
+  let longest = 0;
+  for (const form of forms) {
+    edges.add(form.charCodeAt(0));
+    edges.add(form.charCodeAt(form.length - 1));
+    if (form.length > longest) longest = form.length;
+  }
+  // Two edges per form and at most eight forms, so one of these 30 is always free.
+  for (const char of SPARE_MARKER_CHARS + "abcdefghijklmnopqrstuvwxyz") {
+    if (!edges.has(char.charCodeAt(0))) return char.repeat(longest + 1);
+  }
+  throw new Error("No safe masking marker found.");
 }
 
 // Overlapping and adjacent matches merge into one span, so no tail of a match survives.

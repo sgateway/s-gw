@@ -56,4 +56,44 @@ describe("provider error masking", () => {
       }
     }
   });
+
+  describe("values that use every UTF-16 code unit", () => {
+    let every = "";
+    for (let code = 0; code < 0x10000; code++) every += String.fromCharCode(code);
+    const without = (code: number) => every.slice(0, code) + every.slice(code + 1);
+
+    it("ends, hides the value and keeps the rest of the message", () => {
+      const value = `SYNTH${every}`;
+      const started = Date.now();
+      const masked = maskSubmittedValue(`Unlock the keyring. Value: ${value} Run s-gw unlock.`, value, []);
+      expect(Date.now() - started).toBeLessThan(5_000);
+      expect(masked.includes(value)).toBe(false);
+      expect(masked.startsWith("Unlock the keyring. Value: *")).toBe(true);
+      expect(masked.endsWith("* Run s-gw unlock.")).toBe(true);
+      expect(/^Unlock the keyring\. Value: \*+ Run s-gw unlock\.$/.test(masked)).toBe(true);
+    }, 10_000);
+
+    it("skips characters that a form starts or ends with", () => {
+      const value = `*${every}~`;
+      const masked = maskSubmittedValue(`a ${value} b ${value} c`, value, []);
+      expect(masked.includes(value)).toBe(false);
+      expect(/^a \^+ b \^+ c$/.test(masked)).toBe(true);
+    }, 10_000);
+
+    it("also ends with the default markers", () => {
+      const value = `SYNTH${every}`;
+      const masked = maskSubmittedValue(`Invalid value ${value}${value.slice(0, 9)} end`, value);
+      expect(masked.includes(value)).toBe(false);
+      expect(masked.startsWith("Invalid value ")).toBe(true);
+      expect(masked.endsWith(" end")).toBe(true);
+    }, 10_000);
+
+    it("uses the one unused code unit, searching from U+2022 and wrapping round", () => {
+      for (const code of [0x2022, 0xffff, 0x0000, 0x2021, 0xd800]) {
+        const value = `S${without(code)}`;
+        const masked = maskSubmittedValue(`x ${value} y`, value, []);
+        expect(masked).toBe(`x ${String.fromCharCode(code)} y`);
+      }
+    }, 20_000);
+  });
 });
