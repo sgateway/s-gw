@@ -405,6 +405,7 @@ describeUnix("browser enrollment channel authentication", () => {
   });
 
   it("refuses a local client without the host key, or with the wrong one", async () => {
+    const rejectionWrites = vi.spyOn(store, "recordBrowserEnrollmentRejection");
     const speak = (mac: string) => new Promise<Record<string, unknown>[]>((resolve) => {
       const frames: Record<string, unknown>[] = [];
       const socket = net.connect(brokerSocketPath(tmpHome));
@@ -431,6 +432,8 @@ describeUnix("browser enrollment channel authentication", () => {
     // A proof made with some other key is just as useless.
     const wrongKey = await speak(createHmac("sha256", randomBytes(32)).update("guess").digest("base64url"));
     expect(wrongKey.map((frame) => frame.type)).toEqual(["hello", "error"]);
+    expect(rejectionWrites).toHaveBeenCalledTimes(2);
+    await Promise.all(rejectionWrites.mock.results.map((result) => result.value));
     await vi.waitFor(async () => {
       const rejections = (await store.auditLog()).filter((event) => event.type === "browser_enrollment.rejected" && event.message.includes("unauthenticated"));
       expect(rejections.length).toBe(2);
