@@ -29,6 +29,7 @@ import { getAgentCodeGuardPlan, listAgentProfiles, renderAgentMcpSnippet, resolv
 import { assertMacRuntimeForManagedSurfaces, getPackageLayout, readinessForUnlock } from "./install.js";
 import { getSgwInstanceKey } from "./paths.js";
 import { PublicError } from "./public-error.js";
+import { maskSubmittedValue } from "./provider-error-mask.js";
 import { SecretStore, previewScopedAllowPolicy, type AddApprovalPolicyRuleInput, type UpdateApprovalPolicyRuleInput } from "./store.js";
 import { buildApprovalSummary } from "./approval-summary.js";
 import { unlockStatus } from "./unlock.js";
@@ -1848,17 +1849,6 @@ const UNEXPECTED_ERROR_MESSAGE = "The s-gw console hit an unexpected error. Deta
 // "unlock the keyring"), so provider failures stay readable unless they name a local path.
 const LOCAL_PATH_PATTERN = /(?:^|[\s:'"(=])(?:~?\/[^\s/]+\/|[A-Za-z]:\\)/;
 
-// The first marker that cannot itself contain the submitted value is used.
-const SUBMITTED_VALUE_MASKS = ["[submitted value]", "[hidden]", "<masked>", "#"];
-// Used when masking cannot hide the value; the last entry is too short to hold any value.
-const UNMASKABLE_PROVIDER_ERRORS = [
-  "The credential helper rejected the value, and its message repeated it, so the message is not shown.",
-  "Credential helper failed.",
-  "#"
-];
-// Shorter values would mask ordinary words in the diagnostic.
-const MIN_MASKED_VALUE_LENGTH = 4;
-
 function credentialProviderError(error: unknown, submitted = ""): unknown {
   if (error instanceof PublicError || error instanceof HttpError || !(error instanceof Error)) {
     return error;
@@ -1868,69 +1858,6 @@ function credentialProviderError(error: unknown, submitted = ""): unknown {
   }
   // Status comes from the unmasked text so masking never changes it.
   return new PublicError(maskSubmittedValue(error.message, submitted), statusForErrorMessage(error.message));
-}
-
-function submittedValueForms(submitted: string): string[] {
-  const forms = new Set<string>();
-  for (const raw of [submitted, submitted.replaceAll("\r\n", "\n")]) {
-    for (const candidate of [raw, raw.trim()]) {
-      if (candidate.length < MIN_MASKED_VALUE_LENGTH) continue;
-      forms.add(candidate);
-      forms.add(JSON.stringify(candidate).slice(1, -1));
-    }
-  }
-  return [...forms];
-}
-
-function containsAny(text: string, forms: string[]): boolean {
-  for (const form of forms) {
-    if (text.includes(form)) return true;
-  }
-  return false;
-}
-
-// Helpers sometimes echo the value back, raw, trimmed or JSON-escaped. Other encodings
-// and unrelated secrets in helper output are not caught here.
-function maskSubmittedValue(message: string, submitted: string): string {
-  const forms = submittedValueForms(submitted);
-  if (forms.length === 0) return message;
-
-  const marker = SUBMITTED_VALUE_MASKS.find((candidate) => !containsAny(candidate, forms));
-  if (!marker) return unmaskableProviderError(forms);
-
-  const masked = maskSpans(message, forms, marker);
-  // A marker next to leftover text can still spell the value; never return that.
-  if (containsAny(masked, forms)) return unmaskableProviderError(forms);
-  return masked;
-}
-
-function unmaskableProviderError(forms: string[]): string {
-  return UNMASKABLE_PROVIDER_ERRORS.find((text) => !containsAny(text, forms)) ?? "#";
-}
-
-// Overlapping and adjacent matches merge into one span, so no tail of a match survives.
-function maskSpans(message: string, forms: string[], marker: string): string {
-  const covered = new Array<boolean>(message.length).fill(false);
-  for (const form of forms) {
-    let at = message.indexOf(form);
-    while (at !== -1) {
-      for (let i = at; i < at + form.length; i++) covered[i] = true;
-      at = message.indexOf(form, at + 1);
-    }
-  }
-
-  let out = "";
-  let i = 0;
-  while (i < message.length) {
-    if (!covered[i]) {
-      out += message[i];
-      i++;
-      continue;
-    }
-    out += marker;
-    while (i < message.length && covered[i]) i++;
-  }
-  return out;
 }
 
 function logUnexpectedError(error: unknown): void {

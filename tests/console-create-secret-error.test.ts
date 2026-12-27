@@ -81,7 +81,7 @@ describe("console credential creation diagnostic response", () => {
     { label: "a value inside the default marker", value: "submitted", failure: "Helper denied submitted, Value: submitted", shown: "Helper denied [hidden], Value: [hidden]", status: 409 },
     { label: "a value inside every marker", value: "hidden", failure: "Helper rejected hidden.", shown: "Helper rejected [submitted value].", status: 500 },
     { label: "overlapping matches", value: "XYXY", failure: "Unlock failed for XYXYXY then XYXYX.", shown: "Unlock failed for [submitted value] then [submitted value]X.", status: 409 },
-    { label: "a marker that would spell the value again", value: "e]ab", failure: "Helper echoed e]abab.", shown: "The credential helper rejected the value, and its message repeated it, so the message is not shown.", status: 500 }
+    { label: "a marker that would spell the value again", value: "e]ab", failure: "Helper echoed e]abab.", shown: "Helper echoed [hidden]ab.", status: 500 }
   ] as const)("masks $label", async ({ value: submitted, failure, shown, status }) => {
     const addKeychainSecret = vi.fn().mockRejectedValue(new Error(failure));
     const store = { init: vi.fn(), storePath: path.join(getSgwHome(), "synthetic-store.json"), addKeychainSecret };
