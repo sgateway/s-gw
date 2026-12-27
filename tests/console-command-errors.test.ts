@@ -101,6 +101,29 @@ describe("console command resolver errors", () => {
     expect(result.error.includes("other-tool")).toBe(false);
   });
 
+  // Windows versions of the two cases above, using the win32 resolver on real temp
+  // files. They run natively on Windows CI and through the win32 rules elsewhere.
+  it("returns main's text for a missing absolute path under the win32 resolver", async () => {
+    const missing = path.join(binDir, "sgw-synthetic-gone");
+    const result = await postRequest(missing, (value) => resolveCommandExecutable(value, { env, platform: "win32" }));
+    expect(result).toEqual({ status: 500, error: `Command executable is unavailable or not executable: ${missing}` });
+  });
+
+  it("returns main's text for a pinned-command mismatch under the win32 resolver", async () => {
+    const winDir = path.join(scratch, "synthetic-private-folder", "win");
+    const tool = path.join(winDir, "sgw-synthetic-tool.exe");
+    const other = path.join(winDir, "other-tool.exe");
+    mkdirSync(winDir, { recursive: true });
+    writeFileSync(tool, "synthetic");
+    writeFileSync(other, "synthetic");
+    const result = await postRequest(tool, (value) => verifyPinnedCommand(value, realpathSync.native(other), { env, platform: "win32" }));
+    expect(result).toEqual({
+      status: 409,
+      error: `Command '${tool}' resolves to a different executable than the approved request. Create a new request.`
+    });
+    expect(result.error.includes("other-tool")).toBe(false);
+  });
+
   it("keeps the Windows launcher guidance", async () => {
     const result = await postRequest("tool.cmd", (value) => resolveCommandExecutable(value, { env: { PATH: "C:\\bin" }, platform: "win32" }));
     expect(result.error).toBe("Windows script launchers are not accepted for credential execution: tool.cmd");
