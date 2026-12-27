@@ -72,35 +72,42 @@ describe("console command resolver errors", () => {
     expect(result).toEqual({ status, error });
   });
 
-  it("names only the last part of a missing absolute path", async () => {
+  // The command is what the client itself submitted, so main's full text comes back.
+  it("returns main's text for a missing absolute path the client submitted", async () => {
     const missing = path.join(binDir, "sgw-synthetic-gone");
     const result = await postRequest(missing, (value) => resolveCommandExecutable(value, { env, platform: "linux" }));
-    expect(result).toEqual({ status: 500, error: "Command executable is unavailable or not executable: sgw-synthetic-gone" });
-    expect(result.error.includes("synthetic-private-folder")).toBe(false);
-
-    try {
-      resolveCommandExecutable(missing, { env, platform: "linux" });
-      throw new Error("expected a resolver error");
-    } catch (error) {
-      // The CLI still prints the full path the user gave.
-      expect((error as Error).message).toBe(`Command executable is unavailable or not executable: ${missing}`);
-    }
+    expect(result).toEqual({ status: 500, error: `Command executable is unavailable or not executable: ${missing}` });
   });
 
-  it("keeps a pinned-command mismatch actionable without the absolute path", async () => {
+  it("returns main's text for a pinned-command mismatch without the resolved targets", async () => {
     const other = path.join(scratch, "synthetic-private-folder", "other-tool");
     writeFileSync(other, "#!/bin/sh\nexit 0\n");
     chmodSync(other, 0o755);
     const result = await postRequest(realTool, (value) => verifyPinnedCommand(value, realpathSync(other), { env, platform: "linux" }));
     expect(result).toEqual({
       status: 409,
-      error: "Command 'sgw-synthetic-tool' resolves to a different executable than the approved request. Create a new request."
+      error: `Command '${realTool}' resolves to a different executable than the approved request. Create a new request.`
     });
+    expect(result.error.includes("other-tool")).toBe(false);
   });
 
   it("keeps the Windows launcher guidance", async () => {
     const result = await postRequest("tool.cmd", (value) => resolveCommandExecutable(value, { env: { PATH: "C:\\bin" }, platform: "win32" }));
     expect(result.error).toBe("Windows script launchers are not accepted for credential execution: tool.cmd");
+  });
+
+  it("hides a pinned Windows launcher path that came from PATH lookup", async () => {
+    const pinned = "C:\\Users\\synthetic-private-folder\\tool.cmd";
+    const result = await postRequest("tool", (value) => verifyPinnedCommand(value, pinned, { env: { PATH: "C:\\bin" }, platform: "win32" }));
+    expect(result.error).toBe(
+      "Windows script launchers are not accepted for credential execution: the request's pinned executable is a cmd file. Create a new request."
+    );
+    try {
+      verifyPinnedCommand("tool", pinned, { env: { PATH: "C:\\bin" }, platform: "win32" });
+      throw new Error("expected a resolver error");
+    } catch (error) {
+      expect((error as Error).message).toBe(`Windows script launchers are not accepted for credential execution: ${pinned}`);
+    }
   });
 
   it("still hides other plain errors that carry local paths", async () => {

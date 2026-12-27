@@ -1205,7 +1205,7 @@ export class SecretStore {
         request.updatedAt = now;
         request.error = executionError;
         store.audit.push(audit("request.failed", `Request ${id} failed: ${executionError}`, request.handle, id));
-        return { request, error: executionError, publicError: error instanceof PublicError };
+        return { request, error: executionError, publicError: error instanceof PublicError ? error : undefined };
       }
 
       const authorizationError = automaticRequestAuthorizationError(store, request, now);
@@ -1215,7 +1215,7 @@ export class SecretStore {
         request.updatedAt = now;
         request.error = authorizationError;
         store.audit.push(audit("request.authorization_revoked", authorizationError, request.handle, id));
-        return { request, error: authorizationError, publicError: true };
+        return { request, error: authorizationError, publicError: new PublicError(authorizationError) };
       }
 
       request.state = "executing";
@@ -1225,7 +1225,8 @@ export class SecretStore {
     });
 
     if (claimed.error) {
-      throw claimed.publicError ? new PublicError(claimed.error) : new Error(claimed.error);
+      // Rethrow the original PublicError so its status and console text survive the store lock.
+      throw claimed.publicError ?? new Error(claimed.error);
     }
     return claimed.request;
   }
