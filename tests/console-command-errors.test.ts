@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { Readable } from "node:stream";
 import type { RequestListener } from "node:http";
-import { afterAll, describe, expect, it, vi } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { resolveCommandExecutable, verifyPinnedCommand } from "../src/command-path.js";
 import { startConsoleServer } from "../src/console-server.js";
 import { getSgwHome } from "../src/paths.js";
@@ -27,15 +27,24 @@ vi.mock("node:http", async (importOriginal) => ({
   }
 }));
 
-// Synthetic PATH holding one real executable and nothing else.
-const scratch = mkdtempSync(path.join(tmpdir(), "sgw-cmd-errors-"));
-const binDir = path.join(scratch, "synthetic-private-folder", "bin");
-const realTool = path.join(binDir, "sgw-synthetic-tool");
-mkdirSync(binDir, { recursive: true });
-writeFileSync(realTool, "#!/bin/sh\nexit 0\n");
-chmodSync(realTool, 0o755);
-const env = { PATH: binDir };
-afterAll(() => rmSync(scratch, { recursive: true, force: true }));
+// Synthetic PATH holding one real executable and nothing else. Built in beforeAll
+// because the Windows test setup only creates the temp root at that point.
+let scratch = "";
+let binDir = "";
+let realTool = "";
+let env: NodeJS.ProcessEnv = {};
+beforeAll(() => {
+  scratch = mkdtempSync(path.join(tmpdir(), "sgw-cmd-errors-"));
+  binDir = path.join(scratch, "synthetic-private-folder", "bin");
+  realTool = path.join(binDir, "sgw-synthetic-tool");
+  mkdirSync(binDir, { recursive: true });
+  writeFileSync(realTool, "#!/bin/sh\nexit 0\n");
+  chmodSync(realTool, 0o755);
+  env = { PATH: binDir };
+});
+afterAll(() => {
+  if (scratch) rmSync(scratch, { recursive: true, force: true });
+});
 
 async function postRequest(command: string, resolve: (command: string) => unknown) {
   const createRequest = vi.fn(async (_handle: string, action: { command: string }) => resolve(action.command));
@@ -73,13 +82,14 @@ describe("console command resolver errors", () => {
   });
 
   // The command is what the client itself submitted, so main's full text comes back.
-  it("returns main's text for a missing absolute path the client submitted", async () => {
+  // These two resolve real POSIX paths, so a Windows temp dir cannot stand in.
+  it.skipIf(process.platform === "win32")("returns main's text for a missing absolute path the client submitted", async () => {
     const missing = path.join(binDir, "sgw-synthetic-gone");
     const result = await postRequest(missing, (value) => resolveCommandExecutable(value, { env, platform: "linux" }));
     expect(result).toEqual({ status: 500, error: `Command executable is unavailable or not executable: ${missing}` });
   });
 
-  it("returns main's text for a pinned-command mismatch without the resolved targets", async () => {
+  it.skipIf(process.platform === "win32")("returns main's text for a pinned-command mismatch without the resolved targets", async () => {
     const other = path.join(scratch, "synthetic-private-folder", "other-tool");
     writeFileSync(other, "#!/bin/sh\nexit 0\n");
     chmodSync(other, 0o755);

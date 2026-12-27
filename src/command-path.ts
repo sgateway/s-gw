@@ -159,4 +159,3 @@ function sameExecutablePath(left: string, right: string, platform: NodeJS.Platfo
   if (platform === "win32") return left.toLowerCase() === right.toLowerCase();
   return left === right;
 }
-
