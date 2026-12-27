@@ -146,6 +146,11 @@ async function main(): Promise<void> {
       return;
     }
 
+    if (second !== "plan" && second !== "install") {
+      const usage = "Usage: s-gw update check [--force] | plan [--package PATH_OR_SPEC] | install [--package PATH_OR_SPEC] [--dry-run]";
+      throw new Error(second ? `${usage}. ${unknownCommandMessage(["update", second])}` : usage);
+    }
+
     if (process.platform === "darwin") {
       const layout = getPackageLayout();
       if (layout.isSelfContainedMacApp) {
@@ -174,8 +179,6 @@ async function main(): Promise<void> {
       }));
       return;
     }
-
-    throw new Error("Usage: s-gw update check [--force] | plan [--package PATH_OR_SPEC] | install [--package PATH_OR_SPEC] [--dry-run]");
   }
 
   if (first === "setup") {
@@ -235,12 +238,12 @@ async function main(): Promise<void> {
   }
 
   if (first === "menubar") {
-    await handleMenuBarCommand(second, parsed.flags);
+    await handleMenuBarCommand(second, parsed.flags, first);
     return;
   }
 
   if (first === "helper") {
-    await handleMenuBarCommand(second, parsed.flags);
+    await handleMenuBarCommand(second, parsed.flags, first);
     return;
   }
 
@@ -1466,7 +1469,7 @@ async function handleServiceCommand(
       printJson(await uninstallWindowsLoginService());
       return;
     }
-    throw new Error("service requires install, start, stop, status, or uninstall.");
+    throw new Error(`service requires install, start, stop, status, or uninstall.${action ? ` ${unknownCommandMessage(["service", action])}` : ""}`);
   }
 
   if (process.platform === "linux") {
@@ -1493,7 +1496,7 @@ async function handleServiceCommand(
       printJson(await uninstallSystemdUserService());
       return;
     }
-    throw new Error("service requires install, start, stop, status, or uninstall.");
+    throw new Error(`service requires install, start, stop, status, or uninstall.${action ? ` ${unknownCommandMessage(["service", action])}` : ""}`);
   }
 
   if (action === "install") {
@@ -1526,12 +1529,13 @@ async function handleServiceCommand(
     return;
   }
 
-  throw new Error("service requires install, start, stop, status, or uninstall.");
+  throw new Error(`service requires install, start, stop, status, or uninstall.${action ? ` ${unknownCommandMessage(["service", action])}` : ""}`);
 }
 
 async function handleMenuBarCommand(
   action: string | undefined,
-  flags: Record<string, string | boolean | string[]>
+  flags: Record<string, string | boolean | string[]>,
+  noun: "menubar" | "helper"
 ): Promise<void> {
   if (action === "app-path") {
     const layout = getPackageLayout();
@@ -1595,7 +1599,8 @@ async function handleMenuBarCommand(
     return;
   }
 
-  throw new Error("menubar requires app-path, open, install, start, stop, status, or uninstall.");
+  const usage = "menubar requires app-path, open, install, start, stop, status, or uninstall.";
+  throw new Error(action ? `${usage} ${unknownCommandMessage([noun, action])}` : usage);
 }
 
 async function handleOnePasswordCommand(
@@ -1652,7 +1657,7 @@ async function handleOnePasswordCommand(
     return;
   }
 
-  throw new Error("onepassword requires status, import, or capture.");
+  throw new Error(`onepassword requires status, import, or capture. ${unknownCommandMessage(["onepassword", action])}`);
 }
 
 async function handleOneShotEnvCommand(
@@ -1748,7 +1753,8 @@ async function handleSshCommand(
     return;
   }
 
-  throw new Error("ssh requires request, run, or close.");
+  const usage = "ssh requires request, run, or close.";
+  throw new Error(action ? `${usage} ${unknownCommandMessage(["ssh", action])}` : usage);
 }
 
 async function handleAwsCommand(
@@ -1759,6 +1765,10 @@ async function handleAwsCommand(
 ): Promise<void> {
   if (!action && hasFlag(flags, "version")) {
     throw new Error("`s-gw aws --version` does not run the AWS CLI. Use `aws --version`, or choose a configured wrapper with `s-gw aws plan --wrapper PATH` and run `s-gw aws run --raw --wrapper PATH -- --version`.");
+  }
+
+  if (action && !["plan", "path", "request", "run"].includes(action)) {
+    throw new Error(`aws requires request, run, or plan. ${unknownCommandMessage(["aws", action])}`);
   }
 
   const handles = await resolveAwsHandles(store, flags);
@@ -1780,9 +1790,6 @@ async function handleAwsCommand(
     return;
   }
 
-  if (action !== "request" && action !== "run") {
-    throw new Error("aws requires request, run, or plan.");
-  }
   if (awsArgs.length === 0) {
     throw new Error("aws request/run needs AWS CLI arguments after `--`, for example `s-gw aws run -- sts get-caller-identity`.");
   }
@@ -2041,7 +2048,7 @@ async function handleApprovalCommand(
     return;
   }
 
-  throw new Error("approval requires settings/get, grants/list, policy, revoke, clear, or set.");
+  throw new Error(`approval requires settings/get, grants/list, policy, revoke, clear, or set. ${unknownCommandMessage(["approval", action, ...(target ? [target] : [])])}`);
 }
 
 async function handleApprovalPolicyCommand(
@@ -2109,7 +2116,7 @@ async function handleApprovalPolicyCommand(
     return;
   }
 
-  throw new Error("approval policy requires list, add, update, arrange, delete, enable, or disable.");
+  throw new Error(`approval policy requires list, add, update, arrange, delete, enable, or disable. ${unknownCommandMessage(["approval", "policy", action])}`);
 }
 
 const approvalPolicyUpdateFlags = [
@@ -2307,7 +2314,8 @@ async function handleAppCommand(
     return;
   }
 
-  throw new Error("app requires app-path, install, open, refresh-services, or refresh-agents.");
+  const usage = "app requires app-path, install, open, refresh-services, or refresh-agents.";
+  throw new Error(action ? `${usage} ${unknownCommandMessage(["app", action])}` : usage);
 }
 
 function appConsoleEndpoint(flags: Record<string, string | boolean | string[]>): { port: number; url: string } {
@@ -2364,7 +2372,7 @@ async function handleGuardCommand(
     return;
   }
 
-  throw new Error("guard requires status or run.");
+  throw new Error(`guard requires status or run. ${unknownCommandMessage(["guard", action])}`);
 }
 
 async function handleGuardRun(
