@@ -1,4 +1,4 @@
-import { chmodSync, closeSync, existsSync, fstatSync, mkdirSync, openSync, readFileSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, closeSync, constants, existsSync, fstatSync, mkdirSync, openSync, readFileSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { createServer, request as httpRequest } from "node:http";
 import { connect } from "node:net";
@@ -25,9 +25,11 @@ let running: RunningConsoleServer | undefined;
 const unixSockets = process.platform !== "win32";
 
 function readLaunchFile(file: string): { mode: number; content: string } {
-  const fd = openSync(file, "r");
+  const fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW);
   try {
-    return { mode: fstatSync(fd).mode & 0o777, content: readFileSync(fd, "utf8") };
+    const info = fstatSync(fd);
+    if (!info.isFile()) throw new Error("Launch path is not a regular file.");
+    return { mode: info.mode & 0o777, content: readFileSync(fd, "utf8") };
   } finally {
     closeSync(fd);
   }
@@ -150,6 +152,15 @@ describe("console pairing setting", () => {
 });
 
 describe("pairing codes and sessions", () => {
+  it.skipIf(process.platform === "win32")("refuses symlinks and non-file launch paths", () => {
+    const file = path.join(tmpHome, "launch.html");
+    const link = path.join(tmpHome, "link.html");
+    writeFileSync(file, "fixture", { mode: 0o600 });
+    symlinkSync(file, link);
+    expect(() => readLaunchFile(link)).toThrow();
+    expect(() => readLaunchFile(tmpHome)).toThrow(/not a regular file/u);
+  });
+
   it("redeems a code once and expires codes and sessions", () => {
     const state = new PairingState();
     const { code } = state.mintCode(1_000);
