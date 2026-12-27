@@ -32,6 +32,12 @@ Use `sgw_request_http` with the handle, full HTTPS URL, method, headers, optiona
 
 Use `sgw_request_ssh_session` for a bounded remote command or `sgw_request_ssh_transfer` for an upload. Approved files are hashed and copied into protected storage before connecting. A named pipe is approved by path and destination; its bytes are produced during execution. There is no added upload size limit. Credential paths and explicit read denies cannot be uploaded. These sandbox operations use individual connections with revocation monitoring. Ordinary SSH keeps its existing session behavior.
 
+## Approval stays outside the sandbox
+
+Approval decisions are made by the person, not by the agent that asked for them. Under this mode the agent process cannot open TCP connections to loopback ports other than the s-gw broker, so it cannot reach the local console listener. It also cannot read or write the s-gw home, so the CLI and direct file access cannot change requests, grants or policies from inside the sandbox. Pending requests stay pending until someone approves them from the native app, the console or a terminal outside the sandbox.
+
+An agent launched without this mode runs with the same operating-system account as the console and the store. s-gw cannot tell that agent apart from the person at the keyboard, so use this mode when an agent must not be able to approve its own requests.
+
 ## Explicit policy controls
 
 - `--allow-host HOST` adds an agent network destination. `--strict-egress` removes the default agent provider allowlist, so needed login/model hosts must be explicitly allowed.

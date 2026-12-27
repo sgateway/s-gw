@@ -74,6 +74,7 @@ The local operating system account, s-gw broker and Rust core processes, operati
 s-gw does not protect against:
 
 - compromise of the current operating system account, kernel, credential store, or s-gw process;
+- an agent that runs unconfined under the same operating system account and uses the console, CLI or store files to approve its own requests. Launch agents with `--sandbox anthropic` (see [Anthropic sandbox](anthropic-sandbox.md)) when approval must stay with the person;
 - a malicious or compromised executable that the user approves to receive a credential;
 - screen capture, keylogging, debugger access, process-memory inspection, or privileged endpoint monitoring;
 - network exfiltration performed by an approved command;
