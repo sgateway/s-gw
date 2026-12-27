@@ -14,6 +14,7 @@ struct MainWindow: View {
           .environment(appState)
       } else if appState.daemonRunning, let url = appState.consoleURL() {
         ConsoleWebAppView(url: url)
+          .pairing(appState.consolePrepare)
           .frame(maxWidth: .infinity, maxHeight: .infinity)
       } else {
         SetupView()

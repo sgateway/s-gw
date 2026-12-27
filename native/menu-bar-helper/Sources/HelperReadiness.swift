@@ -27,6 +27,8 @@ struct StatusPayload: Decodable, Hashable, Sendable {
   // decoding their status output.
   var ready: Bool? = nil
   var readiness: StatusReadiness? = nil
+  // Only sent when console pairing is on.
+  var consolePairing: Bool? = nil
 }
 
 enum HelperReadinessTone: Equatable, Sendable {

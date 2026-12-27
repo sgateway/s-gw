@@ -581,7 +581,52 @@ final class AppState {
     guard let urlText = status?.consoleUrl, let url = URL(string: urlText) else {
       return
     }
+    if consolePairingEnabled {
+      Task {
+        let result = await cli.run(arguments: ["console", "open", "--console-url", urlText])
+        if !result.succeeded {
+          lastError = result.output.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+      }
+      return
+    }
     NSWorkspace.shared.open(url)
+  }
+
+  var consolePairingEnabled: Bool {
+    status?.consolePairing == true
+  }
+
+  var consolePrepare: (@MainActor (URL) async -> ConsoleLaunchOutcome)? {
+    guard consolePairingEnabled else { return nil }
+    return { [weak self] url in
+      guard let self else { return .failed("s-gw is closing.") }
+      return await self.pairedConsoleURL(url)
+    }
+  }
+
+  // Console pairing is opt-in. When it is off this is never called and the console loads as before.
+  // When it is on, a failure here never falls back to the plain URL.
+  func pairedConsoleURL(_ url: URL) async -> ConsoleLaunchOutcome {
+    guard let consoleUrl = status?.consoleUrl else {
+      return .failed("The console address is not known yet.")
+    }
+    var target = url.path.isEmpty ? "/" : url.path
+    if let query = url.query, !query.isEmpty {
+      target += "?\(query)"
+    }
+    do {
+      let launch = try await cli.runJSON(
+        ConsoleLaunchURL.self,
+        arguments: ["console", "launch-url", "--console-url", consoleUrl, "--path", target]
+      )
+      guard let paired = URL(string: launch.url) else {
+        return .failed("s-gw returned an unreadable console link.")
+      }
+      return .ready(paired)
+    } catch {
+      return .failed(error.localizedDescription)
+    }
   }
 
   func consoleURL(for panel: PanelID? = nil) -> URL? {
