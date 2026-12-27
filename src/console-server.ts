@@ -48,7 +48,7 @@ import type {
   SecretSeverity,
   SecretType
 } from "./types.js";
-import { ISSUE_REPORT_STATUSES, issueReportMarkdown, issueReportsMarkdown, type IssueReportStatus } from "./issue-report.js";
+import { ISSUE_REPORT_STATUSES, IssueReportRejected, issueReportMarkdown, issueReportsMarkdown, type IssueReportStatus } from "./issue-report.js";
 import { IssueSubmitRefused } from "./issue-submit.js";
 
 const version = CURRENT_VERSION;
@@ -513,7 +513,7 @@ async function handleIssuesApi(req: IncomingMessage, res: ServerResponse, url: U
     return;
   }
 
-  const actionMatch = url.pathname.match(/^\/api\/issues\/([^/]+)\/(submission|submit|link)$/);
+  const actionMatch = url.pathname.match(/^\/api\/issues\/([^/]+)\/(submission|submit|link|recheck)$/);
   if (actionMatch) {
     const id = decodeURIComponent(actionMatch[1]);
     try {
@@ -525,6 +525,10 @@ async function handleIssuesApi(req: IncomingMessage, res: ServerResponse, url: U
         sendJson(res, 200, await store.markIssueOpened(id));
         return;
       }
+      if (req.method === "POST" && actionMatch[2] === "recheck") {
+        sendJson(res, 200, await store.recheckIssueReport(id));
+        return;
+      }
       if (req.method === "POST" && actionMatch[2] === "link") {
         const body = await readJson(req);
         sendJson(res, 200, await store.linkIssueUrl(id, body.url));
@@ -534,6 +538,13 @@ async function handleIssuesApi(req: IncomingMessage, res: ServerResponse, url: U
       if (error instanceof IssueSubmitRefused) {
         sendJson(res, 422, { error: error.message, problems: error.problems });
         return;
+      }
+      if (error instanceof IssueReportRejected) {
+        sendJson(res, 422, { error: error.message, problems: error.problems });
+        return;
+      }
+      if (error instanceof Error && /^(Unlock s-gw first|s-gw could not read every stored credential|The issue changed while)/.test(error.message)) {
+        throw new HttpError(409, error.message);
       }
       if (error instanceof Error && /^(Only issue URLs|Paste the GitHub|That is not a URL)/.test(error.message)) {
         throw new HttpError(400, error.message);

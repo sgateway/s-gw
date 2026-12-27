@@ -240,7 +240,7 @@ File names with common source or config extensions stay readable (a file name th
 Submitting is the user's step. In the console, open **Issues** and choose **Submit** on a row or in the detail panel.
 
 1. s-gw shows the exact title and body that will leave the machine, with a reminder that GitHub issues are public.
-2. It runs the privacy guard again on that text, including the stored-credential check. Filing never needs s-gw unlocked: an issue filed while s-gw was locked, or while a stored credential could not be read, is saved and marked "not yet checked". Submitting is different: it refuses until s-gw is unlocked and can read every stored credential, and says which of the two is missing.
+2. It runs the privacy guard again on that text, including the stored-credential check. Filing never needs s-gw unlocked: an issue filed while s-gw was locked, or while a stored credential could not be read, is saved and marked "not yet checked". Submitting is different: it refuses until s-gw is unlocked and can read every stored credential, and says which of the two is missing. If Submit refuses an issue because it holds a value that matches a stored credential, for example an issue saved by an earlier build before s-gw recorded which placeholders it wrote, **Re-check** in the detail panel (or `s-gw issues recheck ISSUE_ID`) runs the saved text through the filing guard again as new input. Every placeholder in it then counts as typed text, matches are masked the way filing masks them (a match inside a placeholder leaves that placeholder partly replaced, such as `<hand<credential>`), and the issue gets fresh provenance. Re-check needs s-gw unlocked, refuses what filing refuses, and trusts nothing from the old record.
 3. **Open on GitHub** opens a prefilled new-issue page on `github.com/sgateway/s-gw` in your browser and marks the issue **opened**. You review it there and post it under your own account.
 4. Confirm it with **Yes, I submitted it**, or paste the created issue URL, which s-gw checks only for format and shows as unverified. The issue moves to **submitted**.
 
@@ -252,6 +252,7 @@ The MCP tool only files issues; it has no submit, link or status action. The CLI
 s-gw issues list --status open
 s-gw issues show ISSUE_ID
 s-gw issues export ISSUE_ID          # Markdown to review by hand
+s-gw issues recheck ISSUE_ID         # run the saved text through the filing guard again
 s-gw issues status ISSUE_ID done     # open, opened, submitted, done or dismissed
 s-gw issues submit ISSUE_ID          # typed confirmation: opens the prefilled GitHub draft
 s-gw issues link ISSUE_ID https://github.com/sgateway/s-gw/issues/123   # typed confirmation

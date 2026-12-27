@@ -497,6 +497,92 @@ describe("s-gw issues in the store", () => {
     await expect(store.prepareIssueSubmission(genuine.report.id)).rejects.toThrow(/stored credential/);
   });
 
+  describe("issues saved without placeholder provenance", () => {
+    const policy = { injectEnv: "SYNTH_VALUE", allowedCommands: [process.execPath] };
+    const handleId = () => ["s-gw", "api-" + "token", joined("AbCd", "Ef12", "3456")].join(":");
+    type Mutable = { mutate: (fn: (data: { issueReports?: IssueReport[] }) => void) => Promise<void> };
+    const edit = (store: SecretStore, id: string, fn: (item: IssueReport) => void) => (store as unknown as Mutable).mutate((data) => {
+      fn(data.issueReports!.find((item) => item.id === id)!);
+    });
+    // the shapes a record could have before the digest, or before offsets were recorded at all
+    const older: Array<[string, (item: IssueReport) => void]> = [
+      ["offsets without a digest", (item) => { delete item.sgwPlaceholderDigest; }],
+      ["neither field", (item) => { delete item.sgwPlaceholderDigest; delete item.sgwPlaceholders; }],
+      ["a digest without offsets", (item) => { delete item.sgwPlaceholders; }]
+    ];
+
+    for (const [label, strip] of older) {
+      it(`recovers a generated placeholder with ${label} through re-check`, async () => {
+        const store = new SecretStore(home);
+        // "le>" only occurs inside the <handle> placeholder s-gw writes
+        await store.addSecret({ name: "inside", type: "password", value: "le>", policy });
+        await store.addSecret({ name: "short", type: "password", value: "zk", policy });
+        const filed = await store.fileIssueReport(clean({ whatHappened: `The tool printed ${handleId()} after zk.` }), { agentName: "Codex" });
+        await edit(store, filed.report.id, strip);
+
+        // without provenance nothing in the record is trusted, so submit refuses
+        await expect(store.prepareIssueSubmission(filed.report.id)).rejects.toThrow(/stored credential/);
+
+        const rechecked = await store.recheckIssueReport(filed.report.id);
+        expect(rechecked.report.id).toBe(filed.report.id);
+        expect(rechecked.report.whatHappened).toBe("The tool printed <hand<credential> after zk.");
+        expect(rechecked.report.sgwPlaceholderDigest).toMatch(/^[0-9a-f]{64}$/);
+        const submission = await store.prepareIssueSubmission(filed.report.id);
+        expect(submission.body).toContain("The tool printed <hand<credential> after zk.");
+        expect(submission.body).not.toContain("le>");
+      });
+    }
+
+    it("never trusts a typed placeholder from an issue filed while locked, before or after re-check", async () => {
+      const unlocked = new SecretStore(home);
+      await unlocked.addSecret({ name: "inside", type: "password", value: "ial>", policy });
+      const passphrase = process.env.SGW_MASTER_PASSPHRASE;
+      delete process.env.SGW_MASTER_PASSPHRASE;
+      const locked = new SecretStore(home);
+      const filed = await locked.fileIssueReport(clean({ whatHappened: "Typed <credential> by hand." }), { agentName: "Codex" });
+      expect(filed.report.credentialCheck).toBe("pending");
+      await edit(locked, filed.report.id, (item) => { delete item.sgwPlaceholderDigest; delete item.sgwPlaceholders; });
+      await expect(locked.recheckIssueReport(filed.report.id)).rejects.toThrow(/Unlock s-gw first/);
+
+      process.env.SGW_MASTER_PASSPHRASE = passphrase;
+      const store = new SecretStore(home);
+      await expect(store.prepareIssueSubmission(filed.report.id)).rejects.toThrow(/stored credential/);
+      const rechecked = await store.recheckIssueReport(filed.report.id);
+      expect(rechecked.report.whatHappened).toBe("Typed <credent<credential> by hand.");
+      expect(rechecked.report.credentialCheck).toBeUndefined();
+      // the only "ial>" left is inside the <credential> s-gw wrote itself
+      const submission = await store.prepareIssueSubmission(filed.report.id);
+      expect(submission.body).toContain("Typed <credent<credential> by hand.");
+      expect(submission.body.split("ial>").length - 1).toBe(1);
+      // the typed text left over is still not trusted on a later submit
+      await store.addSecret({ name: "later", type: "password", value: "dent", policy });
+      await expect(store.prepareIssueSubmission(filed.report.id)).rejects.toThrow(/stored credential/);
+    });
+
+    it("refuses re-check when a stored value cannot be read, and keeps clean older issues submittable", async () => {
+      const store = new SecretStore(home);
+      const clean1 = await store.fileIssueReport(clean(), { agentName: "Codex" });
+      await edit(store, clean1.report.id, (item) => { delete item.sgwPlaceholderDigest; delete item.sgwPlaceholders; });
+      await expect(store.prepareIssueSubmission(clean1.report.id)).resolves.toBeTruthy();
+
+      const acquire = vi.spyOn(store as unknown as { issueGuardSecretValues: () => Promise<unknown> }, "issueGuardSecretValues");
+      acquire.mockResolvedValue({ unavailable: "unreadable" });
+      await expect(store.recheckIssueReport(clean1.report.id)).rejects.toThrow(/could not read every stored credential/);
+      acquire.mockRestore();
+      const again = await store.recheckIssueReport(clean1.report.id);
+      expect(again.report.whatHappened).toBe(clean().whatHappened);
+      expect(again.replaced).toEqual([]);
+    });
+
+    it("refuses re-check like filing when a stored value spans two saved fields", async () => {
+      const store = new SecretStore(home);
+      const filed = await store.fileIssueReport(clean({ expected: "The request runs pkw", actual: "qzt stays pending." }), { agentName: "Codex" });
+      await store.addSecret({ name: "split", type: "password", value: "pkwqzt", policy });
+      await expect(store.recheckIssueReport(filed.report.id)).rejects.toThrow(/fields read together contains a value that matches a credential/);
+      expect((await store.getIssueReport(filed.report.id)).expected).toBe("The request runs pkw");
+    });
+  });
+
   it("masks a stored value that trims below 3 characters wherever its exact sequence appears", async () => {
     const store = new SecretStore(home);
     const policy = { injectEnv: "SYNTH_VALUE", allowedCommands: [process.execPath] };

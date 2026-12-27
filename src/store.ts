@@ -1699,6 +1699,52 @@ export class SecretStore {
     return buildIssueSubmission(report, await this.issueGuardOptions());
   }
 
+  // Recovery for a saved issue that cannot be submitted, for example one saved before s-gw recorded
+  // its own placeholders. The saved text goes through the filing guard again as new input, against
+  // the stored values s-gw can read now: every placeholder in it counts as typed text, matches are
+  // masked the way filing masks them, and fresh provenance is saved. Nothing is trusted from the
+  // old record, and the check refuses the same way filing does.
+  async recheckIssueReport(id: string): Promise<FileIssueReportResult> {
+    const saved = await this.getIssueReport(id);
+    const input: IssueReportInput = {
+      kind: saved.kind,
+      title: saved.title,
+      whatHappened: saved.whatHappened,
+      stepsToReproduce: saved.stepsToReproduce,
+      expected: saved.expected,
+      actual: saved.actual,
+      ...(saved.tried ? { tried: saved.tried } : {})
+    };
+    assertIssueInputWithinCaps(input);
+    const guard = await this.issueGuardOptions();
+    if (!guard.storedValues) {
+      throw new Error(guard.storedValuesUnavailable === "unreadable"
+        ? "s-gw could not read every stored credential, so this issue cannot be re-checked. Check that s-gw can read its credentials, then try again."
+        : "Unlock s-gw first so this issue can be re-checked against stored credentials.");
+    }
+    const sanitized = await sanitizeIssueReport(input, guard);
+    return this.mutate((store) => {
+      const found = (store.issueReports || []).find((item) => item.id === id);
+      if (!found) throw new Error(`Unknown issue: ${id}`);
+      // the record changed while the check ran; let the person try again on the new text
+      if (issueContentKey(found) !== issueContentKey(saved) || found.title !== saved.title) {
+        throw new Error("The issue changed while it was being re-checked. Try again.");
+      }
+      Object.assign(found, sanitized.report);
+      if (!sanitized.report.tried) delete found.tried;
+      delete found.credentialCheck;
+      delete found.sgwPlaceholders;
+      delete found.sgwPlaceholderDigest;
+      if (Object.keys(sanitized.placeholders).length) {
+        found.sgwPlaceholders = sanitized.placeholders;
+        found.sgwPlaceholderDigest = placeholderDigest(found, sanitized.placeholders);
+      }
+      found.updatedAt = new Date().toISOString();
+      store.audit.push(audit("issue_report.rechecked", `Issue ${found.id} re-checked against stored credentials.`));
+      return { merged: false, report: structuredClone(found), replaced: sanitized.replaced };
+    });
+  }
+
   // Opening the GitHub draft is not filing it. The person confirms or links it afterwards.
   async markIssueOpened(id: string): Promise<IssueReport> {
     // refuse here too, so a direct API call cannot mark something the guard would stop

@@ -93,6 +93,10 @@ describe("s-gw issues CLI", () => {
     expect(markdown).toContain("\nAgent: Codex\n");
     expect(markdown).toContain("Seen 2 times");
 
+    const rechecked = cli(["issues", "recheck", id]);
+    expect(rechecked.status, rechecked.stderr).toBe(0);
+    expect(JSON.parse(rechecked.stdout)).toMatchObject({ ok: true, replaced: [], report: { id, title: "Timed approval stops matching after a restart" } });
+
     expect(JSON.parse(cli(["issues", "status", id, "done"]).stdout).status).toBe("done");
     expect(cli(["issues", "export"]).stdout).toBe("No issues.\n");
     expect(cli(["issues", "export", "--status", "all"]).stdout).toContain("Timed approval");
@@ -273,9 +277,13 @@ describe("console issues API", () => {
     }, { agentName: "Codex" });
     running = await startConsoleServer({ port: 0 });
 
-    for (const [method, pathName] of [["GET", "submission"], ["POST", "submit"], ["POST", "link"]]) {
+    for (const [method, pathName] of [["GET", "submission"], ["POST", "submit"], ["POST", "link"], ["POST", "recheck"]]) {
       expect((await call(`api/issues/${report.id}/${pathName}`, { method, body: method === "POST" ? {} : undefined, token: false })).status).toBe(403);
     }
+
+    const rechecked = await call(`api/issues/${report.id}/recheck`, { method: "POST", body: {} });
+    expect(rechecked.status).toBe(200);
+    expect(rechecked.body.report.id).toBe(report.id);
 
     const preview = await call(`api/issues/${report.id}/submission`);
     expect(preview.status).toBe(200);

@@ -16,6 +16,7 @@ import {
   linkIssueUrl,
   listIssues,
   markIssueOpened,
+  recheckIssue,
   setIssueStatus
 } from "@/lib/api";
 import { relativeTime } from "@/lib/format";
@@ -117,6 +118,19 @@ export function IssuesView({ search }: { search: string }) {
       setError("");
     } catch (err) {
       setError(errorText(err));
+    }
+  };
+
+  const runRecheck = async (item: IssueReportRecord) => {
+    if (busy) return;
+    setBusy(true);
+    try {
+      replace((await recheckIssue(item.id)).report);
+      setError("");
+    } catch (err) {
+      setError(errorText(err));
+    } finally {
+      setBusy(false);
     }
   };
 
@@ -246,6 +260,7 @@ export function IssuesView({ search }: { search: string }) {
           onStatus={(status) => void changeStatus(selected, status)}
           onExport={() => void runExport({ id: selected.id }, selected.title)}
           onSubmit={() => void openPreview(selected)}
+          onRecheck={() => void runRecheck(selected)}
           onLink={(url) => saveLink(selected, url)}
         />
       ) : null}
@@ -263,6 +278,7 @@ function IssueDetail({
   onStatus,
   onExport,
   onSubmit,
+  onRecheck,
   onLink
 }: {
   issue: IssueReportRecord;
@@ -270,6 +286,7 @@ function IssueDetail({
   onStatus: (status: IssueReportStatus) => void;
   onExport: () => void;
   onSubmit: () => void;
+  onRecheck: () => void;
   onLink: (url: string) => Promise<boolean>;
 }) {
   const [linkDraft, setLinkDraft] = useState("");
@@ -292,7 +309,7 @@ function IssueDetail({
         </p>
         {issue.credentialCheck === "pending" ? (
           <p className="text-xs text-amber-500" data-issue-unchecked-note>
-            Not yet checked against stored credentials: s-gw was locked, or could not read a stored credential, when it was filed. Submit runs the comparison and stays blocked until it can.
+            Not yet checked against stored credentials: s-gw was locked, or could not read a stored credential, when it was filed. Submit runs the comparison and stays blocked until it can. If Submit refuses it, Re-check runs it through the guard again and masks what matches.
           </p>
         ) : null}
       </CardHeader>
@@ -319,6 +336,17 @@ function IssueDetail({
             </Button>
           ))}
           <div className="ml-auto flex gap-2">
+            <Button
+              size="sm"
+              variant="outline"
+              className="gap-2"
+              data-issue-recheck={issue.id}
+              disabled={busy}
+              title="Run the saved text through the privacy guard again, masking anything that matches a stored credential now"
+              onClick={onRecheck}
+            >
+              <RefreshCw className="h-4 w-4" /> Re-check
+            </Button>
             <Button size="sm" variant="outline" className="gap-2" data-issue-export="one" onClick={onExport}>
               <FileText className="h-4 w-4" /> Export as Markdown
             </Button>

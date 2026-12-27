@@ -250,6 +250,10 @@ export function markIssueOpened(id: string) {
   return apiJson<IssueReportRecord>(`/api/issues/${encodeURIComponent(id)}/submit`, { method: "POST", body: {} });
 }
 
+export function recheckIssue(id: string) {
+  return apiJson<{ report: IssueReportRecord; replaced: string[] }>(`/api/issues/${encodeURIComponent(id)}/recheck`, { method: "POST", body: {} });
+}
+
 export function linkIssueUrl(id: string, url: string) {
   return apiJson<IssueReportRecord>(`/api/issues/${encodeURIComponent(id)}/link`, { method: "POST", body: { url } });
 }

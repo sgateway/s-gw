@@ -25,6 +25,7 @@ export const ISSUES_HELP = `  s-gw issues add --kind fix|feature --title TEXT --
   s-gw issues show ISSUE_ID
   s-gw issues status ISSUE_ID open|opened|submitted|done|dismissed   (opened and submitted ask for a typed confirmation at a terminal)
   s-gw issues link ISSUE_ID https://github.com/sgateway/s-gw/issues/NUMBER   (asks for a typed confirmation at a terminal)
+  s-gw issues recheck ISSUE_ID   (runs the saved text through the filing guard again, for an issue that cannot be submitted)
   s-gw issues export [ISSUE_ID] [--status open|opened|submitted|done|dismissed|all]   (Markdown to review by hand)
   s-gw issues submit ISSUE_ID                       (asks for a typed confirmation at a terminal; opens the prefilled GitHub draft)
 `;
@@ -84,6 +85,18 @@ export async function handleIssuesCommand(store: SecretStore, args: string[], fl
     if (!target) throw new Error("issues submit requires an issue id.");
     await confirmAtTerminal(target, "open it as a GitHub draft");
     await openSubmission(store, target);
+    return;
+  }
+
+  if (sub === "recheck") {
+    if (!target) throw new Error("issues recheck requires an issue id.");
+    try {
+      deps.printJson({ ok: true, ...await store.recheckIssueReport(target) });
+    } catch (error) {
+      if (!(error instanceof IssueReportRejected)) throw error;
+      deps.printJson({ ok: false, error: "report_rejected", problems: error.problems, refusals: error.issues });
+      process.exitCode = 1;
+    }
     return;
   }
 

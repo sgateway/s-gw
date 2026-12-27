@@ -3785,6 +3785,11 @@ describeBrowser("React local console (real headless Chrome)", () => {
     expect(linked.status).toBe("submitted");
     expect(linked.submittedAt).toEqual(expect.any(String));
 
+    // re-check reruns the guard on the saved text; a clean issue keeps its text
+    await clickElement(cdp, `[data-issue-recheck="${filed.report.id}"]`);
+    await waitFor(async () => (await store.getIssueReport(filed.report.id)).updatedAt !== linked.updatedAt, "issue re-checked");
+    expect((await store.getIssueReport(filed.report.id)).whatHappened).toBe("The sheet closed and the request stayed pending.");
+
     await clickElement(cdp, '[data-issue-set-status="done"]');
     await waitFor(async () => (await store.getIssueReport(filed.report.id)).status === "done", "status set to done");
 
