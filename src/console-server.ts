@@ -401,7 +401,7 @@ async function handleApi(
     try {
       record = await addLocalSecret(store, input, backend);
     } catch (error) {
-      throw credentialProviderError(error);
+      throw credentialProviderError(error, input.value);
     }
 
     sendJson(res, 201, {
@@ -1848,14 +1848,39 @@ const UNEXPECTED_ERROR_MESSAGE = "The s-gw console hit an unexpected error. Deta
 // "unlock the keyring"), so provider failures stay readable unless they name a local path.
 const LOCAL_PATH_PATTERN = /(?:^|[\s:'"(=])(?:~?\/[^\s/]+\/|[A-Za-z]:\\)/;
 
-function credentialProviderError(error: unknown): unknown {
+const SUBMITTED_VALUE_MASK = "[submitted value]";
+// Shorter values would mask ordinary words in the diagnostic.
+const MIN_MASKED_VALUE_LENGTH = 4;
+
+function credentialProviderError(error: unknown, submitted = ""): unknown {
   if (error instanceof PublicError || error instanceof HttpError || !(error instanceof Error)) {
     return error;
   }
   if ((error as NodeJS.ErrnoException).code || LOCAL_PATH_PATTERN.test(error.message)) {
     return error;
   }
-  return new PublicError(error.message);
+  // Status comes from the unmasked text so masking never changes it.
+  return new PublicError(maskSubmittedValue(error.message, submitted), statusForErrorMessage(error.message));
+}
+
+// Helpers sometimes echo the value back, raw, trimmed or JSON-escaped. Other encodings
+// and unrelated secrets in helper output are not caught here.
+function maskSubmittedValue(message: string, submitted: string): string {
+  const forms = new Set<string>();
+  for (const raw of [submitted, submitted.replaceAll("\r\n", "\n")]) {
+    for (const candidate of [raw, raw.trim()]) {
+      if (candidate.length < MIN_MASKED_VALUE_LENGTH) continue;
+      forms.add(candidate);
+      forms.add(JSON.stringify(candidate).slice(1, -1));
+    }
+  }
+
+  let masked = message;
+  const longestFirst = [...forms].sort((left, right) => right.length - left.length);
+  for (const form of longestFirst) {
+    masked = masked.split(form).join(SUBMITTED_VALUE_MASK);
+  }
+  return masked;
 }
 
 function logUnexpectedError(error: unknown): void {
