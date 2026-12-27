@@ -27,6 +27,7 @@ let tmpHome = "";
 let manifestDir = "";
 let extensionOrigin = "";
 let broker: BrowserEnrollmentBroker | undefined;
+let waitRejectionWrites: (() => Promise<void>) | undefined;
 let store: SecretStore;
 const seen: string[] = [];
 
@@ -137,6 +138,8 @@ afterEach(async () => {
   vi.useRealTimers();
   await broker?.close();
   broker = undefined;
+  await waitRejectionWrites?.();
+  waitRejectionWrites = undefined;
   delete process.env.SGW_AGENT_NAME;
   delete process.env.SGW_EXPERIMENTAL_BROWSER_ENROLLMENT;
   delete process.env.SGW_MASTER_PASSPHRASE;
@@ -406,6 +409,9 @@ describeUnix("browser enrollment channel authentication", () => {
 
   it("refuses a local client without the host key, or with the wrong one", async () => {
     const rejectionWrites = vi.spyOn(store, "recordBrowserEnrollmentRejection");
+    waitRejectionWrites = async () => {
+      await Promise.allSettled(rejectionWrites.mock.results.map((result) => result.value));
+    };
     const speak = (mac: string) => new Promise<Record<string, unknown>[]>((resolve) => {
       const frames: Record<string, unknown>[] = [];
       const socket = net.connect(brokerSocketPath(tmpHome));
@@ -427,17 +433,21 @@ describeUnix("browser enrollment channel authentication", () => {
       socket.on("close", () => resolve(frames));
       socket.on("error", () => resolve(frames));
     });
-    const garbage = await speak("not-a-valid-proof");
-    expect(garbage.map((frame) => frame.type)).toEqual(["hello", "error"]);
-    // A proof made with some other key is just as useless.
-    const wrongKey = await speak(createHmac("sha256", randomBytes(32)).update("guess").digest("base64url"));
-    expect(wrongKey.map((frame) => frame.type)).toEqual(["hello", "error"]);
-    expect(rejectionWrites).toHaveBeenCalledTimes(2);
-    await Promise.all(rejectionWrites.mock.results.map((result) => result.value));
-    await vi.waitFor(async () => {
-      const rejections = (await store.auditLog()).filter((event) => event.type === "browser_enrollment.rejected" && event.message.includes("unauthenticated"));
-      expect(rejections.length).toBe(2);
-    });
+    try {
+      const garbage = await speak("not-a-valid-proof");
+      expect(garbage.map((frame) => frame.type)).toEqual(["hello", "error"]);
+      // A proof made with some other key is just as useless.
+      const wrongKey = await speak(createHmac("sha256", randomBytes(32)).update("guess").digest("base64url"));
+      expect(wrongKey.map((frame) => frame.type)).toEqual(["hello", "error"]);
+      expect(rejectionWrites).toHaveBeenCalledTimes(2);
+      await Promise.all(rejectionWrites.mock.results.map((result) => result.value));
+      await vi.waitFor(async () => {
+        const rejections = (await store.auditLog()).filter((event) => event.type === "browser_enrollment.rejected" && event.message.includes("unauthenticated"));
+        expect(rejections.length).toBe(2);
+      });
+    } finally {
+      await Promise.allSettled(rejectionWrites.mock.results.map((result) => result.value));
+    }
   });
 
   it("reports a missing broker as broker_unavailable, never as success", async () => {

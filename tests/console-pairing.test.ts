@@ -24,6 +24,43 @@ let tmpHome = "";
 let running: RunningConsoleServer | undefined;
 const unixSockets = process.platform !== "win32";
 
+function selectedAssetPath(value: string): string {
+  if (!/^(?:assets|vendor)\/(?:[A-Za-z0-9_-][A-Za-z0-9._-]*\/)*[A-Za-z0-9_-][A-Za-z0-9._-]*$/u.test(value)) {
+    throw new Error("Invalid console asset path.");
+  }
+  return value;
+}
+
+function fetchConsoleAsset(target: URL): Promise<Response> {
+  return fetch(target, { redirect: "error" });
+}
+
+describe("console asset path validation", () => {
+  it("accepts relative console asset paths", () => {
+    expect(selectedAssetPath("assets/app-a1.js")).toBe("assets/app-a1.js");
+    expect(selectedAssetPath("vendor/lib.min.js")).toBe("vendor/lib.min.js");
+  });
+
+  it.each(["", "/assets/a.js", "assets/../a.js", "assets/./a.js", "assets/%2e%2e/a.js", "assets/a.js?x=1", "assets//a.js", "https://example.com/a.js", "//example.com/a.js", "assets/a.js#x", "assets/a\\b.js"])("rejects invalid asset path %s", (value) => {
+    expect(() => selectedAssetPath(value)).toThrow("Invalid console asset path.");
+  });
+
+  it("refuses redirects", async () => {
+    const server = createServer((_req, res) => {
+      res.writeHead(302, { location: "/assets/other.js" });
+      res.end();
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    try {
+      const address = server.address();
+      if (!address || typeof address === "string") throw new Error("Server has no TCP address.");
+      await expect(fetchConsoleAsset(new URL(`http://127.0.0.1:${address.port}/assets/a.js`))).rejects.toThrow();
+    } finally {
+      await new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
+    }
+  });
+});
+
 function readLaunchFile(file: string): { mode: number; content: string } {
   const fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW);
   try {
@@ -416,10 +453,20 @@ describe.skipIf(!unixSockets)("console with pairing on", () => {
       .find((dir) => existsSync(path.join(dir, "index.html")) && existsSync(path.join(dir, "assets")));
     const uiDir = built || path.resolve("docs/ui");
     const html = await readFile(path.join(uiDir, built ? "index.html" : "local-console.html"), "utf8");
-    const asset = /(?:src|href)="\/?((?:assets|vendor)\/[^"?#]+)(?:[?#][^"]*)?"/u.exec(html)?.[1];
-    expect(asset).toBeTruthy();
+    const asset = /(?:src|href)="\/?((?:assets|vendor)\/[^"]+)"/u.exec(html)?.[1];
+    expect(asset).toBeDefined();
+    const assetPath = selectedAssetPath(asset!);
     running = await startConsoleServer({ port: 0, pairing: true });
-    const response = await fetch(`${running.url}${asset}`);
+    const base = new URL(running.url);
+    expect(base.protocol).toBe("http:");
+    expect(base.hostname).toBe("127.0.0.1");
+    const address = running.server.address();
+    if (!address || typeof address === "string") throw new Error("Console has no TCP address.");
+    expect(Number(base.port)).toBe(address.port);
+    expect(address.address).toBe("127.0.0.1");
+    const target = new URL(`/${assetPath}`, base);
+    expect(target.origin).toBe(`http://127.0.0.1:${base.port}`);
+    const response = await fetchConsoleAsset(target);
     expect(response.status).toBe(200);
     expect(await response.text()).not.toContain("SGW_CONSOLE_TOKEN=");
   });
