@@ -12,6 +12,18 @@ npm install -g @s-gw/s-gw
 
 For normal use, run `s-gw setup`. The demonstration below instead uses a temporary home and an environment-provided passphrase so it leaves the operating system credential store untouched.
 
+## Windows Preview First Run
+
+Windows 10/11 support is preview software. The expected public install path is the npm package, run from PowerShell:
+
+```powershell
+npm install -g @s-gw/s-gw
+s-gw setup
+s-gw status
+```
+
+If PowerShell cannot find `s-gw` immediately after installation, close and reopen the shell to refresh its `PATH`, then run `s-gw status` again. There is currently no signed Windows desktop release. The Windows x64 NSIS desktop installer is an unsigned CI preview and is not a supported GitHub Release download, so Windows may show SmartScreen or publisher warnings. See the [Windows and Linux desktop app deployment details](https://github.com/sgateway/s-gw/blob/main/docs/deployment.md#windows-and-linux-desktop-apps-unsigned-preview) for the desktop preview path.
+
 ## Run The Trust Loop On macOS Or Linux
 
 Create a disposable store:
