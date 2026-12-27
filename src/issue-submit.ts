@@ -3,7 +3,9 @@ import {
   plainTextBlock,
   sanitizeIssueReport,
   type IssueReport,
-  type SanitizeOptions
+  type PlaceholderOffsets,
+  type SanitizeOptions,
+  type TextField
 } from "./issue-report.js";
 
 // Fixed in code on purpose. No flag, environment variable or store field can move it,
@@ -87,16 +89,20 @@ export async function buildIssueSubmission(report: IssueReport, options: Sanitiz
     }
     throw new IssueSubmitRefused(["Unlock s-gw first so this issue can be checked against stored credentials before it leaves the machine."]);
   }
-  // the saved record carries placeholders s-gw wrote when it was filed
-  options = { ...options, trustPlaceholders: true };
+  // Only the placeholders s-gw recorded writing at filing are trusted. One the agent typed is
+  // compared like any other text, also when the issue was filed while s-gw was locked.
+  const own: PlaceholderOffsets = report.sgwPlaceholders && typeof report.sgwPlaceholders === "object" ? report.sgwPlaceholders : {};
+  options = { ...options, trustedPlaceholders: own };
   await assertStillClean(report, options);
 
   // GitHub shows issue titles as plain text. The guard checks the unfenced body, which is
   // what it was written for; the fences only wrap it.
   const title = submissionTitle(report);
+  const plainBody = submissionBody(report, { plain: true });
+  const titleShift = title.length - report.title.length;
   const problems = [
-    ...await outgoingTextProblems(title, options),
-    ...await outgoingTextProblems(submissionBody(report, { plain: true }), options)
+    ...await outgoingTextProblems(title, options, offsetsIn(own.title, titleShift)),
+    ...await outgoingTextProblems(plainBody, options, bodyOffsets(report, own, plainBody))
   ].map((problem) => problem.message);
   if (problems.length) throw new IssueSubmitRefused(unique(problems));
   const fullBody = submissionBody(report);
@@ -112,6 +118,34 @@ export async function buildIssueSubmission(report: IssueReport, options: Sanitiz
     throw new IssueSubmitRefused(["The title is too long for a GitHub link."]);
   }
   return { title, body, fullBody, url, trimmed, warning: PUBLIC_WARNING };
+}
+
+function offsetsIn(offsets: unknown, shift: number): number[] {
+  if (!Array.isArray(offsets)) return [];
+  const out: number[] = [];
+  for (const at of offsets) {
+    if (Number.isInteger(at)) out.push(at + shift);
+  }
+  return out;
+}
+
+// Where each field's recorded placeholders land in the plain body, the same layout as renderBody.
+function bodyOffsets(report: IssueReport, own: PlaceholderOffsets, body: string): number[] {
+  const fields: TextField[] = ["whatHappened", "stepsToReproduce", "expected", "actual", "tried"];
+  const present = fields.filter((field) => report[field]);
+  const sections = submissionSections(report);
+  if (present.length !== sections.length) return [];
+  const out: number[] = [];
+  let at = 0;
+  for (let k = 0; k < sections.length; k += 1) {
+    const [heading, text] = sections[k];
+    const start = at + `### ${heading}\n\n`.length;
+    // a layout change must not shift trust onto the wrong text
+    if (body.slice(start, start + text.length) !== text) return [];
+    out.push(...offsetsIn(own[present[k]], start));
+    at = start + text.length + 2;
+  }
+  return out;
 }
 
 // The record was sanitized when it was filed. Run the whole guard again in case the

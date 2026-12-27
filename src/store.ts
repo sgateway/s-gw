@@ -1634,6 +1634,7 @@ export class SecretStore {
         repeatCount: 1
       };
       if (!guard.storedValues) report.credentialCheck = "pending";
+      if (Object.keys(sanitized.placeholders).length) report.sgwPlaceholders = sanitized.placeholders;
       kept.push(report);
       store.issueReports = kept;
       store.audit.push(audit("issue_report.filed", `Issue ${report.id} (${report.kind}) filed by ${agent.name}.`));

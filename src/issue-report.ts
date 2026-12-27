@@ -52,6 +52,8 @@ export interface IssueReport extends IssueReportText {
   repeatCount: number;
   // "pending" when the store was locked at filing, so stored values were not compared yet
   credentialCheck?: "pending";
+  // where s-gw wrote its own placeholders at filing; only these are trusted on submit
+  sgwPlaceholders?: PlaceholderOffsets;
   lastRepeatAuditAt?: string;
   // set by a person, never by an agent
   openedAt?: string;
@@ -59,7 +61,10 @@ export interface IssueReport extends IssueReportText {
   issueUrl?: string;
 }
 
-type TextField = Exclude<keyof IssueReportText, "kind">;
+export type TextField = Exclude<keyof IssueReportText, "kind">;
+
+// Start offsets, per field, of placeholders s-gw wrote itself.
+export type PlaceholderOffsets = Partial<Record<TextField, number[]>>;
 
 export const TEXT_FIELDS: TextField[] = ["title", "whatHappened", "stepsToReproduce", "expected", "actual", "tried"];
 
@@ -101,9 +106,9 @@ export interface SanitizeOptions {
   // is locked or a value could not be read; storedValuesUnavailable then says which.
   storedValues?: string[];
   storedValuesUnavailable?: "locked" | "unreadable";
-  // Re-checking a saved record: placeholders in it were written by s-gw at filing time.
-  // Never set for new input, where a typed "<path>" is just text.
-  trustPlaceholders?: boolean;
+  // Re-checking a saved record: the placeholders s-gw recorded writing when it was filed.
+  // Anything else placeholder-shaped is text the agent typed and gets no exemption.
+  trustedPlaceholders?: PlaceholderOffsets;
   homeDir?: string;
   username?: string;
 }
@@ -111,6 +116,8 @@ export interface SanitizeOptions {
 export interface SanitizedIssueReport {
   report: IssueReportText;
   replaced: string[];
+  // placeholders s-gw wrote, saved with the record so submit can tell them from typed ones
+  placeholders: PlaceholderOffsets;
 }
 
 export async function sanitizeIssueReport(input: IssueReportInput, options: SanitizeOptions = {}): Promise<SanitizedIssueReport> {
@@ -134,15 +141,27 @@ export async function sanitizeIssueReport(input: IssueReportInput, options: Sani
   // Stored credential values go first, before s-gw writes any placeholder of its own, so a
   // placeholder the agent typed cannot shelter a value.
   const replaced = new Set<string>();
+  const trusted: PlaceholderOffsets = {};
+  const typed: PlaceholderOffsets = {};
+  for (const field of TEXT_FIELDS) {
+    if (!raw[field]) continue;
+    trusted[field] = checkedOffsets(raw[field]!, options.trustedPlaceholders?.[field]);
+    typed[field] = placeholderStarts(raw[field]!).filter((at) => !trusted[field]!.includes(at));
+  }
   if (options.storedValues) {
     const matcher = storedMatcher(options.storedValues);
-    const trust = Boolean(options.trustPlaceholders);
     // a value split across fields cannot be masked in place, so it is refused
-    if (crossesFields(raw, matcher, trust)) problems.push(storedProblem("all"));
+    if (crossesFields(raw, matcher, trusted)) problems.push(storedProblem("all"));
     for (const field of TEXT_FIELDS) {
-      if (raw[field]) raw[field] = maskStoredSecrets(raw[field]!, matcher, replaced, trust);
+      if (!raw[field]) continue;
+      const spans = storedSecretSpans(raw[field]!, matcher, trusted[field]!);
+      if (!spans.length) continue;
+      replaced.add("stored credential");
+      typed[field] = typedAfterMasking(raw[field]!, typed[field]!, spans);
+      raw[field] = maskSpans(raw[field]!, spans);
     }
   }
+  const beforePasses = { ...raw };
 
   // Handle IDs are fine to mention and become a placeholder, so they must not trip the scanner.
   for (const field of TEXT_FIELDS) {
@@ -175,6 +194,13 @@ export async function sanitizeIssueReport(input: IssueReportInput, options: Sani
   }
   if (late.length) throw new IssueReportRejected(late);
 
+  const placeholders: PlaceholderOffsets = {};
+  for (const field of TEXT_FIELDS) {
+    if (!out[field]) continue;
+    const own = ownPlaceholders(out[field]!, beforePasses[field]!, typed[field]!, options);
+    if (own.length) placeholders[field] = own;
+  }
+
   const report: IssueReportText = {
     kind: kind as IssueReportKind,
     title: out.title!,
@@ -184,7 +210,7 @@ export async function sanitizeIssueReport(input: IssueReportInput, options: Sani
     actual: out.actual!
   };
   if (out.tried) report.tried = out.tried;
-  return { report, replaced: [...replaced].sort() };
+  return { report, replaced: [...replaced].sort(), placeholders };
 }
 
 // Caps run on the raw and the normalized text before anything else, including reading stored
@@ -224,6 +250,16 @@ export function assertIssueInputWithinCaps(input: IssueReportInput): void {
 const INVISIBLE = /[\u200b-\u200f\u202a-\u202e\u2060-\u2064\ufeff\u00ad]/g;
 
 export function normalizeText(value: string): string {
+  return characterForm(value)
+    .split("\n")
+    .map((line) => line.replace(/\s+$/, ""))
+    .join("\n")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+}
+
+// The per-character part of normalizeText: no trimming and no folding of blank lines.
+function characterForm(value: string): string {
   return value
     .normalize("NFKC")
     .replace(INVISIBLE, "")
@@ -231,12 +267,7 @@ export function normalizeText(value: string): string {
     .replace(/[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/g, "")
     .replace(/\r\n?/g, "\n")
     // control characters make a report hard to review; keep tabs and newlines
-    .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, "")
-    .split("\n")
-    .map((line) => line.replace(/\s+$/, ""))
-    .join("\n")
-    .replace(/\n{3,}/g, "\n\n")
-    .trim();
+    .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, "");
 }
 
 function tooLong(field: string, cap: number): GuardProblem {
@@ -306,10 +337,13 @@ function storedProblem(field: string): GuardProblem {
 // Rule 7. Stored values are compared in this process, the same way command output is redacted.
 // Both sides go through the same normalization as report text, then are compared decomposed
 // (NFKD), so trimming or a combining mark at either edge cannot leave part of a value readable.
-// Every value of 3 characters or more matches at any position, inside words and across spaces,
-// at any length. Values of 1 or 2 characters are not matched; they would mask ordinary text.
-// One Aho-Corasick pass finds them all, so the work grows with report size plus the total
-// length of the stored values, never with how often they overlap. Reports are capped first.
+// A value is matched in two forms: normalized like a report field, and with only the
+// per-character part applied, spaces and line breaks at its edges kept. A form of 3 characters
+// or more matches at any position, inside words and across spaces, at any length. So " a " is
+// matched as " a " while "a" alone is not; values of 1 or 2 characters are not matched, they
+// would mask ordinary text. One Aho-Corasick pass finds them all, so the work grows with report
+// size plus the total length of the stored values, never with how often they overlap.
+// Reports are capped first.
 const STORED_MIN_LENGTH = 3;
 const PLACEHOLDER = /<(?:credential|path|host|url|email|user|ip|handle|package)>/g;
 
@@ -322,17 +356,22 @@ interface StoredMatcher {
 
 const matcherCache = new WeakMap<string[], StoredMatcher>();
 
+function storedForms(value: string): string[] {
+  const forms: string[] = [];
+  for (const form of [normalizeText(value), characterForm(value)]) {
+    if ([...form].length >= STORED_MIN_LENGTH && !forms.includes(form)) forms.push(form);
+  }
+  return forms;
+}
+
 function storedMatcher(values: string[]): StoredMatcher {
   const cached = matcherCache.get(values);
   if (cached) return cached;
   const next: Array<Map<number, number>> = [new Map()];
   const depth: number[] = [0];
   const terminal: boolean[] = [false];
-  for (const value of values) {
-    if (typeof value !== "string") continue;
-    const norm = normalizeText(value);
-    if ([...norm].length < STORED_MIN_LENGTH) continue;
-    const units = norm.normalize("NFKD");
+  const addForm = (form: string) => {
+    const units = form.normalize("NFKD");
     let node = 0;
     for (let i = 0; i < units.length; i += 1) {
       const code = units.charCodeAt(i);
@@ -347,6 +386,10 @@ function storedMatcher(values: string[]): StoredMatcher {
       node = child;
     }
     terminal[node] = true;
+  };
+  for (const value of values) {
+    if (typeof value !== "string") continue;
+    for (const form of storedForms(value)) addForm(form);
   }
 
   const fail = new Array<number>(next.length).fill(0);
@@ -369,7 +412,8 @@ function storedMatcher(values: string[]): StoredMatcher {
   return matcher;
 }
 
-function storedSecretSpans(text: string, matcher: StoredMatcher, trustPlaceholders: boolean): Array<[number, number]> {
+// trusted: start offsets of placeholders s-gw wrote itself (already checked by checkedOffsets)
+function storedSecretSpans(text: string, matcher: StoredMatcher, trusted: number[]): Array<[number, number]> {
   if (matcher.next.length === 1) return [];
   // decomposed units, each remembering the original character it came from
   const from: number[] = [];
@@ -387,11 +431,9 @@ function storedSecretSpans(text: string, matcher: StoredMatcher, trustPlaceholde
   }
 
   const tokenEnd = new Int32Array(text.length + 1);
-  if (trustPlaceholders) {
-    for (const match of text.matchAll(PLACEHOLDER)) {
-      const start = match.index ?? 0;
-      for (let i = start; i < start + match[0].length; i += 1) tokenEnd[i] = start + match[0].length;
-    }
+  for (const start of trusted) {
+    const length = placeholderLengthAt(text, start);
+    for (let i = start; i < start + length; i += 1) tokenEnd[i] = start + length;
   }
 
   // furthest match end for each start; every shorter match ending at the same place lies inside
@@ -426,14 +468,16 @@ function storedSecretSpans(text: string, matcher: StoredMatcher, trustPlaceholde
   return spans;
 }
 
-function crossesFields(raw: Partial<Record<TextField, string>>, matcher: StoredMatcher, trust: boolean): boolean {
+function crossesFields(raw: Partial<Record<TextField, string>>, matcher: StoredMatcher, trusted: PlaceholderOffsets): boolean {
   const bounds: number[] = [];
+  const shifted: number[] = [];
   let together = "";
   for (const field of TEXT_FIELDS) {
+    for (const at of trusted[field] || []) shifted.push(together.length + at);
     together += raw[field] || "";
     bounds.push(together.length);
   }
-  for (const [start, end] of storedSecretSpans(together, matcher, trust)) {
+  for (const [start, end] of storedSecretSpans(together, matcher, shifted)) {
     for (const edge of bounds) {
       if (start < edge && end > edge) return true;
     }
@@ -441,16 +485,79 @@ function crossesFields(raw: Partial<Record<TextField, string>>, matcher: StoredM
   return false;
 }
 
-function maskStoredSecrets(text: string, matcher: StoredMatcher, replaced: Set<string>, trust: boolean): string {
-  const spans = storedSecretSpans(text, matcher, trust);
-  if (!spans.length) return text;
-  replaced.add("stored credential");
+function maskSpans(text: string, spans: Array<[number, number]>): string {
   let out = text;
   for (let k = spans.length - 1; k >= 0; k -= 1) {
     const [start, end] = spans[k];
     out = `${out.slice(0, start)}<credential>${out.slice(end)}`;
   }
   return out;
+}
+
+// Placeholder provenance. s-gw trusts a placeholder on submit only when it wrote it, so the
+// record keeps where those are. A placeholder the agent typed stays plain text forever, even
+// when the store was locked at filing and the comparison only runs on submit.
+
+function placeholderLengthAt(text: string, at: number): number {
+  const sticky = new RegExp(PLACEHOLDER.source, "y");
+  sticky.lastIndex = at;
+  const match = sticky.exec(text);
+  return match ? match[0].length : 0;
+}
+
+function placeholderStarts(text: string): number[] {
+  const starts: number[] = [];
+  for (const match of text.matchAll(PLACEHOLDER)) starts.push(match.index ?? 0);
+  return starts;
+}
+
+// Keeps only offsets that still point at a placeholder, so a stale or hand-edited list can
+// only trust less.
+export function checkedOffsets(text: string, offsets: unknown): number[] {
+  if (!Array.isArray(offsets)) return [];
+  const kept: number[] = [];
+  for (const at of offsets) {
+    if (!Number.isInteger(at) || at < 0 || kept.includes(at)) continue;
+    if (placeholderLengthAt(text, at)) kept.push(at);
+  }
+  return kept;
+}
+
+// Typed placeholders after stored masking: ones a span touched are gone, the rest move.
+function typedAfterMasking(text: string, typed: number[], spans: Array<[number, number]>): number[] {
+  const out: number[] = [];
+  for (const at of typed) {
+    const length = placeholderLengthAt(text, at);
+    let shift = 0;
+    let hit = false;
+    for (const [start, end] of spans) {
+      if (end <= at) shift += "<credential>".length - (end - start);
+      else if (start < at + length) hit = true;
+    }
+    if (!hit) out.push(at + shift);
+  }
+  return out;
+}
+
+// Placeholders in the final text that s-gw wrote. The handle and detail passes are replayed with
+// every typed placeholder swapped for a same-length marker; wherever the marker survives, that
+// placeholder was typed. If the replay differs anywhere else, nothing in the field is trusted.
+const MARK = "\u0001";
+
+function ownPlaceholders(final: string, beforePasses: string, typed: number[], options: SanitizeOptions): number[] {
+  if (!typed.length) return placeholderStarts(final);
+  let marked = beforePasses;
+  for (const at of typed) {
+    const length = placeholderLengthAt(marked, at);
+    if (!length) return [];
+    marked = `${marked.slice(0, at)}<${MARK.repeat(length - 2)}>${marked.slice(at + length)}`;
+  }
+  const replay = replacePrivateDetails(replaceHandles(marked, new Set()), new Set(), options);
+  if (replay.length !== final.length) return [];
+  for (let i = 0; i < final.length; i += 1) {
+    if (replay[i] !== final[i] && !(replay[i] === MARK && /[a-z]/.test(final[i]))) return [];
+  }
+  return placeholderStarts(final).filter((at) => replay[at + 1] !== MARK);
 }
 
 // Rule 3. URLs, emails, accounts and absolute paths are masked whole later, so what they carry
@@ -505,6 +612,7 @@ const CODE_RULES: Array<[RegExp, string]> = [
 ];
 
 const SGW_CLI_LINE = /^s-gw\s[^|<>`$;&]*$/;
+const LONE_DETAIL = /^<(?:path|host|url|email|user|ip|package)>$/;
 
 function firstCodeReason(text: string): string | undefined {
   for (const rawLine of text.split("\n")) {
@@ -512,7 +620,12 @@ function firstCodeReason(text: string): string | undefined {
     if (SGW_CLI_LINE.test(line.trim())) continue;
     // inline spans that only hold a plain s-gw command are steps, not code
     const withoutCli = line.replace(/`([^`]*)`/g, (span, inner: string) => (SGW_CLI_LINE.test(inner.trim()) ? " " : span));
+    // a line holding only a masked detail is s-gw's own output; re-checking a saved report
+    // must not refuse it. <handle> and <credential> are written before this check runs, so a
+    // line of only one of those is still refused, the same as on the s-gw.com intake.
+    const loneDetail = LONE_DETAIL.test(line.trim());
     for (const [pattern, reason] of CODE_RULES) {
+      if (loneDetail && reason === "markup") continue;
       if (pattern.test(withoutCli)) return reason;
     }
   }
@@ -647,9 +760,10 @@ function escapeRegExp(value: string): string {
 
 // Defence in depth for text about to leave the machine: the same refusals as filing,
 // without the per-field length caps, plus a check that sanitizing again changes nothing.
-export async function outgoingTextProblems(text: string, options: SanitizeOptions = {}): Promise<GuardProblem[]> {
+// trusted: offsets in text of placeholders s-gw wrote, from the saved record.
+export async function outgoingTextProblems(text: string, options: SanitizeOptions = {}, trusted: number[] = []): Promise<GuardProblem[]> {
   const problems = await fieldProblems("text", text, options, {});
-  if (options.storedValues && storedSecretSpans(text, storedMatcher(options.storedValues), Boolean(options.trustPlaceholders)).length) {
+  if (options.storedValues && storedSecretSpans(text, storedMatcher(options.storedValues), checkedOffsets(text, trusted)).length) {
     problems.push(storedProblem("text"));
   }
   const again = replacePrivateDetails(replaceHandles(text, new Set()), new Set(), options);

@@ -111,9 +111,11 @@ describe("s-gw issue sanitizer", () => {
       const values = Array.from({ length: 1 + rand(6) }, () => word(3, 8, "ab "));
       const reach = new Array<number>(text.length + 1).fill(0);
       for (const value of values) {
-        const norm = value.trim();
-        if (norm.length < 3) continue;
-        for (let at = text.indexOf(norm); at !== -1; at = text.indexOf(norm, at + 1)) reach[at] = Math.max(reach[at], at + norm.length);
+        // the trimmed form and the form with its edge spaces kept
+        for (const form of [value.trim(), value]) {
+          if (form.length < 3) continue;
+          for (let at = text.indexOf(form); at !== -1; at = text.indexOf(form, at + 1)) reach[at] = Math.max(reach[at], at + form.length);
+        }
       }
       let expected = "";
       let close = 0;
@@ -130,6 +132,39 @@ describe("s-gw issue sanitizer", () => {
       const result = await sanitizeIssueReport(clean({ tried: text }), { storedValues: values });
       expect(result.report.tried, JSON.stringify({ text, values })).toBe(expected);
     }
+  });
+
+  it("matches a value that trims below 3 characters by its exact sequence, and keeps the 1 and 2 character exclusion", async () => {
+    const result = await sanitizeIssueReport(clean({
+      whatHappened: "Press q to quit, then q again.",
+      expected: "The word quiet stays.",
+      actual: "It shows x y and xy."
+    }), { storedValues: [" q ", "q ", "x\u200by", " y"] });
+    expect(result.report.whatHappened).toBe("Press<credential>to quit, then<credential>again.");
+    expect(result.report.expected).toBe("The word quiet stays.");
+    // "q " and " y" are 2 characters; "x\u200by" is "xy" once the invisible character goes
+    expect(result.report.actual).toBe("It shows x y and xy.");
+  });
+
+  it("records only the placeholders s-gw wrote, not ones the agent typed", async () => {
+    const result = await sanitizeIssueReport(clean({
+      whatHappened: "Typed <path> by hand, then the tool read /etc/hosts and <credential> showed.",
+      tried: "Used it once."
+    }), { storedValues: ["qzx7kpw"] });
+    const text = result.report.whatHappened;
+    expect(text).toBe("Typed <path> by hand, then the tool read <path> and <credential> showed.");
+    expect(result.placeholders.whatHappened).toEqual([text.lastIndexOf("<path>")]);
+    expect(result.placeholders.tried).toBeUndefined();
+
+    const masked = await sanitizeIssueReport(clean({ whatHappened: "Typed <path> after qzx7kpw and <host> too." }), { storedValues: ["qzx7kpw"] });
+    expect(masked.report.whatHappened).toBe("Typed <path> after <credential> and <host> too.");
+    expect(masked.placeholders.whatHappened).toEqual([masked.report.whatHappened.indexOf("<credential>")]);
+  });
+
+  it("trusts nothing in a field when the replay cannot tell typed placeholders apart", async () => {
+    // the username pass rewrites the letters inside a typed <path>, so provenance is unclear
+    const result = await sanitizeIssueReport(clean({ whatHappened: "Typed <path> and read /etc/hosts." }), { username: "path" });
+    expect(result.placeholders.whatHappened).toBeUndefined();
   });
 
   it("matches a fullwidth stored value against plain text", async () => {
@@ -386,6 +421,58 @@ describe("s-gw issues in the store", () => {
     const submission = await store.prepareIssueSubmission(filed.report.id);
     expect(submission.body).toContain("Typed <credential> once.");
     expect(submission.body).not.toContain("zq7w");
+  });
+
+  it("checks placeholders typed into an issue filed while locked once it is submitted", async () => {
+    const policy = { injectEnv: "SYNTH_VALUE", allowedCommands: [process.execPath] };
+    const unlocked = new SecretStore(home);
+    // both occur only inside placeholder spellings: "ial>" in <credential>, "le>" in <handle>
+    await unlocked.addSecret({ name: "inside", type: "password", value: "ial>", policy });
+    await unlocked.addSecret({ name: "handle", type: "password", value: "le>", policy });
+    const handleId = ["s-gw", "api-" + "token", joined("AbCd", "Ef12", "3456")].join(":");
+
+    const passphrase = process.env.SGW_MASTER_PASSPHRASE;
+    delete process.env.SGW_MASTER_PASSPHRASE;
+    const locked = new SecretStore(home);
+    const typed = await locked.fileIssueReport(clean({ whatHappened: `Typed <credential> and <handle> by hand, then used ${handleId}.` }), { agentName: "Codex" });
+    const own = await locked.fileIssueReport(clean({ title: "Handle shown in output", whatHappened: `The tool printed ${handleId} twice.` }), { agentName: "Codex" });
+    expect(typed.report.credentialCheck).toBe("pending");
+    expect(own.report.credentialCheck).toBe("pending");
+    expect(typed.report.whatHappened).toBe("Typed <credential> and <handle> by hand, then used <handle>.");
+    await expect(locked.prepareIssueSubmission(typed.report.id)).rejects.toThrow(/Unlock s-gw first/);
+
+    process.env.SGW_MASTER_PASSPHRASE = passphrase;
+    const store = new SecretStore(home);
+    // the typed markers hold stored values, so the deferred comparison refuses the issue
+    await expect(store.prepareIssueSubmission(typed.report.id)).rejects.toThrow(/stored credential/);
+    await expect(store.markIssueOpened(typed.report.id)).rejects.toThrow(/stored credential/);
+    // the <handle> s-gw wrote itself is still trusted
+    const submission = await store.prepareIssueSubmission(own.report.id);
+    expect(submission.body).toContain("The tool printed <handle> twice.");
+  });
+
+  it("masks a stored value that trims below 3 characters wherever its exact sequence appears", async () => {
+    const store = new SecretStore(home);
+    const policy = { injectEnv: "SYNTH_VALUE", allowedCommands: [process.execPath] };
+    await store.addSecret({ name: "spaced", type: "password", value: " q ", policy });
+    await store.addSecret({ name: "short", type: "password", value: "zk", policy });
+    const filed = await store.fileIssueReport(clean({ whatHappened: "Press q to quit, then zk to retry." }), { agentName: "Codex" });
+    expect(filed.report.whatHappened).toBe("Press<credential>to quit, then zk to retry.");
+    const submission = await store.prepareIssueSubmission(filed.report.id);
+    expect(submission.body).not.toContain(" q ");
+    expect(submission.body).toContain("then zk to retry");
+  });
+
+  it("submits a report whose line is only a masked detail", async () => {
+    const store = new SecretStore(home);
+    const filed = await store.fileIssueReport(clean({
+      whatHappened: "It failed to reach:\nserver.internal",
+      stepsToReproduce: "1. 10.1.2.3\n2. Retry the request."
+    }), { agentName: "Codex" });
+    expect(filed.report.whatHappened).toBe("It failed to reach:\n<host>");
+    const submission = await store.prepareIssueSubmission(filed.report.id);
+    expect(submission.body).toContain("It failed to reach:\n<host>");
+    expect(submission.body).toContain("1. <ip>");
   });
 
   it("refuses oversized input before reading any stored value", async () => {

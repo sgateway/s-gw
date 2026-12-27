@@ -1253,6 +1253,67 @@
         "actual": "The request stays pending."
       },
       "replaced": []
+    },
+    {
+      "name": "a line that is only a masked host is kept and passes a re-check",
+      "input": {
+        "whatHappened": "It failed to reach:\nserver.internal"
+      },
+      "expect": "accept",
+      "output": {
+        "kind": "fix",
+        "title": "Approval never arrives for an HTTPS request",
+        "whatHappened": "It failed to reach:\n<host>",
+        "stepsToReproduce": "1. Request an HTTPS operation with an API token handle.\n2. Approve it in the console.\n3. Ask for the result.",
+        "expected": "The request runs once it is approved.",
+        "actual": "The request stays pending."
+      },
+      "replaced": [
+        "hostname"
+      ]
+    },
+    {
+      "name": "a saved line of only a detail placeholder is not markup",
+      "input": {
+        "whatHappened": "It failed to reach:\n<host>",
+        "stepsToReproduce": "1. <ip>\n2. Retry the request."
+      },
+      "expect": "accept",
+      "output": {
+        "kind": "fix",
+        "title": "Approval never arrives for an HTTPS request",
+        "whatHappened": "It failed to reach:\n<host>",
+        "stepsToReproduce": "1. <ip>\n2. Retry the request.",
+        "expected": "The request runs once it is approved.",
+        "actual": "The request stays pending."
+      },
+      "replaced": []
+    },
+    {
+      "name": "a line of only a handle placeholder is still refused as markup",
+      "input": {
+        "whatHappened": "It printed:\n<handle>"
+      },
+      "expect": "refuse",
+      "refusals": [
+        {
+          "field": "whatHappened",
+          "code": "code"
+        }
+      ]
+    },
+    {
+      "name": "other tags alone on a line are still refused as markup",
+      "input": {
+        "whatHappened": "It printed:\n<div>"
+      },
+      "expect": "refuse",
+      "refusals": [
+        {
+          "field": "whatHappened",
+          "code": "code"
+        }
+      ]
     }
   ],
   "generatedCases": [
