@@ -345,30 +345,9 @@ async function runOp(args: string[], route: OnePasswordRoute, input?: string): P
 }
 
 function resolveOpCommand(route: OnePasswordRoute): string {
-  const resolved = resolveConfiguredOp(requestedOpCommand());
+  const resolved = resolveCommandExecutable(requestedOpCommand());
   if (route !== "approved") return resolved;
   return gatedRealOp(resolved) || resolved;
-}
-
-// The op path comes from this machine's settings, not from the console client, so
-// the console only hears the file name and which setting to fix. The CLI keeps the full path.
-function resolveConfiguredOp(requested: string): string {
-  try {
-    return resolveCommandExecutable(requested);
-  } catch (error) {
-    if (!(error instanceof PublicError)) throw error;
-    const shown = opDisplayName(requested);
-    if (shown === requested) throw error;
-    const clientText = (error.clientMessage ?? error.message).split(requested).join(shown);
-    throw new PublicError(error.message, error.status, clientText);
-  }
-}
-
-function opDisplayName(requested: string): string {
-  if (!requested.includes("/") && !requested.includes("\\")) return requested;
-  const name = path.win32.basename(requested) || "op";
-  const source = process.env.SGW_OP_CLI?.trim() ? "SGW_OP_CLI" : "SGW_REAL_OP_PATH";
-  return `${name} (set by ${source})`;
 }
 
 // A local op gate replaces the visible `op` with a wrapper that refuses agent

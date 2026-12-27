@@ -96,18 +96,10 @@ describe("console command resolver errors", () => {
     expect(result.error).toBe("Windows script launchers are not accepted for credential execution: tool.cmd");
   });
 
-  it("hides a pinned Windows launcher path that came from PATH lookup", async () => {
-    const pinned = "C:\\Users\\synthetic-private-folder\\tool.cmd";
+  it("keeps main's pinned Windows launcher text, path included", async () => {
+    const pinned = "C:\\Users\\synthetic\\tools-a\\tool.cmd";
     const result = await postRequest("tool", (value) => verifyPinnedCommand(value, pinned, { env: { PATH: "C:\\bin" }, platform: "win32" }));
-    expect(result.error).toBe(
-      "Windows script launchers are not accepted for credential execution: the request's pinned executable is a cmd file. Create a new request."
-    );
-    try {
-      verifyPinnedCommand("tool", pinned, { env: { PATH: "C:\\bin" }, platform: "win32" });
-      throw new Error("expected a resolver error");
-    } catch (error) {
-      expect((error as Error).message).toBe(`Windows script launchers are not accepted for credential execution: ${pinned}`);
-    }
+    expect(result).toEqual({ status: 500, error: `Windows script launchers are not accepted for credential execution: ${pinned}` });
   });
 
   it("still hides other plain errors that carry local paths", async () => {

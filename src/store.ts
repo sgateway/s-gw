@@ -1225,7 +1225,7 @@ export class SecretStore {
     });
 
     if (claimed.error) {
-      // Rethrow the original PublicError so its status and console text survive the store lock.
+      // Rethrow the original PublicError so an explicit status survives the store lock.
       throw claimed.publicError ?? new Error(claimed.error);
     }
     return claimed.request;

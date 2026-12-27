@@ -5,17 +5,18 @@ import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { startConsoleServer, type RunningConsoleServer } from "../src/console-server.js";
 import { PublicError } from "../src/public-error.js";
+import { SecretStore } from "../src/store.js";
 
-// Lets one test stand in a resolver error that carries separate console text, the
-// shape the Windows pinned-launcher refusal uses, so the real claim path can be
-// checked on any OS. Everything else goes to the real resolver.
-const swap = vi.hoisted(() => ({ pinnedError: undefined as Error | undefined }));
+// Lets a test swap in its own pinned-command check, for example the real resolver
+// run as win32, so the real claim path can be checked on any OS.
+const swap = vi.hoisted(() => ({ pinnedError: undefined as Error | undefined, pinned: undefined as (() => string) | undefined }));
 vi.mock("../src/command-path.js", async (importOriginal) => {
   const real = await importOriginal<typeof import("../src/command-path.js")>();
   return {
     ...real,
     verifyPinnedCommand(...args: Parameters<typeof real.verifyPinnedCommand>) {
       if (swap.pinnedError) throw swap.pinnedError;
+      if (swap.pinned) return swap.pinned();
       return real.verifyPinnedCommand(...args);
     }
   };
@@ -35,6 +36,7 @@ beforeEach(async () => {
   process.env.SGW_SECRET_BACKEND = "local";
   delete process.env.SGW_OP_CLI;
   swap.pinnedError = undefined;
+  swap.pinned = undefined;
 });
 
 afterEach(async () => {
@@ -44,6 +46,7 @@ afterEach(async () => {
   }
   process.env = oldEnv;
   swap.pinnedError = undefined;
+  swap.pinned = undefined;
   await rm(tmpHome, { recursive: true, force: true, maxRetries: 4, retryDelay: 250 });
   await rm(`${tmpHome}-recovery`, { recursive: true, force: true, maxRetries: 4, retryDelay: 250 });
 });
@@ -114,24 +117,30 @@ describe.skipIf(process.platform === "win32")("console execute through the real 
     expect(after.status).toBe(409);
   });
 
-  it("keeps console-only text from a resolver error raised inside the claim", async () => {
+  // Main showed the pinned launcher path; it is local state the console user owns.
+  it("shows main's full pinned Windows launcher path through the claim", async () => {
     const tool = path.join(tmpHome, "submitted", "sgw-synthetic-tool");
     writeTool(tool);
     const id = await approvedRequestFor(tool, [tool, realpathSync(tool)]);
 
-    const fullPath = path.join(tmpHome, "synthetic-private-folder", "launcher.cmd");
-    swap.pinnedError = new PublicError(
-      `Windows script launchers are not accepted for credential execution: ${fullPath}`,
-      undefined,
-      "Windows script launchers are not accepted for credential execution: the request's pinned executable is a cmd file. Create a new request."
-    );
+    const { verifyPinnedCommand } = await vi.importActual<typeof import("../src/command-path.js")>("../src/command-path.js");
+    const pinnedPath = "C:\\Users\\synthetic\\tools-a\\launcher.cmd";
+    swap.pinned = () => verifyPinnedCommand("launcher", pinnedPath, { platform: "win32", env: { PATH: "C:\\bin" } });
 
     const result = await call(`api/requests/${id}/execute`);
-    expect(result.payload.error).toBe(
-      "Windows script launchers are not accepted for credential execution: the request's pinned executable is a cmd file. Create a new request."
-    );
-    expect(String(result.payload.error)).not.toContain("synthetic-private-folder");
+    expect(result.payload.error).toBe(`Windows script launchers are not accepted for credential execution: ${pinnedPath}`);
     expect(result.status).toBe(500);
+  });
+
+  it("keeps an explicit PublicError status raised inside the claim", async () => {
+    const tool = path.join(tmpHome, "submitted", "sgw-synthetic-tool");
+    writeTool(tool);
+    const id = await approvedRequestFor(tool, [tool, realpathSync(tool)]);
+    // The text alone would map to 500; the old claim rebuilt the error and lost 422.
+    swap.pinnedError = new PublicError("Synthetic resolver refusal.", 422);
+
+    const result = await call(`api/requests/${id}/execute`);
+    expect(result).toEqual({ status: 422, payload: { error: "Synthetic resolver refusal." } });
   });
 
   it("still hides plain errors raised inside the claim", async () => {
@@ -146,13 +155,48 @@ describe.skipIf(process.platform === "win32")("console execute through the real 
     expect(String(result.payload.error)).not.toContain("x.lock");
   });
 
-  it("names only the 1Password CLI file and its setting when SGW_OP_CLI is wrong", async () => {
-    const configured = path.join(tmpHome, "synthetic-private-folder", "bin", "op");
+  it("shows main's full SGW_OP_CLI path when the 1Password CLI is missing", async () => {
+    const configured = path.join(tmpHome, "synthetic-config", "bin", "op");
     process.env.SGW_OP_CLI = configured;
     running = await startConsoleServer({ port: 0 });
 
     const result = await call("api/onepassword/preview", { vault: "Dev", item: "synthetic-item" });
-    expect(result.payload.error).toBe("Command executable is unavailable or not executable: op (set by SGW_OP_CLI)");
+    expect(result).toEqual({ status: 500, payload: { error: `Command executable is unavailable or not executable: ${configured}` } });
+  });
+
+  it("shows main's full SGW_OP_CLI path when an approved 1Password request runs", async () => {
+    const tool = path.join(tmpHome, "submitted", "sgw-synthetic-tool");
+    writeTool(tool);
+    const store = new SecretStore();
+    const record = await store.addOnePasswordReference({
+      name: "claim-errors-op",
+      type: "api-token",
+      reference: "op://Dev/synthetic-item/credential",
+      policy: { injectEnv: "SGW_SYNTH_TOKEN", allowedCommands: [tool, realpathSync(tool)], maxOutputBytes: 4096 }
+    });
+    const configured = path.join(tmpHome, "synthetic-config", "bin", "op");
+    process.env.SGW_OP_CLI = configured;
+    running = await startConsoleServer({ port: 0 });
+
+    const request = await call("api/requests", { handle: record.handle, command: tool, injectEnv: "SGW_SYNTH_TOKEN", reason: "Codex op claim" });
+    expect(request.status).toBeLessThan(300);
+    await call(`api/requests/${request.payload.id}/approve`);
+
+    const result = await call(`api/requests/${request.payload.id}/execute`);
+    expect(result.payload.error).toBe(`Command executable is unavailable or not executable: ${configured}`);
     expect(result.status).toBe(500);
+  });
+
+  it("still hides 1Password CLI output that is not a resolver error", async () => {
+    const fakeOp = path.join(tmpHome, "synthetic-config", "bin", "op");
+    mkdirSync(path.dirname(fakeOp), { recursive: true });
+    writeFileSync(fakeOp, "#!/bin/sh\necho \"vault data from /Users/synthetic/private/op.sock\" >&2\nexit 3\n");
+    chmodSync(fakeOp, 0o755);
+    process.env.SGW_OP_CLI = fakeOp;
+    running = await startConsoleServer({ port: 0 });
+
+    const result = await call("api/onepassword/preview", { vault: "Dev", item: "synthetic-item" });
+    expect(String(result.payload.error)).not.toContain("op.sock");
+    expect(String(result.payload.error)).not.toContain("vault data");
   });
 });

@@ -64,9 +64,7 @@ export function verifyPinnedCommand(
   if (!pathApi.isAbsolute(resolvedCommand) || resolvedCommand.includes("\0")) {
     throw new PublicError("The request's pinned executable path is invalid. Create a new request.");
   }
-  // The pinned path came from PATH lookup, not from the request, so the console
-  // gets the reason without it.
-  rejectWindowsScript(resolvedCommand, platform, pathApi, "the request's pinned executable");
+  rejectWindowsScript(resolvedCommand, platform, pathApi);
 
   const pinned = canonicalExecutable(resolvedCommand, platform);
   if (!pinned || !sameExecutablePath(pinned, resolvedCommand, platform)) {
@@ -148,15 +146,13 @@ function trimPathEntry(value: string, platform: NodeJS.Platform): string {
 function rejectWindowsScript(
   command: string,
   platform: NodeJS.Platform,
-  pathApi: typeof path.posix | typeof path.win32,
-  hiddenAs?: string
+  pathApi: typeof path.posix | typeof path.win32
 ): void {
   if (platform !== "win32") return;
   const ext = pathApi.extname(command).toUpperCase();
-  if (!windowsScriptExtensions.has(ext)) return;
-  const text = "Windows script launchers are not accepted for credential execution";
-  const clientText = hiddenAs ? `${text}: ${hiddenAs} is a ${ext.slice(1).toLowerCase()} file. Create a new request.` : undefined;
-  throw new PublicError(`${text}: ${command}`, undefined, clientText);
+  if (windowsScriptExtensions.has(ext)) {
+    throw new PublicError(`Windows script launchers are not accepted for credential execution: ${command}`);
+  }
 }
 
 function sameExecutablePath(left: string, right: string, platform: NodeJS.Platform): boolean {
