@@ -82,8 +82,13 @@ export function newIssueUrl(title: string, body: string): string {
 export async function buildIssueSubmission(report: IssueReport, options: SanitizeOptions = {}): Promise<IssueSubmission> {
   // Rule 7: nothing leaves without the stored-credential comparison.
   if (!options.storedValues) {
+    if (options.storedValuesUnavailable === "unreadable") {
+      throw new IssueSubmitRefused(["s-gw could not read every stored credential, so this issue cannot be compared with them before it leaves the machine. Check that s-gw can read its credentials, then try again."]);
+    }
     throw new IssueSubmitRefused(["Unlock s-gw first so this issue can be checked against stored credentials before it leaves the machine."]);
   }
+  // the saved record carries placeholders s-gw wrote when it was filed
+  options = { ...options, trustPlaceholders: true };
   await assertStillClean(report, options);
 
   // GitHub shows issue titles as plain text. The guard checks the unfenced body, which is

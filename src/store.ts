@@ -25,6 +25,7 @@ import {
 import { appendLedgerJournal, hasLedgerJournal, readLedgerJournal } from "./ledger-journal.js";
 import { CURRENT_VERSION } from "./version.js";
 import {
+  assertIssueInputWithinCaps,
   defaultSanitizeOptions,
   isValidStoredIssueReport,
   issueContentKey,
@@ -35,7 +36,8 @@ import {
   sanitizeIssueReport,
   type IssueReport,
   type IssueReportInput,
-  type IssueReportStatus
+  type IssueReportStatus,
+  type SanitizeOptions
 } from "./issue-report.js";
 import { buildIssueSubmission, parseSubmittedIssueUrl, type IssueSubmission } from "./issue-submit.js";
 import {
@@ -1567,6 +1569,8 @@ export class SecretStore {
     input: IssueReportInput,
     agentContext: AgentIdentityContext = {}
   ): Promise<FileIssueReportResult> {
+    // refuse oversized input before any stored value is read
+    assertIssueInputWithinCaps(input);
     const guard = await this.issueGuardOptions();
     const sanitized = await sanitizeIssueReport(input, guard);
     const agent = requestAgentIdentity("", agentContext);
@@ -1650,20 +1654,26 @@ export class SecretStore {
     };
   }
 
-  private async issueGuardOptions() {
+  private async issueGuardOptions(): Promise<SanitizeOptions> {
     // a locked store still takes issues; the shape checks run either way
-    const storedValues = await this.issueGuardSecretValues().catch(() => null);
-    return { ...defaultSanitizeOptions(), storedValues: storedValues ?? undefined };
+    const stored = await this.issueGuardSecretValues();
+    if ("unavailable" in stored) return { ...defaultSanitizeOptions(), storedValuesUnavailable: stored.unavailable };
+    return { ...defaultSanitizeOptions(), storedValues: stored.values };
   }
 
   // Stored credential values for the issue guard, compared in this process like command output
   // redaction; they never leave it. 1Password values count only while s-gw holds a cached copy.
-  // Null while locked or when any value cannot be read, so the issue stays "not yet checked".
-  private async issueGuardSecretValues(): Promise<string[] | null> {
+  // "locked" when there is no passphrase; "unreadable" when the store is open but a value could
+  // not be read. Either way a new issue is saved as "not yet checked" and cannot be submitted.
+  private async issueGuardSecretValues(): Promise<{ values: string[] } | { unavailable: "locked" | "unreadable" }> {
     const store = await this.read();
-    const values: string[] = [];
     try {
       fingerprintSecret("s-gw-unlock-probe");
+    } catch {
+      return { unavailable: "locked" };
+    }
+    const values: string[] = [];
+    try {
       for (const record of store.secrets) {
         if (record.backend === "onepassword") {
           if (record.cache && isValidSecretCache(record.cache)) values.push(decryptSecret(record.cache.encrypted));
@@ -1672,14 +1682,15 @@ export class SecretStore {
         values.push(record.backend === "keychain" ? getMacKeychainItem(keychainRefFromRecord(record)) : decryptSecret(record.encrypted));
       }
     } catch {
-      return null;
+      return { unavailable: "unreadable" };
     }
-    return values;
+    return { values };
   }
 
   // Builds the prefilled GitHub link from the stored record only. Changes nothing.
   async prepareIssueSubmission(id: string): Promise<IssueSubmission> {
     const report = await this.getIssueReport(id);
+    assertIssueInputWithinCaps(report);
     return buildIssueSubmission(report, await this.issueGuardOptions());
   }
 

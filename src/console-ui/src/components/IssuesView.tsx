@@ -292,7 +292,7 @@ function IssueDetail({
         </p>
         {issue.credentialCheck === "pending" ? (
           <p className="text-xs text-amber-500" data-issue-unchecked-note>
-            Not yet checked against stored credentials because s-gw was locked when it was filed. Submit stays blocked until s-gw is unlocked.
+            Not yet checked against stored credentials: s-gw was locked, or could not read a stored credential, when it was filed. Submit runs the comparison and stays blocked until it can.
           </p>
         ) : null}
       </CardHeader>

@@ -98,8 +98,12 @@ export class IssueReportRejected extends Error {
 
 export interface SanitizeOptions {
   // Decrypted stored credential values, compared in this process only. Absent when the store
-  // is locked or a value could not be read.
+  // is locked or a value could not be read; storedValuesUnavailable then says which.
   storedValues?: string[];
+  storedValuesUnavailable?: "locked" | "unreadable";
+  // Re-checking a saved record: placeholders in it were written by s-gw at filing time.
+  // Never set for new input, where a typed "<path>" is just text.
+  trustPlaceholders?: boolean;
   homeDir?: string;
   username?: string;
 }
@@ -116,26 +120,8 @@ export async function sanitizeIssueReport(input: IssueReportInput, options: Sani
     problems.push({ field: "kind", code: "invalid_kind", message: "kind must be fix or feature." });
   }
 
-  const raw: Partial<Record<TextField, string>> = {};
-  for (const field of TEXT_FIELDS) {
-    const value = (input as unknown as Record<string, unknown>)?.[field];
-    if (value === undefined || value === null) continue;
-    if (typeof value !== "string") {
-      problems.push({ field, code: "invalid_type", message: `${field} must be text.` });
-      continue;
-    }
-    // caps first, on the raw and the normalized text, so nothing expensive runs on oversized input
-    if (value.length > FIELD_LIMITS[field]) {
-      problems.push(tooLong(field, FIELD_LIMITS[field]));
-      continue;
-    }
-    const text = normalizeText(value);
-    if (text.length > FIELD_LIMITS[field]) {
-      problems.push(tooLong(field, FIELD_LIMITS[field]));
-      continue;
-    }
-    if (text) raw[field] = text;
-  }
+  const { raw, problems: shapeProblems } = normalizedFields(input);
+  problems.push(...shapeProblems);
   if (problems.some((item) => item.code === "too_long")) throw new IssueReportRejected(problems);
 
   for (const field of REQUIRED_FIELDS) {
@@ -145,18 +131,22 @@ export async function sanitizeIssueReport(input: IssueReportInput, options: Sani
     problems.push({ field: "title", code: "multiline_title", message: "title must be one line." });
   }
 
-  // Handle IDs are fine to mention and become a placeholder, so they must not trip the scanner.
+  // Stored credential values go first, before s-gw writes any placeholder of its own, so a
+  // placeholder the agent typed cannot shelter a value.
   const replaced = new Set<string>();
-  for (const field of TEXT_FIELDS) {
-    if (raw[field]) raw[field] = replaceHandles(raw[field]!, replaced);
+  if (options.storedValues) {
+    const matcher = storedMatcher(options.storedValues);
+    const trust = Boolean(options.trustPlaceholders);
+    // a value split across fields cannot be masked in place, so it is refused
+    if (crossesFields(raw, matcher, trust)) problems.push(storedProblem("all"));
+    for (const field of TEXT_FIELDS) {
+      if (raw[field]) raw[field] = maskStoredSecrets(raw[field]!, matcher, replaced, trust);
+    }
   }
 
-  // Stored credential values are masked wherever they appear, before any other check sees them.
-  const storedValues = options.storedValues ? matchableValues(options.storedValues) : undefined;
-  if (storedValues) {
-    for (const field of TEXT_FIELDS) {
-      if (raw[field]) raw[field] = maskStoredSecrets(raw[field]!, storedValues, replaced);
-    }
+  // Handle IDs are fine to mention and become a placeholder, so they must not trip the scanner.
+  for (const field of TEXT_FIELDS) {
+    if (raw[field]) raw[field] = replaceHandles(raw[field]!, replaced);
   }
 
   for (const field of TEXT_FIELDS) {
@@ -168,10 +158,6 @@ export async function sanitizeIssueReport(input: IssueReportInput, options: Sani
   const together = TEXT_FIELDS.map((field) => raw[field] || "").join("");
   for (const problem of await valueProblems("all", together, options, { caseChecks: false })) {
     if (!problems.some((item) => item.code === problem.code)) problems.push(problem);
-  }
-  // anything still matching here is split across fields, so it cannot be masked in place
-  if (storedValues && storedSecretSpans(together, storedValues).length) {
-    problems.push(storedProblem("all"));
   }
 
   if (problems.length) throw new IssueReportRejected(problems);
@@ -199,6 +185,38 @@ export async function sanitizeIssueReport(input: IssueReportInput, options: Sani
   };
   if (out.tried) report.tried = out.tried;
   return { report, replaced: [...replaced].sort() };
+}
+
+// Caps run on the raw and the normalized text before anything else, including reading stored
+// credentials, so oversized input costs nothing.
+function normalizedFields(input: IssueReportInput): { raw: Partial<Record<TextField, string>>; problems: GuardProblem[] } {
+  const raw: Partial<Record<TextField, string>> = {};
+  const problems: GuardProblem[] = [];
+  for (const field of TEXT_FIELDS) {
+    const value = (input as unknown as Record<string, unknown>)?.[field];
+    if (value === undefined || value === null) continue;
+    if (typeof value !== "string") {
+      problems.push({ field, code: "invalid_type", message: `${field} must be text.` });
+      continue;
+    }
+    if (value.length > FIELD_LIMITS[field]) {
+      problems.push(tooLong(field, FIELD_LIMITS[field]));
+      continue;
+    }
+    const text = normalizeText(value);
+    if (text.length > FIELD_LIMITS[field]) {
+      problems.push(tooLong(field, FIELD_LIMITS[field]));
+      continue;
+    }
+    if (text) raw[field] = text;
+  }
+  return { raw, problems };
+}
+
+// For callers that must refuse oversized input before acquiring stored values.
+export function assertIssueInputWithinCaps(input: IssueReportInput): void {
+  const tooLongProblems = normalizedFields(input).problems.filter((item) => item.code === "too_long");
+  if (tooLongProblems.length) throw new IssueReportRejected(tooLongProblems);
 }
 
 // Rule 1: compatibility forms and invisible characters are folded away before any check,
@@ -285,49 +303,146 @@ function storedProblem(field: string): GuardProblem {
   return { field, code: "stored_secret", message: `${fieldLabel(field)} contains a value that matches a credential stored in s-gw. Remove it.` };
 }
 
-// Rule 7. Stored values are compared in this process, the same way command output is redacted:
-// NFKC forms of both sides, anywhere in the text (inside words and across spaces), for every
-// value of 3 characters or more and any length. Values of 1 or 2 characters are not matched;
-// they would mask ordinary text everywhere. Placeholders s-gw wrote are never matched into.
+// Rule 7. Stored values are compared in this process, the same way command output is redacted.
+// Both sides go through the same normalization as report text, then are compared decomposed
+// (NFKD), so trimming or a combining mark at either edge cannot leave part of a value readable.
+// Every value of 3 characters or more matches at any position, inside words and across spaces,
+// at any length. Values of 1 or 2 characters are not matched; they would mask ordinary text.
+// One Aho-Corasick pass finds them all, so the work grows with report size plus the total
+// length of the stored values, never with how often they overlap. Reports are capped first.
 const STORED_MIN_LENGTH = 3;
 const PLACEHOLDER = /<(?:credential|path|host|url|email|user|ip|handle|package)>/g;
 
-function matchableValues(values: string[]): string[] {
-  const seen = new Set<string>();
-  for (const value of values) {
-    if (typeof value !== "string") continue;
-    const norm = value.normalize("NFKC").replace(INVISIBLE, "");
-    if (norm.length >= STORED_MIN_LENGTH) seen.add(norm);
-  }
-  return [...seen].sort((a, b) => b.length - a.length);
+interface StoredMatcher {
+  next: Array<Map<number, number>>;
+  fail: number[];
+  // length of the longest stored value that ends at this node, 0 when none
+  longest: number[];
 }
 
-function storedSecretSpans(text: string, values: string[]): Array<[number, number]> {
-  const blocked: Array<[number, number]> = [];
-  for (const match of text.matchAll(PLACEHOLDER)) blocked.push([match.index ?? 0, (match.index ?? 0) + match[0].length]);
-  const overlapsPlaceholder = (start: number, end: number) => blocked.some(([from, to]) => start < to && end > from);
+const matcherCache = new WeakMap<string[], StoredMatcher>();
 
-  const found: Array<[number, number]> = [];
+function storedMatcher(values: string[]): StoredMatcher {
+  const cached = matcherCache.get(values);
+  if (cached) return cached;
+  const next: Array<Map<number, number>> = [new Map()];
+  const depth: number[] = [0];
+  const terminal: boolean[] = [false];
   for (const value of values) {
-    let at = text.indexOf(value);
-    while (at !== -1) {
-      if (!overlapsPlaceholder(at, at + value.length)) found.push([at, at + value.length]);
-      at = text.indexOf(value, at + 1);
+    if (typeof value !== "string") continue;
+    const norm = normalizeText(value);
+    if ([...norm].length < STORED_MIN_LENGTH) continue;
+    const units = norm.normalize("NFKD");
+    let node = 0;
+    for (let i = 0; i < units.length; i += 1) {
+      const code = units.charCodeAt(i);
+      let child = next[node].get(code);
+      if (child === undefined) {
+        child = next.length;
+        next.push(new Map());
+        depth.push(depth[node] + 1);
+        terminal.push(false);
+        next[node].set(code, child);
+      }
+      node = child;
+    }
+    terminal[node] = true;
+  }
+
+  const fail = new Array<number>(next.length).fill(0);
+  const longest = new Array<number>(next.length).fill(0);
+  const queue: number[] = [];
+  for (const child of next[0].values()) queue.push(child);
+  for (let head = 0; head < queue.length; head += 1) {
+    const node = queue[head];
+    longest[node] = terminal[node] ? depth[node] : longest[fail[node]];
+    for (const [code, child] of next[node]) {
+      let probe = fail[node];
+      while (probe && !next[probe].has(code)) probe = fail[probe];
+      const target = next[probe].get(code);
+      fail[child] = target !== undefined && target !== child ? target : 0;
+      queue.push(child);
     }
   }
-  // overlapping matches of different values become one masked run
-  found.sort((a, b) => a[0] - b[0] || b[1] - a[1]);
-  const spans: Array<[number, number]> = [];
-  for (const span of found) {
-    const last = spans[spans.length - 1];
-    if (last && span[0] < last[1]) last[1] = Math.max(last[1], span[1]);
-    else spans.push([span[0], span[1]]);
+  const matcher = { next, fail, longest };
+  matcherCache.set(values, matcher);
+  return matcher;
+}
+
+function storedSecretSpans(text: string, matcher: StoredMatcher, trustPlaceholders: boolean): Array<[number, number]> {
+  if (matcher.next.length === 1) return [];
+  // decomposed units, each remembering the original character it came from
+  const from: number[] = [];
+  const to: number[] = [];
+  let units = "";
+  let at = 0;
+  for (const char of text) {
+    const parts = char.normalize("NFKD");
+    for (let k = 0; k < parts.length; k += 1) {
+      from.push(at);
+      to.push(at + char.length);
+    }
+    units += parts;
+    at += char.length;
   }
+
+  const tokenEnd = new Int32Array(text.length + 1);
+  if (trustPlaceholders) {
+    for (const match of text.matchAll(PLACEHOLDER)) {
+      const start = match.index ?? 0;
+      for (let i = start; i < start + match[0].length; i += 1) tokenEnd[i] = start + match[0].length;
+    }
+  }
+
+  // furthest match end for each start; every shorter match ending at the same place lies inside
+  const reach = new Int32Array(text.length + 1);
+  let node = 0;
+  for (let j = 0; j < units.length; j += 1) {
+    const code = units.charCodeAt(j);
+    while (node && !matcher.next[node].has(code)) node = matcher.fail[node];
+    node = matcher.next[node].get(code) ?? 0;
+    const length = matcher.longest[node];
+    if (!length) continue;
+    const start = from[j - length + 1];
+    const end = to[j];
+    if (tokenEnd[start] > 0 && end <= tokenEnd[start]) continue;
+    if (end > reach[start]) reach[start] = end;
+  }
+
+  const spans: Array<[number, number]> = [];
+  let open = -1;
+  let close = -1;
+  for (let i = 0; i < text.length; i += 1) {
+    if (!reach[i]) continue;
+    if (i < close) {
+      if (reach[i] > close) close = reach[i];
+      continue;
+    }
+    if (open !== -1) spans.push([open, close]);
+    open = i;
+    close = reach[i];
+  }
+  if (open !== -1) spans.push([open, close]);
   return spans;
 }
 
-function maskStoredSecrets(text: string, values: string[], replaced: Set<string>): string {
-  const spans = storedSecretSpans(text, values);
+function crossesFields(raw: Partial<Record<TextField, string>>, matcher: StoredMatcher, trust: boolean): boolean {
+  const bounds: number[] = [];
+  let together = "";
+  for (const field of TEXT_FIELDS) {
+    together += raw[field] || "";
+    bounds.push(together.length);
+  }
+  for (const [start, end] of storedSecretSpans(together, matcher, trust)) {
+    for (const edge of bounds) {
+      if (start < edge && end > edge) return true;
+    }
+  }
+  return false;
+}
+
+function maskStoredSecrets(text: string, matcher: StoredMatcher, replaced: Set<string>, trust: boolean): string {
+  const spans = storedSecretSpans(text, matcher, trust);
   if (!spans.length) return text;
   replaced.add("stored credential");
   let out = text;
@@ -534,7 +649,9 @@ function escapeRegExp(value: string): string {
 // without the per-field length caps, plus a check that sanitizing again changes nothing.
 export async function outgoingTextProblems(text: string, options: SanitizeOptions = {}): Promise<GuardProblem[]> {
   const problems = await fieldProblems("text", text, options, {});
-  if (options.storedValues && storedSecretSpans(text, matchableValues(options.storedValues)).length) problems.push(storedProblem("text"));
+  if (options.storedValues && storedSecretSpans(text, storedMatcher(options.storedValues), Boolean(options.trustPlaceholders)).length) {
+    problems.push(storedProblem("text"));
+  }
   const again = replacePrivateDetails(replaceHandles(text, new Set()), new Set(), options);
   if (again !== text) {
     problems.push({ field: "text", code: "not_clean", message: "The text still contains details that would be replaced with placeholders." });

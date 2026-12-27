@@ -2,7 +2,7 @@ import { readFile } from "node:fs/promises";
 import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   ISSUE_REPORT_GUIDANCE,
   IssueReportRejected,
@@ -94,6 +94,44 @@ describe("s-gw issue sanitizer", () => {
     expect(result.report.actual).toBe(clean().actual);
   });
 
+  it("masks exactly what a naive search over every stored value finds", async () => {
+    let seed = 7;
+    const rand = (n: number) => {
+      seed = (seed * 1103515245 + 12345) % 2147483648;
+      return seed % n;
+    };
+    const word = (min: number, max: number, alphabet: string) => {
+      let out = "";
+      const length = min + rand(max - min + 1);
+      for (let i = 0; i < length; i += 1) out += alphabet[rand(alphabet.length)];
+      return out;
+    };
+    for (let round = 0; round < 150; round += 1) {
+      const text = `Saw ${Array.from({ length: 12 }, () => word(3, 9, "ab")).join(" ")} today.`;
+      const values = Array.from({ length: 1 + rand(6) }, () => word(3, 8, "ab "));
+      const reach = new Array<number>(text.length + 1).fill(0);
+      for (const value of values) {
+        const norm = value.trim();
+        if (norm.length < 3) continue;
+        for (let at = text.indexOf(norm); at !== -1; at = text.indexOf(norm, at + 1)) reach[at] = Math.max(reach[at], at + norm.length);
+      }
+      let expected = "";
+      let close = 0;
+      for (let i = 0; i < text.length; i += 1) {
+        if (reach[i] > i && i >= close) {
+          let end = reach[i];
+          for (let j = i; j < end; j += 1) end = Math.max(end, reach[j]);
+          expected += "<credential>";
+          close = end;
+        } else if (i >= close) {
+          expected += text[i];
+        }
+      }
+      const result = await sanitizeIssueReport(clean({ tried: text }), { storedValues: values });
+      expect(result.report.tried, JSON.stringify({ text, values })).toBe(expected);
+    }
+  });
+
   it("matches a fullwidth stored value against plain text", async () => {
     const result = await sanitizeIssueReport(clean({ tried: "Typed passwordx again." }), { storedValues: ["\uff50\uff41\uff53\uff53\uff57\uff4f\uff52\uff44\uff58"] });
     expect(result.report.tried).toBe("Typed <credential> again.");
@@ -113,6 +151,15 @@ describe("s-gw issue sanitizer", () => {
       title: full(120), whatHappened: full(2000), stepsToReproduce: full(2000), expected: full(1000), actual: full(1000), tried: full(1000)
     }), { storedValues: stored });
     expect(performance.now() - started).toBeLessThan(1500);
+
+    // overlapping values on repetitive text used to cost seconds; one pass keeps it linear
+    const runs = Array.from({ length: 2000 }, (_, i) => "a".repeat(i + 3));
+    const same = (cap: number) => "a".repeat(cap);
+    const adversarial = performance.now();
+    await rejection(clean({
+      title: same(120), whatHappened: same(2000), stepsToReproduce: same(2000), expected: same(1000), actual: same(1000), tried: same(1000)
+    }), { storedValues: runs }).catch(() => undefined);
+    expect(performance.now() - adversarial).toBeLessThan(1500);
   });
 
   it("rejects fenced code blocks and multi-line code", async () => {
@@ -297,6 +344,72 @@ describe("s-gw issues in the store", () => {
     expect(filed.report.tried).toBe("Exported the <credential> value, typed <credential>, used build-<credential>-final and pin <credential>.");
     expect(filed.replaced).toContain("stored credential");
     expect(filed.report.credentialCheck).toBeUndefined();
+  });
+
+  it("masks a whole stored value whatever whitespace or accents sit at its edges", async () => {
+    const store = new SecretStore(home);
+    const policy = { injectEnv: "SYNTH_VALUE", allowedCommands: [process.execPath] };
+    // the field is trimmed and loses trailing spaces; the stored values keep theirs
+    await store.addSecret({ name: "trailing", type: "password", value: "tr41lsecret   ", policy });
+    await store.addSecret({ name: "leading", type: "password", value: "\t  ld9zkqv", policy });
+    await store.addSecret({ name: "lines", type: "password", value: "ab7c  \r\n\r\n\r\nzq8d", policy });
+    // a combining mark composes with the character before it once the report is normalized
+    await store.addSecret({ name: "combining", type: "password", value: "\u0301kq5vw", policy });
+    await store.addSecret({ name: "composed", type: "password", value: "rz6pe", policy });
+    const filed = await store.fileIssueReport(clean({
+      whatHappened: "It printed tr41lsecret",
+      stepsToReproduce: "1. Paste ld9zkqv.\n2. Paste ab7c\n\nzq8d below.",
+      expected: "Then xe\u0301kq5vw shows.",
+      actual: "Then rz6pe\u0301 shows."
+    }), { agentName: "Codex" });
+    const text = JSON.stringify(filed.report);
+    for (const piece of ["tr41l", "ld9zk", "ab7c", "zq8d", "kq5vw", "rz6p"]) expect(text).not.toContain(piece);
+    expect(filed.report.whatHappened).toBe("It printed <credential>");
+    expect(filed.report.stepsToReproduce).toBe("1. Paste <credential>.\n2. Paste <credential> below.");
+    expect(filed.report.expected).toBe("Then x<credential> shows.");
+    expect(filed.report.actual).toBe("Then <credential> shows.");
+  });
+
+  it("gives a placeholder the agent typed no shelter, and trusts only the ones s-gw wrote", async () => {
+    const store = new SecretStore(home);
+    const policy = { injectEnv: "SYNTH_VALUE", allowedCommands: [process.execPath] };
+    await store.addSecret({ name: "tail", type: "password", value: "path>zq7w", policy });
+    await store.addSecret({ name: "inside", type: "password", value: "entia", policy });
+    await store.addSecret({ name: "plain", type: "password", value: "qzx7kpw", policy });
+    const filed = await store.fileIssueReport(clean({
+      whatHappened: "See <path>zq7w and the typed <credential> marker.",
+      tried: "Typed qzx7kpw once."
+    }), { agentName: "Codex" });
+    expect(filed.report.whatHappened).toBe("See <<credential> and the typed <cred<credential>l> marker.");
+    expect(filed.report.tried).toBe("Typed <credential> once.");
+    // the saved record holds s-gw's own <credential>, which contains "entia"; submit must not trip on it
+    const submission = await store.prepareIssueSubmission(filed.report.id);
+    expect(submission.body).toContain("Typed <credential> once.");
+    expect(submission.body).not.toContain("zq7w");
+  });
+
+  it("refuses oversized input before reading any stored value", async () => {
+    const store = new SecretStore(home);
+    const acquire = vi.spyOn(store as unknown as { issueGuardSecretValues: () => Promise<unknown> }, "issueGuardSecretValues");
+    await expect(store.fileIssueReport(clean({ whatHappened: "x".repeat(20_000) }), { agentName: "Codex" }))
+      .rejects.toThrow(/whatHappened is longer than 2000/);
+    // normalization can grow text (NFKC), so the normalized form is capped too
+    await expect(store.fileIssueReport(clean({ title: "\ufdfa".repeat(100) }), { agentName: "Codex" }))
+      .rejects.toThrow(/title is longer than 120/);
+    expect(acquire).not.toHaveBeenCalled();
+  });
+
+  it("files while locked or unreadable as not yet checked, and refuses submit with the reason", async () => {
+    const store = new SecretStore(home);
+    const acquire = vi.spyOn(store as unknown as { issueGuardSecretValues: () => Promise<unknown> }, "issueGuardSecretValues");
+    acquire.mockResolvedValue({ unavailable: "unreadable" });
+    const { report } = await store.fileIssueReport(clean(), { agentName: "Codex" });
+    expect(report.credentialCheck).toBe("pending");
+    await expect(store.prepareIssueSubmission(report.id)).rejects.toThrow(/could not read every stored credential/);
+    acquire.mockResolvedValue({ unavailable: "locked" });
+    await expect(store.prepareIssueSubmission(report.id)).rejects.toThrow(/Unlock s-gw first/);
+    acquire.mockRestore();
+    await expect(store.prepareIssueSubmission(report.id)).resolves.toBeTruthy();
   });
 
   it("refuses a stored value split across two fields", async () => {
