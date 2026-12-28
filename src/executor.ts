@@ -13,6 +13,7 @@ import {
 import { sanitizeKnownSecrets } from "./scanner.js";
 import { assertSshCredentialSupported, runOwnedSshSession } from "./ssh.js";
 import type { ExecutionSummary, RequestRecord, SecretRecord } from "./types.js";
+import { PublicError } from "./public-error.js";
 
 export interface ExecutionOptions {
   engine?: "auto" | "rust" | "typescript";
@@ -28,7 +29,7 @@ export async function executeApprovedRequest(
 ): Promise<ExecutionSummary> {
   if (options.operationsOnly) {
     const pending = await store.getRequest(requestId);
-    if (!["http_request", "ssh_session"].includes(pending.action.kind)) throw new Error("Sandbox execution supports owned SSH and HTTPS operations only.");
+    if (!["http_request", "ssh_session"].includes(pending.action.kind)) throw new PublicError("Sandbox execution supports owned SSH and HTTPS operations only.");
   }
   const request = await store.claimApprovedRequest(requestId);
   try {
@@ -49,7 +50,7 @@ export async function executeReusablePermit(
 ): Promise<ExecutionSummary> {
   const initialRequest = await store.validateReusableExecutionPermit(permit);
   if (initialRequest.action.kind !== "env_command") {
-    throw new Error("Reusable execution permits only support environment-command actions.");
+    throw new PublicError("Reusable execution permits only support environment-command actions.");
   }
 
   const prepared = await prepareEnvExecution(store, initialRequest);
@@ -86,7 +87,7 @@ export async function executeReusablePermit(
 
 function commandForExecution(request: RequestRecord): string {
   if (request.action.kind !== "env_command") {
-    throw new Error("Pinned command validation only supports environment-command actions.");
+    throw new PublicError("Pinned command validation only supports environment-command actions.");
   }
   return verifyPinnedCommand(request.action.command, request.action.resolvedCommand);
 }
@@ -280,17 +281,17 @@ function startRustEnvCommand(
     try {
       parsed = JSON.parse(stdout);
     } catch {
-      throw new Error("Rust execution core returned an invalid response.");
+      throw new PublicError("Rust execution core returned an invalid response.");
     }
     const summary = parseCoreSummary(parsed, request);
     const secretValues = [secretValue, ...extraSecrets.map((item) => item.value)];
     if (secretValues.some((value) => summary.stdout.includes(value) || summary.stderr.includes(value))) {
-      throw new Error("Rust execution core returned unsanitized output.");
+      throw new PublicError("Rust execution core returned unsanitized output.");
     }
 
     const expectedProof = proofFor(request, summary.stdout, summary.stderr);
     if (summary.proof !== expectedProof) {
-      throw new Error("Rust execution core returned an invalid execution proof.");
+      throw new PublicError("Rust execution core returned an invalid execution proof.");
     }
     return summary;
   });
@@ -300,7 +301,7 @@ function startRustEnvCommand(
 
 function parseCoreSummary(value: unknown, request: RequestRecord): ExecutionSummary {
   if (!value || typeof value !== "object") {
-    throw new Error("Rust execution core returned an invalid summary.");
+    throw new PublicError("Rust execution core returned an invalid summary.");
   }
   const summary = value as Record<string, unknown>;
   const validExit = summary.exitCode === null || Number.isInteger(summary.exitCode);
@@ -318,7 +319,7 @@ function parseCoreSummary(value: unknown, request: RequestRecord): ExecutionSumm
     || typeof summary.timedOut !== "boolean"
     || typeof summary.sanitized !== "boolean"
   ) {
-    throw new Error("Rust execution core returned an invalid summary.");
+    throw new PublicError("Rust execution core returned an invalid summary.");
   }
 
   return summary as unknown as ExecutionSummary;
@@ -329,7 +330,7 @@ function executionEngine(override?: ExecutionOptions["engine"]): "auto" | "rust"
   if (configured === "auto" || configured === "rust" || configured === "typescript") {
     return configured;
   }
-  throw new Error(`Unsupported SGW_EXECUTION_ENGINE value: ${configured}`);
+  throw new PublicError(`Unsupported SGW_EXECUTION_ENGINE value: ${configured}`);
 }
 
 function rustCoreBinary(): string {
