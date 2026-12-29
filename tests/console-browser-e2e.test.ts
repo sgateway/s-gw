@@ -155,7 +155,7 @@ describeBrowser("React local console (real headless Chrome)", () => {
     })()`);
     expect(await expanded()).toBe(false);
     expect(await client.eval<boolean>(`!document.querySelector(${JSON.stringify(summary)}).parentElement.open`)).toBe(true);
-    expect(await client.eval<boolean>(`document.querySelector(${JSON.stringify(summary)}).nextElementSibling.getBoundingClientRect().height === 0`)).toBe(true);
+    expect(await client.eval<boolean>(`!document.querySelector(${JSON.stringify(summary)}).nextElementSibling.checkVisibility()`)).toBe(true);
     expect(await client.eval<boolean>(`document.querySelector('[data-usage-disconnected]').getBoundingClientRect().height > 0`)).toBe(true);
     await client.eval(`document.querySelector('[data-usage-summary] button').focus()`);
     await pressCredentialKey(client, "Tab", 9);
@@ -196,7 +196,7 @@ describeBrowser("React local console (real headless Chrome)", () => {
       await waitFor(async () => await expanded() === false, "explanation collapsed");
       expect(await client.eval<boolean>(`!document.querySelector(${JSON.stringify(summary)}).parentElement.open`)).toBe(true);
       expect(await client.eval<boolean>(`document.activeElement === document.querySelector(${JSON.stringify(summary)}) && document.activeElement.matches(':focus-visible')`)).toBe(true);
-      expect(await client.eval<boolean>(`document.querySelector(${JSON.stringify(summary)}).nextElementSibling.getBoundingClientRect().height === 0 && document.querySelector('[data-usage-disconnected]').getBoundingClientRect().height > 0`)).toBe(true);
+      expect(await client.eval<boolean>(`!document.querySelector(${JSON.stringify(summary)}).nextElementSibling.checkVisibility() && document.querySelector('[data-usage-disconnected]').getBoundingClientRect().height > 0`)).toBe(true);
       expect(await visible('[data-usage-disconnected]')).toBe(true);
     }
     await pressCredentialKey(client, "Tab", 9);
