@@ -58,6 +58,33 @@ afterEach(async () => {
 });
 
 describeBrowser("React local console (real headless Chrome)", () => {
+  it("opens and closes the usage explanation with the keyboard and exposes its state", async () => {
+    const client = await launchAddCredentialChrome();
+    const fixture = await mockAddCredentialConsole(client, false, 640, "/credential-usage");
+    const summary = '[data-credential-usage] details > summary';
+    await waitFor(() => client.eval<boolean>(`Boolean(document.querySelector(${JSON.stringify(summary)}))`), "usage explanation");
+    const root = await client.send("DOM.getDocument") as { root: { nodeId: number } };
+    const found = await client.send("DOM.querySelector", { nodeId: root.root.nodeId, selector: summary }) as { nodeId: number };
+    const expanded = async () => {
+      const tree = await client.send("Accessibility.getPartialAXTree", { nodeId: found.nodeId, fetchRelatives: false }) as {
+        nodes: Array<{ name?: { value?: string }; properties?: Array<{ name: string; value?: { value?: boolean } }> }>;
+      };
+      const node = tree.nodes.find((item) => item.name?.value === "How these numbers work");
+      return node?.properties?.find((property) => property.name === "expanded")?.value?.value;
+    };
+    expect(await expanded()).toBe(false);
+    expect(await client.eval<boolean>(`document.querySelector(${JSON.stringify(summary)}).nextElementSibling.getBoundingClientRect().height === 0`)).toBe(true);
+    await client.eval(`document.querySelector('[data-usage-summary] button').focus()`);
+    await pressCredentialKey(client, "Tab", 9);
+    expect(await client.eval<boolean>(`document.activeElement === document.querySelector(${JSON.stringify(summary)})`)).toBe(true);
+    await pressCredentialKey(client, "Enter", 13);
+    await waitFor(async () => await expanded() === true, "explanation expanded by Enter");
+    expect(await client.eval<boolean>(`document.querySelector(${JSON.stringify(summary)}).nextElementSibling.getBoundingClientRect().height > 0`)).toBe(true);
+    await pressCredentialKey(client, " ", 32);
+    await waitFor(async () => await expanded() === false, "explanation collapsed by Space");
+    expect(fixture.unexpected).toEqual([]);
+  });
+
   const addCredentialCases = [false, true].flatMap((nativeShell) =>
     [200, 640].flatMap((height) => [false, true].flatMap((multiline) =>
       [false, true].map((nameFocused) => ({ nativeShell, height, multiline, nameFocused }))))
@@ -4225,7 +4252,7 @@ async function openSingleValueForm(client: Cdp, nameSelector: string): Promise<v
 }
 
 async function pressCredentialKey(client: Cdp, key: string, windowsVirtualKeyCode: number): Promise<void> {
-  const event = { key, code: key, windowsVirtualKeyCode };
+  const event = { key, code: key === " " ? "Space" : key, windowsVirtualKeyCode };
   await client.send("Input.dispatchKeyEvent", key === "Enter"
     ? { ...event, type: "keyDown", text: "\r", unmodifiedText: "\r" }
     : { ...event, type: "rawKeyDown" });
@@ -4281,7 +4308,7 @@ function credentialFixtureControls(client: Cdp, nativeShell: boolean) {
   };
 }
 
-async function mockAddCredentialConsole(client: Cdp, nativeShell: boolean, height: number) {
+async function mockAddCredentialConsole(client: Cdp, nativeShell: boolean, height: number, route = "/credentials") {
   const origin = "http://credential-dialog.test";
   const build = path.join(repoRoot, "dist/console-ui");
   const assetTypes: Record<string, string> = {
@@ -4332,7 +4359,7 @@ async function mockAddCredentialConsole(client: Cdp, nativeShell: boolean, heigh
           await fulfill(requestId, 204, "image/x-icon", Buffer.alloc(0));
           return;
         }
-        if (url.pathname === "/credentials") {
+        if (url.pathname === route) {
           await fulfill(requestId, 200, "text/html", readFileSync(path.join(build, "index.html")));
           return;
         }
@@ -4346,7 +4373,7 @@ async function mockAddCredentialConsole(client: Cdp, nativeShell: boolean, heigh
       await client.send("Fetch.failRequest", { requestId, errorReason: "BlockedByClient" });
     })().catch((error: unknown) => unexpected.push(String(error)));
   });
-  await client.send("Page.navigate", { url: `${origin}/credentials${nativeShell ? "?native-shell=1" : ""}` });
+  await client.send("Page.navigate", { url: `${origin}${route}${nativeShell ? "?native-shell=1" : ""}` });
   return { posts, unexpected, reply, get refreshes() { return refreshes; } };
 }
 

@@ -68,7 +68,7 @@ export function CredentialUsageView({
   }, [allRows, scope, search, matches, reused]);
 
   const historyNote = report?.historyStartsAt
-    ? `Earliest retained record: ${dayLabel(report.historyStartsAt)}. Counts are observed completed executions, not lifetime use. History can be incomplete, and some executions may not have a completion record.`
+    ? `Records start on ${dayLabel(report.historyStartsAt)} and can be incomplete, so check what depends on a credential before you delete it.`
     : report
       ? stale
         ? "The last loaded data had no request or audit history, so it could not establish which credentials were used."
@@ -82,7 +82,7 @@ export function CredentialUsageView({
       <div className="sgw-page-heading">
         <h1 className="text-2xl font-semibold tracking-normal">Credential Usage</h1>
         <p className="mt-1 text-sm text-muted-foreground">
-          Review recorded credential activity, expiry dates and possible matches. Open a credential for details. Recommendations are advisory.
+          See which credentials may need attention: no recorded use, an old last use, an expired date or a possible duplicate.
         </p>
       </div>
 
@@ -98,7 +98,16 @@ export function CredentialUsageView({
         <Button size="sm" variant="outline" onClick={() => setScope("no-history")}>{counts["no-history"].toLocaleString()} with unknown history</Button>
       </div>
 
-      <p className="text-sm text-muted-foreground">Review candidates include credentials with no retained use record as well as those with an older recorded use. No recorded use does not prove a credential was never used. A retained last-use date does not prove continuous inactivity. Check dependencies before deleting a credential. Archive is not available. Expiry is a user-entered date, not a provider verification. Matching names and metadata indicate possible duplicates only; retained audit handle matches are separate and may be incomplete.</p>
+      <details className="text-sm text-muted-foreground">
+        <summary className="cursor-pointer font-medium">How these numbers work</summary>
+        <ul className="mt-2 list-disc space-y-1 pl-5">
+          <li>Counts cover completed uses that s-gw recorded, not every use there has ever been.</li>
+          <li>"No recorded use" doesn't prove that a credential was never used, and an old last use doesn't prove it has been idle since.</li>
+          <li>Expiry is a date someone entered. s-gw doesn't check it with the provider.</li>
+          <li>Possible duplicates match on name and details. s-gw doesn't compare the secret values.</li>
+          <li>Handle reuse comes from kept audit records, which can be incomplete.</li>
+        </ul>
+      </details>
 
       <div className="sgw-event-log-card">
         <div className="sgw-event-log-toolbar flex-wrap gap-2">
