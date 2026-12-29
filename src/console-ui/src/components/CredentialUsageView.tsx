@@ -68,7 +68,7 @@ export function CredentialUsageView({
   }, [allRows, scope, search, matches, reused]);
 
   const historyNote = report?.historyStartsAt
-    ? `Records start on ${dayLabel(report.historyStartsAt)} and can be incomplete, so check what depends on a credential before you delete it.`
+    ? `Earliest retained record: ${dayLabel(report.historyStartsAt)}. Records can be incomplete, so check what depends on a credential before you delete it.`
     : report
       ? stale
         ? "The last loaded data had no request or audit history, so it could not establish which credentials were used."
@@ -88,6 +88,7 @@ export function CredentialUsageView({
 
       {stale ? <p role="status" className="rounded-md border border-amber-500/50 bg-amber-500/10 p-3 text-sm" data-usage-disconnected>Unable to refresh. Counts, rows and review suggestions use the last successfully loaded data. Reconnect and refresh before acting.</p> : null}
       <p className="text-sm text-muted-foreground" data-usage-history-note>{historyNote}</p>
+      {!report?.historyStartsAt ? <p className="text-sm text-muted-foreground">Check what depends on a credential before you delete it.</p> : null}
 
       <div className="flex flex-wrap gap-2" data-usage-summary>
         {stale ? <span className="self-center text-sm font-medium">Last known counts:</span> : null}
@@ -101,7 +102,7 @@ export function CredentialUsageView({
       <details className="text-sm text-muted-foreground">
         <summary className="cursor-pointer font-medium">How these numbers work</summary>
         <ul className="mt-2 list-disc space-y-1 pl-5">
-          <li>Counts cover completed uses that s-gw recorded, not every use there has ever been.</li>
+          <li>Recorded use counts cover completed uses that s-gw recorded, not every use there has ever been.</li>
           <li>"No recorded use" doesn't prove that a credential was never used, and an old last use doesn't prove it has been idle since.</li>
           <li>Expiry is a date someone entered. s-gw doesn't check it with the provider.</li>
           <li>Possible duplicates match on name and details. s-gw doesn't compare the secret values.</li>

@@ -22,9 +22,9 @@ describe("Credential Usage connection state", () => {
   it("shows the introduction and keeps the explanation initially closed", () => {
     const html = render(false);
     expect(html).toContain("See which credentials may need attention: no recorded use, an old last use, an expired date or a possible duplicate.");
-    expect(html).toContain("Records start on 2025-01-01 and can be incomplete, so check what depends on a credential before you delete it.");
+    expect(html).toContain("Earliest retained record: 2025-01-01. Records can be incomplete, so check what depends on a credential before you delete it.");
     expect(html).toMatch(/<details class="[^"]*">\s*<summary[^>]*>How these numbers work<\/summary>/);
-    expect(html).toContain("Counts cover completed uses that s-gw recorded, not every use there has ever been.");
+    expect(html).toContain("Recorded use counts cover completed uses that s-gw recorded, not every use there has ever been.");
     expect(html).toContain("&quot;No recorded use&quot; doesn&#x27;t prove that a credential was never used, and an old last use doesn&#x27;t prove it has been idle since.");
     expect(html).toContain("Expiry is a date someone entered. s-gw doesn&#x27;t check it with the provider.");
     expect(html).toContain("Possible duplicates match on name and details. s-gw doesn&#x27;t compare the secret values.");
@@ -70,10 +70,13 @@ describe("Credential Usage connection state", () => {
     const disconnected = render(true, noHistory);
     const recovered = render(false, noHistory);
     expect(disconnected).toContain("The last loaded data had no request or audit history");
-    expect(disconnected).not.toContain("Records start on");
+    expect(disconnected).not.toContain("Earliest retained record:");
+    expect(disconnected).toContain("Check what depends on a credential before you delete it.");
+    expect(disconnected.indexOf("Check what depends on a credential before you delete it.")).toBeLessThan(disconnected.indexOf("<details"));
     expect(disconnected).not.toContain("s-gw has no request or audit history yet");
     expect(recovered).toContain("s-gw has no request or audit history yet");
-    expect(recovered).not.toContain("Records start on");
+    expect(recovered).not.toContain("Earliest retained record:");
+    expect(recovered).toContain("Check what depends on a credential before you delete it.");
     expect(recovered).not.toContain("The last loaded data had no request or audit history");
   });
 
@@ -85,7 +88,8 @@ describe("Credential Usage connection state", () => {
     expect(disconnected).toContain("Usage unavailable");
     expect(disconnected).toContain("Unable to refresh.");
     expect(disconnected).toContain("The last loaded data did not include usage data.");
-    expect(disconnected).not.toContain("Records start on");
+    expect(disconnected).not.toContain("Earliest retained record:");
+    expect(disconnected).toContain("Check what depends on a credential before you delete it.");
     expect(recovered).not.toContain("data-usage-disconnected");
     expect(recovered).toContain("Usage unavailable");
   });
