@@ -66,10 +66,18 @@ describeBrowser("React local console (real headless Chrome)", () => {
     const synthetic = { ...sampleState, handles: [], audit: [], credentialUsage: {
       generatedAt: "2026-01-01T00:00:00Z", historyStartsAt: "2025-01-01T00:00:00Z", recordedUses: 0, credentials: []
     } };
-    const fixture = await mockAddCredentialConsole(client, false, 640, "/credential-usage", synthetic);
+    const fixture = await mockAddCredentialConsole(client, false, 640, "/credential-usage", synthetic, true);
     const summary = '[data-credential-usage] details > summary';
     await waitFor(() => client.eval<boolean>(`Boolean(document.querySelector(${JSON.stringify(summary)}))`), "usage guidance");
-    await waitFor(() => fixture.refreshes > 0, "synthetic state");
+    await waitFor(() => client.eval<boolean>(`(() => {
+      const count = document.querySelector('[data-usage-count="total"]');
+      const note = document.querySelector('[data-usage-history-note]');
+      return count?.textContent?.trim() === '0 credentials'
+        && note?.textContent?.trim() === 'Earliest retained record: 2025-01-01. Records can be incomplete, so check what depends on a credential before you delete it.'
+        && !document.querySelector('[data-usage-row]');
+    })()`), "rendered synthetic state");
+    expect(fixture.posts).toEqual([]);
+    expect(fixture.unexpected).toEqual([]);
     const saveShot = async (name: string, width: number, height: number) => {
       const shot = await client.send("Page.captureScreenshot", { format: "png", captureBeyondViewport: false }) as { data: string };
       const png = Buffer.from(shot.data, "base64");
@@ -94,6 +102,7 @@ describeBrowser("React local console (real headless Chrome)", () => {
         }
       }
     }
+    expect(fixture.posts).toEqual([]);
     expect(fixture.unexpected).toEqual([]);
   });
 
@@ -4402,7 +4411,7 @@ function credentialFixtureControls(client: Cdp, nativeShell: boolean) {
   };
 }
 
-async function mockAddCredentialConsole(client: Cdp, nativeShell: boolean, height: number, route = "/credentials", state = sampleState) {
+async function mockAddCredentialConsole(client: Cdp, nativeShell: boolean, height: number, route = "/credentials", state = sampleState, blockPosts = false) {
   const origin = "http://credential-dialog.test";
   const build = path.join(repoRoot, "dist/console-ui");
   const assetTypes: Record<string, string> = {
@@ -4444,6 +4453,10 @@ async function mockAddCredentialConsole(client: Cdp, nativeShell: boolean, heigh
     void (async () => {
       if (url.origin === origin && url.pathname === "/api/secrets" && request.method === "POST") {
         posts.push({ id: requestId, body: request.postData });
+        if (blockPosts) {
+          unexpected.push("POST /api/secrets");
+          await client.send("Fetch.failRequest", { requestId, errorReason: "BlockedByClient" });
+        }
         return;
       }
       if (url.origin === origin && request.method === "GET") {
