@@ -143,6 +143,7 @@ describe("credential usage view model", () => {
     ]);
     expect(app).toContain('{ id: "credential-usage", label: "Credential Usage"');
     expect(app).toContain('case "credential-usage":');
+    expect(app).toContain('<CredentialUsageView state={ctx.state} setCredential={setCredential} search={search} setSearch={setSearch} stale={Boolean(ctx.error)} />');
     expect(app).toContain("<CredentialsView state={ctx.state} setCredential={setCredential} search={search} setSearch={setSearch} />");
     // rows open the existing credential sheet, where edit and delete already live
     expect(view).toContain("onClick={() => setCredential(row.credential)}");

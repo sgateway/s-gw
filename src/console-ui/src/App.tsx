@@ -972,7 +972,7 @@ function ViewContent({
     case "credentials":
       return <CredentialsView state={ctx.state} setCredential={setCredential} search={search} setSearch={setSearch} />;
     case "credential-usage":
-      return <CredentialUsageView state={ctx.state} setCredential={setCredential} search={search} setSearch={setSearch} />;
+      return <CredentialUsageView state={ctx.state} setCredential={setCredential} search={search} setSearch={setSearch} stale={Boolean(ctx.error)} />;
     case "usage-flow":
       return <UsageFlowView state={ctx.state} />;
     case "policies":

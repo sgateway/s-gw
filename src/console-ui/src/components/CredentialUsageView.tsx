@@ -34,12 +34,14 @@ export function CredentialUsageView({
   state,
   setCredential,
   search,
-  setSearch
+  setSearch,
+  stale
 }: {
   state: ConsoleState;
   setCredential: (credential: HandleSummary) => void;
   search: string;
   setSearch: (value: string) => void;
+  stale: boolean;
 }) {
   const [daysInput, setDaysInput] = useState(String(DEFAULT_STALE_DAYS));
   const [scope, setScope] = useState<Scope>("stale");
@@ -80,9 +82,11 @@ export function CredentialUsageView({
         </p>
       </div>
 
+      {stale ? <p role="status" className="rounded-md border border-amber-500/50 bg-amber-500/10 p-3 text-sm" data-usage-disconnected>Unable to refresh. Counts, rows and review suggestions use the last successfully loaded data. Reconnect and refresh before acting.</p> : null}
       <p className="text-sm text-muted-foreground" data-usage-history-note>{historyNote}</p>
 
       <div className="flex flex-wrap gap-2" data-usage-summary>
+        {stale ? <span className="self-center text-sm font-medium">Last known counts:</span> : null}
         <Badge variant="outline" data-usage-count="total">{state.handles.length.toLocaleString()} credentials</Badge>
         {report ? <><Badge variant="outline" data-usage-count="no-use-recorded">{counts["no-use-recorded"].toLocaleString()} no use recorded</Badge>
         <Badge variant="outline" data-usage-count="stale">{counts.stale.toLocaleString()} last recorded use {staleDays}+ days ago</Badge>
@@ -130,7 +134,7 @@ export function CredentialUsageView({
             />
             days
           </label>
-          <div className="sgw-event-count">{rows.length.toLocaleString()} shown</div>
+          <div className="sgw-event-count">{rows.length.toLocaleString()} {stale ? "last known shown" : "shown"}</div>
         </div>
 
         <div className="sgw-event-table-wrap">
@@ -140,7 +144,7 @@ export function CredentialUsageView({
                 <TableHead className="w-[26%]">Credential</TableHead>
                 <TableHead className="w-[22%]">Status</TableHead>
                 <TableHead className="min-w-[110px] text-right">Recorded uses</TableHead>
-                <TableHead className="min-w-[240px]">Review</TableHead>
+                <TableHead className="min-w-[240px]">{stale ? "Last known review" : "Review"}</TableHead>
                 <TableHead>Agents</TableHead>
                 <TableHead>Commands</TableHead>
                 <TableHead className="min-w-[140px] text-right">Last recorded use</TableHead>
@@ -160,7 +164,7 @@ export function CredentialUsageView({
                     <span className="block truncate font-mono text-xs text-muted-foreground">{shortHandle(row.credential.handle)}</span>
                   </TableCell>
                   <TableCell>
-                    <Badge variant={statusVariant[row.status]} className="whitespace-normal text-left" data-usage-label>{row.label}</Badge>
+                    <Badge variant={statusVariant[row.status]} className="whitespace-normal text-left" data-usage-label>{stale ? `Last known: ${row.label}` : row.label}</Badge>
                   </TableCell>
                   <TableCell className="text-right tabular-nums">{row.usage ? row.usage.useCount.toLocaleString() : "-"}</TableCell>
                   <TableCell className="text-xs">
