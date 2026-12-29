@@ -59,6 +59,44 @@ afterEach(async () => {
 });
 
 describeBrowser("React local console (real headless Chrome)", () => {
+  it.skipIf(!process.env.SGW_USAGE_CAPTURE_DIR)("captures synthetic credential usage guidance", async () => {
+    const outputDir = process.env.SGW_USAGE_CAPTURE_DIR!;
+    mkdirSync(outputDir, { recursive: true });
+    const client = await launchAddCredentialChrome();
+    const synthetic = { ...sampleState, handles: [], audit: [], credentialUsage: {
+      generatedAt: "2026-01-01T00:00:00Z", historyStartsAt: "2025-01-01T00:00:00Z", recordedUses: 0, credentials: []
+    } };
+    const fixture = await mockAddCredentialConsole(client, false, 640, "/credential-usage", synthetic);
+    const summary = '[data-credential-usage] details > summary';
+    await waitFor(() => client.eval<boolean>(`Boolean(document.querySelector(${JSON.stringify(summary)}))`), "usage guidance");
+    await waitFor(() => fixture.refreshes > 0, "synthetic state");
+    const saveShot = async (name: string, width: number, height: number) => {
+      const shot = await client.send("Page.captureScreenshot", { format: "png", captureBeyondViewport: false }) as { data: string };
+      const png = Buffer.from(shot.data, "base64");
+      expect(png.subarray(0, 8).toString("hex")).toBe("89504e470d0a1a0a");
+      expect(png.readUInt32BE(16)).toBe(width);
+      expect(png.readUInt32BE(20)).toBe(height);
+      writeFileSync(path.join(outputDir, `${name}.png`), png);
+    };
+    for (const [name, width, height] of [["desktop", 1440, 900], ["phone", 320, 640]] as const) {
+      await client.send("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: 1, mobile: false });
+      for (const open of [false, true]) {
+        await client.eval(`(() => {
+          const details = document.querySelector(${JSON.stringify(summary)}).parentElement;
+          details.open = ${open};
+          if (${open}) details.scrollIntoView({ block: 'start', behavior: 'instant' });
+          else document.querySelector('[data-credential-usage]').scrollIntoView({ block: 'start', behavior: 'instant' });
+        })()`);
+        await saveShot(`${name}-${open ? "open" : "closed"}`, width, height);
+        if (name === "phone" && open) {
+          await client.eval(`document.querySelector(${JSON.stringify(summary + ' + ul > li:last-child')}).scrollIntoView({ block: 'end', behavior: 'instant' })`);
+          await saveShot("phone-open-bottom", width, height);
+        }
+      }
+    }
+    expect(fixture.unexpected).toEqual([]);
+  });
+
   it("opens and closes the usage explanation with the keyboard and exposes its state", async () => {
     const client = await launchAddCredentialChrome();
     const fixture = await mockAddCredentialConsole(client, false, 640, "/credential-usage");
@@ -4364,7 +4402,7 @@ function credentialFixtureControls(client: Cdp, nativeShell: boolean) {
   };
 }
 
-async function mockAddCredentialConsole(client: Cdp, nativeShell: boolean, height: number, route = "/credentials") {
+async function mockAddCredentialConsole(client: Cdp, nativeShell: boolean, height: number, route = "/credentials", state = sampleState) {
   const origin = "http://credential-dialog.test";
   const build = path.join(repoRoot, "dist/console-ui");
   const assetTypes: Record<string, string> = {
@@ -4410,7 +4448,7 @@ async function mockAddCredentialConsole(client: Cdp, nativeShell: boolean, heigh
       }
       if (url.origin === origin && request.method === "GET") {
         if (url.pathname === "/api/state") {
-          await reply(requestId, refreshFails ? 500 : 200, refreshFails ? { error: "Synthetic refresh failure" } : sampleState);
+          await reply(requestId, refreshFails ? 500 : 200, refreshFails ? { error: "Synthetic refresh failure" } : state);
           refreshes++;
           return;
         }
