@@ -9,6 +9,7 @@ import { ReleaseChecker } from "../src/update-check.js";
 import { buildHttpRequestAction } from "../src/http-action.js";
 import { SecretStore } from "../src/store.js";
 import { sampleState } from "../src/console-ui/src/lib/sample-data.js";
+import { clippedByBounds } from "./console-usage-visibility.js";
 
 const CHROME_CANDIDATES = [
   "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
@@ -84,10 +85,7 @@ describeBrowser("React local console (real headless Chrome)", () => {
       for (let parent = node; parent; parent = parent.parentElement) {
         const style = getComputedStyle(parent);
         if (style.visibility !== 'visible' || style.display === 'none' || Number(style.opacity) === 0) return false;
-        if (parent !== node && /(hidden|clip|auto|scroll)/.test(style.overflow + style.overflowX + style.overflowY)) {
-          const bounds = parent.getBoundingClientRect();
-          if (rect.left < bounds.left || rect.right > bounds.right || rect.top < bounds.top || rect.bottom > bounds.bottom) return false;
-        }
+        if (parent !== node && (${clippedByBounds.toString()})(rect, parent.getBoundingClientRect(), style.overflowX, style.overflowY)) return false;
       }
       const hit = document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2);
       return node === hit || node.contains(hit);
@@ -110,9 +108,7 @@ describeBrowser("React local console (real headless Chrome)", () => {
       if (style.outlineStyle === 'none' || style.outlineStyle === 'hidden' || !(width > 0) || style.outlineColor === 'rgba(0, 0, 0, 0)' || rect.left < edge || rect.top < edge || rect.right + edge > innerWidth || rect.bottom + edge > innerHeight) return false;
       for (let parent = node.parentElement; parent; parent = parent.parentElement) {
         const parentStyle = getComputedStyle(parent);
-        if (!/(hidden|clip|auto|scroll)/.test(parentStyle.overflow + parentStyle.overflowX + parentStyle.overflowY)) continue;
-        const bounds = parent.getBoundingClientRect();
-        if (rect.left - edge < bounds.left || rect.right + edge > bounds.right || rect.top - edge < bounds.top || rect.bottom + edge > bounds.bottom) return false;
+        if ((${clippedByBounds.toString()})(rect, parent.getBoundingClientRect(), parentStyle.overflowX, parentStyle.overflowY, edge)) return false;
       }
       return true;
     })()`)).toBe(true);
