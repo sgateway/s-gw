@@ -63,7 +63,8 @@ describeBrowser("React local console (real headless Chrome)", () => {
     const outputDir = process.env.SGW_USAGE_CAPTURE_DIR!;
     mkdirSync(outputDir, { recursive: true });
     const client = await launchAddCredentialChrome();
-    const synthetic = { ...sampleState, handles: [], audit: [], credentialUsage: {
+    const synthetic = { ...sampleState, handles: [], audit: [], requests: [], pendingRequests: [], agents: [], credentials: [],
+      metrics: { localSecrets: 0, pendingApprovals: 0, activeAgents: 0, highRiskFindings: 0 }, credentialUsage: {
       generatedAt: "2026-01-01T00:00:00Z", historyStartsAt: "2025-01-01T00:00:00Z", recordedUses: 0, credentials: []
     } };
     const fixture = await mockAddCredentialConsole(client, false, 640, "/credential-usage", synthetic, true);
@@ -86,21 +87,36 @@ describeBrowser("React local console (real headless Chrome)", () => {
       expect(png.readUInt32BE(20)).toBe(height);
       writeFileSync(path.join(outputDir, `${name}.png`), png);
     };
-    for (const [name, width, height] of [["desktop", 1440, 900], ["phone", 320, 640]] as const) {
-      await client.send("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: 1, mobile: false });
-      for (const open of [false, true]) {
-        await client.eval(`(() => {
-          const details = document.querySelector(${JSON.stringify(summary)}).parentElement;
-          details.open = ${open};
-          if (${open}) details.scrollIntoView({ block: 'start', behavior: 'instant' });
-          else document.querySelector('[data-credential-usage]').scrollIntoView({ block: 'start', behavior: 'instant' });
-        })()`);
-        await saveShot(`${name}-${open ? "open" : "closed"}`, width, height);
-        if (name === "phone" && open) {
-          await client.eval(`document.querySelector(${JSON.stringify(summary + ' + ul > li:last-child')}).scrollIntoView({ block: 'end', behavior: 'instant' })`);
-          await saveShot("phone-open-bottom", width, height);
-        }
-      }
+    await client.send("Emulation.setDeviceMetricsOverride", { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
+    for (const open of [false, true]) {
+      await client.eval(`(() => {
+        const details = document.querySelector(${JSON.stringify(summary)}).parentElement;
+        details.open = ${open};
+        if (${open}) details.scrollIntoView({ block: 'start', behavior: 'instant' });
+        else document.querySelector('[data-credential-usage]').scrollIntoView({ block: 'start', behavior: 'instant' });
+      })()`);
+      await saveShot(`desktop-${open ? "open" : "closed"}`, 1440, 900);
+    }
+    await client.send("Emulation.setDeviceMetricsOverride", { width: 320, height: 640, deviceScaleFactor: 1, mobile: false });
+    await client.eval(`document.querySelector(${JSON.stringify(summary)}).parentElement.open = false`);
+    const visibleAtCenter = async (selector: string, scroll = true) => client.eval<boolean>(`(() => {
+      const node = document.querySelector(${JSON.stringify(selector)});
+      if (!node) return false;
+      if (${scroll}) node.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'instant' });
+      const r = node.getBoundingClientRect();
+      if (r.width < 2 || r.height < 2 || r.left < 0 || r.right > innerWidth || r.top < 0 || r.bottom > innerHeight) return false;
+      return [[r.left + 1, r.top + 1], [r.right - 1, r.top + 1], [r.left + 1, r.bottom - 1], [r.right - 1, r.bottom - 1], [r.left + r.width / 2, r.top + r.height / 2]].every(([x, y]) => {
+        const hit = document.elementFromPoint(x, y);
+        return node === hit || node.contains(hit);
+      });
+    })()`);
+    expect(await visibleAtCenter('[data-credential-usage] .sgw-page-heading')).toBe(true);
+    expect(await visibleAtCenter('[data-usage-history-note]', false)).toBe(true);
+    await saveShot("phone-01-introduction", 320, 640);
+    await client.eval(`document.querySelector(${JSON.stringify(summary)}).parentElement.open = true`);
+    for (let index = 1; index <= 5; index++) {
+      expect(await visibleAtCenter(`${summary} + ul > li:nth-child(${index})`)).toBe(true);
+      await saveShot(`phone-0${index + 1}-guidance-${index}`, 320, 640);
     }
     expect(fixture.posts).toEqual([]);
     expect(fixture.unexpected).toEqual([]);
