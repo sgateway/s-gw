@@ -75,14 +75,47 @@ describeBrowser("React local console (real headless Chrome)", () => {
       const node = tree.nodes.find((item) => item.name?.value === "How these numbers work");
       return node?.properties?.find((property) => property.name === "expanded")?.value?.value;
     };
+    const visible = async (selector: string) => client.eval<boolean>(`(() => {
+      const node = document.querySelector(${JSON.stringify(selector)});
+      if (!node) return false;
+      node.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'instant' });
+      const rect = node.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0 || rect.left < 0 || rect.right > innerWidth || rect.top < 0 || rect.bottom > innerHeight) return false;
+      for (let parent = node; parent; parent = parent.parentElement) {
+        const style = getComputedStyle(parent);
+        if (style.visibility !== 'visible' || style.display === 'none' || Number(style.opacity) === 0) return false;
+        if (parent !== node && /(hidden|clip|auto|scroll)/.test(style.overflow + style.overflowX + style.overflowY)) {
+          const bounds = parent.getBoundingClientRect();
+          if (rect.left < bounds.left || rect.right > bounds.right || rect.top < bounds.top || rect.bottom > bounds.bottom) return false;
+        }
+      }
+      const hit = document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2);
+      return node === hit || node.contains(hit);
+    })()`);
     expect(await expanded()).toBe(false);
+    expect(await client.eval<boolean>(`!document.querySelector(${JSON.stringify(summary)}).parentElement.open`)).toBe(true);
     expect(await client.eval<boolean>(`document.querySelector(${JSON.stringify(summary)}).nextElementSibling.getBoundingClientRect().height === 0`)).toBe(true);
     expect(await client.eval<boolean>(`document.querySelector('[data-usage-disconnected]').getBoundingClientRect().height > 0`)).toBe(true);
     await client.eval(`document.querySelector('[data-usage-summary] button').focus()`);
     await pressCredentialKey(client, "Tab", 9);
     expect(await client.eval<boolean>(`document.activeElement === document.querySelector(${JSON.stringify(summary)})`)).toBe(true);
     expect(await client.eval<boolean>(`document.querySelector(${JSON.stringify(summary)}).matches(':focus-visible')`)).toBe(true);
-    expect(await client.eval<boolean>(`getComputedStyle(document.querySelector(${JSON.stringify(summary)})).outlineStyle !== 'none'`)).toBe(true);
+    expect(await visible(summary)).toBe(true);
+    expect(await client.eval<boolean>(`(() => {
+      const node = document.querySelector(${JSON.stringify(summary)});
+      const style = getComputedStyle(node);
+      const rect = node.getBoundingClientRect();
+      const width = parseFloat(style.outlineWidth);
+      const edge = Math.max(0, width + parseFloat(style.outlineOffset));
+      if (style.outlineStyle === 'none' || style.outlineStyle === 'hidden' || !(width > 0) || style.outlineColor === 'rgba(0, 0, 0, 0)' || rect.left < edge || rect.top < edge || rect.right + edge > innerWidth || rect.bottom + edge > innerHeight) return false;
+      for (let parent = node.parentElement; parent; parent = parent.parentElement) {
+        const parentStyle = getComputedStyle(parent);
+        if (!/(hidden|clip|auto|scroll)/.test(parentStyle.overflow + parentStyle.overflowX + parentStyle.overflowY)) continue;
+        const bounds = parent.getBoundingClientRect();
+        if (rect.left - edge < bounds.left || rect.right + edge > bounds.right || rect.top - edge < bounds.top || rect.bottom + edge > bounds.bottom) return false;
+      }
+      return true;
+    })()`)).toBe(true);
     const lines = [
       "Recorded use counts cover completed uses that s-gw recorded, not every use there has ever been.",
       '"No recorded use" doesn\'t prove that a credential was never used, and an old last use doesn\'t prove it has been idle since.',
@@ -93,12 +126,19 @@ describeBrowser("React local console (real headless Chrome)", () => {
     for (const [key, code] of [["Enter", 13], [" ", 32]] as const) {
       await pressCredentialKey(client, key, code);
       await waitFor(async () => await expanded() === true, "explanation expanded");
+      expect(await client.eval<boolean>(`document.querySelector(${JSON.stringify(summary)}).parentElement.open`)).toBe(true);
       expect(await client.eval<string[]>(`[...document.querySelectorAll(${JSON.stringify(summary + ' + ul > li')})].filter(node => node.getBoundingClientRect().height > 0).map(node => node.textContent.trim())`)).toEqual(lines);
+      expect(await visible('[data-usage-disconnected]')).toBe(true);
+      for (let index = 1; index <= lines.length; index++) {
+        expect(await visible(`${summary} + ul > li:nth-child(${index})`)).toBe(true);
+      }
       expect(await client.eval<boolean>(`document.activeElement === document.querySelector(${JSON.stringify(summary)}) && document.activeElement.matches(':focus-visible')`)).toBe(true);
       await pressCredentialKey(client, key, code);
       await waitFor(async () => await expanded() === false, "explanation collapsed");
+      expect(await client.eval<boolean>(`!document.querySelector(${JSON.stringify(summary)}).parentElement.open`)).toBe(true);
       expect(await client.eval<boolean>(`document.activeElement === document.querySelector(${JSON.stringify(summary)}) && document.activeElement.matches(':focus-visible')`)).toBe(true);
       expect(await client.eval<boolean>(`document.querySelector(${JSON.stringify(summary)}).nextElementSibling.getBoundingClientRect().height === 0 && document.querySelector('[data-usage-disconnected]').getBoundingClientRect().height > 0`)).toBe(true);
+      expect(await visible('[data-usage-disconnected]')).toBe(true);
     }
     await pressCredentialKey(client, "Tab", 9);
     expect(await client.eval<boolean>(`document.activeElement === document.querySelector('[aria-label="Search credential usage"]')`)).toBe(true);
