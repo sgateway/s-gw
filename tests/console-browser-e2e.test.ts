@@ -63,6 +63,9 @@ describeBrowser("React local console (real headless Chrome)", () => {
     const fixture = await mockAddCredentialConsole(client, false, 640, "/credential-usage");
     const summary = '[data-credential-usage] details > summary';
     await waitFor(() => client.eval<boolean>(`Boolean(document.querySelector(${JSON.stringify(summary)}))`), "usage explanation");
+    fixture.failRefresh();
+    await client.eval(`window.__sgwTestRefresh()`);
+    await waitFor(() => client.eval<boolean>(`Boolean(document.querySelector('[data-usage-disconnected]'))`), "stale warning");
     const root = await client.send("DOM.getDocument") as { root: { nodeId: number } };
     const found = await client.send("DOM.querySelector", { nodeId: root.root.nodeId, selector: summary }) as { nodeId: number };
     const expanded = async () => {
@@ -74,14 +77,31 @@ describeBrowser("React local console (real headless Chrome)", () => {
     };
     expect(await expanded()).toBe(false);
     expect(await client.eval<boolean>(`document.querySelector(${JSON.stringify(summary)}).nextElementSibling.getBoundingClientRect().height === 0`)).toBe(true);
+    expect(await client.eval<boolean>(`document.querySelector('[data-usage-disconnected]').getBoundingClientRect().height > 0`)).toBe(true);
     await client.eval(`document.querySelector('[data-usage-summary] button').focus()`);
     await pressCredentialKey(client, "Tab", 9);
     expect(await client.eval<boolean>(`document.activeElement === document.querySelector(${JSON.stringify(summary)})`)).toBe(true);
-    await pressCredentialKey(client, "Enter", 13);
-    await waitFor(async () => await expanded() === true, "explanation expanded by Enter");
-    expect(await client.eval<boolean>(`document.querySelector(${JSON.stringify(summary)}).nextElementSibling.getBoundingClientRect().height > 0`)).toBe(true);
-    await pressCredentialKey(client, " ", 32);
-    await waitFor(async () => await expanded() === false, "explanation collapsed by Space");
+    expect(await client.eval<boolean>(`document.querySelector(${JSON.stringify(summary)}).matches(':focus-visible')`)).toBe(true);
+    expect(await client.eval<boolean>(`getComputedStyle(document.querySelector(${JSON.stringify(summary)})).outlineStyle !== 'none'`)).toBe(true);
+    const lines = [
+      "Recorded use counts cover completed uses that s-gw recorded, not every use there has ever been.",
+      '"No recorded use" doesn\'t prove that a credential was never used, and an old last use doesn\'t prove it has been idle since.',
+      "Expiry is a date someone entered. s-gw doesn't check it with the provider.",
+      "Possible duplicates match on name and details. s-gw doesn't compare the secret values.",
+      "Handle reuse comes from kept audit records, which can be incomplete."
+    ];
+    for (const [key, code] of [["Enter", 13], [" ", 32]] as const) {
+      await pressCredentialKey(client, key, code);
+      await waitFor(async () => await expanded() === true, "explanation expanded");
+      expect(await client.eval<string[]>(`[...document.querySelectorAll(${JSON.stringify(summary + ' + ul > li')})].filter(node => node.getBoundingClientRect().height > 0).map(node => node.textContent.trim())`)).toEqual(lines);
+      expect(await client.eval<boolean>(`document.activeElement === document.querySelector(${JSON.stringify(summary)}) && document.activeElement.matches(':focus-visible')`)).toBe(true);
+      await pressCredentialKey(client, key, code);
+      await waitFor(async () => await expanded() === false, "explanation collapsed");
+      expect(await client.eval<boolean>(`document.activeElement === document.querySelector(${JSON.stringify(summary)}) && document.activeElement.matches(':focus-visible')`)).toBe(true);
+      expect(await client.eval<boolean>(`document.querySelector(${JSON.stringify(summary)}).nextElementSibling.getBoundingClientRect().height === 0 && document.querySelector('[data-usage-disconnected]').getBoundingClientRect().height > 0`)).toBe(true);
+    }
+    await pressCredentialKey(client, "Tab", 9);
+    expect(await client.eval<boolean>(`document.activeElement === document.querySelector('[aria-label="Search credential usage"]')`)).toBe(true);
     expect(fixture.unexpected).toEqual([]);
   });
 
@@ -4317,6 +4337,7 @@ async function mockAddCredentialConsole(client: Cdp, nativeShell: boolean, heigh
   const posts: Array<{ id: string; body?: string }> = [];
   const unexpected: string[] = [];
   let refreshes = 0;
+  let refreshFails = false;
   const fulfill = (requestId: string, responseCode: number, contentType: string, body: Buffer) =>
     client.send("Fetch.fulfillRequest", {
       requestId,
@@ -4333,8 +4354,10 @@ async function mockAddCredentialConsole(client: Cdp, nativeShell: boolean, heigh
     window.SGW_CONSOLE_LIVE = true;
     // Keep the state GET count specific to the initial load and the submit's refresh.
     const setInterval = window.setInterval.bind(window);
-    window.setInterval = (callback, delay, ...args) =>
-      delay === 5000 ? 0 : setInterval(callback, delay, ...args);
+    window.setInterval = (callback, delay, ...args) => {
+      if (delay === 5000) { window.__sgwTestRefresh = callback; return 0; }
+      return setInterval(callback, delay, ...args);
+    };
   ` });
   await client.send("Fetch.enable", { patterns: [{ urlPattern: "*" }] });
   client.on((message) => {
@@ -4351,7 +4374,7 @@ async function mockAddCredentialConsole(client: Cdp, nativeShell: boolean, heigh
       }
       if (url.origin === origin && request.method === "GET") {
         if (url.pathname === "/api/state") {
-          await reply(requestId, 200, sampleState);
+          await reply(requestId, refreshFails ? 500 : 200, refreshFails ? { error: "Synthetic refresh failure" } : sampleState);
           refreshes++;
           return;
         }
@@ -4374,7 +4397,7 @@ async function mockAddCredentialConsole(client: Cdp, nativeShell: boolean, heigh
     })().catch((error: unknown) => unexpected.push(String(error)));
   });
   await client.send("Page.navigate", { url: `${origin}${route}${nativeShell ? "?native-shell=1" : ""}` });
-  return { posts, unexpected, reply, get refreshes() { return refreshes; } };
+  return { posts, unexpected, reply, failRefresh() { refreshFails = true; }, get refreshes() { return refreshes; } };
 }
 
 async function sendCdpSetup(
