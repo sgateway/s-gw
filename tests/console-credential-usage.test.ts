@@ -7,6 +7,8 @@ import {
   buildUsageRows,
   isStaleOrUnused,
   normalizeStaleDays,
+  possibleMatches,
+  expirationStatus,
   summarizeTally
 } from "../src/console-ui/src/lib/credential-usage.js";
 import type { CredentialUsageRecord, CredentialUsageReport, HandleSummary } from "../src/console-ui/src/lib/types.js";
@@ -64,21 +66,48 @@ const report: CredentialUsageReport = {
 };
 
 describe("credential usage view model", () => {
-  it("separates never used from no use recorded since the history start", () => {
+  it("does not infer lifetime non-use from incomplete retained history", () => {
     const rows = buildUsageRows(handles, report, DEFAULT_STALE_DAYS, now);
     const byName = new Map(rows.map((row) => [row.credential.name, row]));
 
-    expect(byName.get("brand-new")).toMatchObject({ status: "never-used", label: "Never used (added 2026-12-01)" });
-    expect(byName.get("predates-history")).toMatchObject({ status: "no-use-recorded", label: "No use recorded since 2026-09-01" });
+    expect(byName.get("brand-new")).toMatchObject({ status: "no-use-recorded", label: "No retained use record" });
+    expect(byName.get("predates-history")).toMatchObject({ status: "no-use-recorded", label: "No retained use record" });
     expect(byName.get("predates-history")?.label).not.toMatch(/never/i);
-    expect(byName.get("idle")).toMatchObject({ status: "stale", label: "Not used in 79 days", daysSinceUse: 79 });
-    expect(byName.get("recent")).toMatchObject({ status: "active", label: "Used 1 day ago" });
+    expect(byName.get("idle")).toMatchObject({ status: "stale", label: "Last recorded use 79 days ago", daysSinceUse: 79 });
+    expect(byName.get("recent")).toMatchObject({ status: "active", label: "Recorded use 1 day ago" });
   });
 
   it("sorts unused first, then the oldest last use", () => {
     const rows = buildUsageRows(handles, report, DEFAULT_STALE_DAYS, now);
-    expect(rows.map((row) => row.credential.name)).toEqual(["brand-new", "predates-history", "older-idle", "idle", "recent"]);
-    expect(rows.filter(isStaleOrUnused).map((row) => row.credential.name)).toEqual(["brand-new", "predates-history", "older-idle", "idle"]);
+    expect(rows.map((row) => row.credential.name)).toEqual(["predates-history", "brand-new", "older-idle", "idle", "recent"]);
+    expect(rows.filter(isStaleOrUnused).map((row) => row.credential.name)).toEqual(["predates-history", "brand-new", "older-idle", "idle"]);
+  });
+
+  it("uses metadata only for possible matches and ignores demo handles", () => {
+    const first = { ...cred("one", "2026-01-01"), name: "Same", backend: "local" };
+    const second = { ...cred("two", "2026-01-01"), name: " same ", backend: "local" };
+    const demo = { ...cred("demo", "2026-01-01"), name: "Same", backend: "local", demo: true };
+    expect(possibleMatches([first, second, demo]).get(first.handle)?.map((item) => item.handle)).toEqual([second.handle]);
+    expect(possibleMatches([first, { ...second, backend: "keychain" }]).size).toBe(0);
+  });
+
+  it("distinguishes missing and invalid expiry and the expiry day as current", () => {
+    const today = new Date(2026, 11, 19, 12);
+    expect(expirationStatus(undefined, today)).toBe("missing");
+    expect(expirationStatus("2026-02-30", today)).toBe("invalid");
+    expect(expirationStatus("2026-12-18", today)).toBe("expired");
+    expect(expirationStatus("2026-12-19", today)).toBe("current");
+    expect(expirationStatus("2099-01-01", today)).toBe("current");
+  });
+
+  it("does not call a future or undated recorded use recent", () => {
+    const records = { ...report, credentials: [
+      usage("recent", { useCount: 1, lastUsedAt: "2027-01-01T00:00:00Z" }),
+      usage("idle", { useCount: 1, lastUsedAt: null })
+    ] };
+    const rows = buildUsageRows(handles.slice(0, 2), records, DEFAULT_STALE_DAYS, now);
+    expect(rows.find((row) => row.credential.name === "recent")?.label).toBe("Recorded use has a future date");
+    expect(rows.find((row) => row.credential.name === "idle")?.label).toBe("Recorded use, date unavailable");
   });
 
   it("moves the stale cutoff with the chosen number of days", () => {
@@ -114,6 +143,7 @@ describe("credential usage view model", () => {
     ]);
     expect(app).toContain('{ id: "credential-usage", label: "Credential Usage"');
     expect(app).toContain('case "credential-usage":');
+    expect(app).toContain('<CredentialUsageView state={ctx.state} setCredential={setCredential} search={search} setSearch={setSearch} stale={Boolean(ctx.error)} />');
     expect(app).toContain("<CredentialsView state={ctx.state} setCredential={setCredential} search={search} setSearch={setSearch} />");
     // rows open the existing credential sheet, where edit and delete already live
     expect(view).toContain("onClick={() => setCredential(row.credential)}");
