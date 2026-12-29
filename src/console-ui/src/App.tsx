@@ -173,6 +173,7 @@ import {
 } from "@/lib/api";
 import type { PolicyInput } from "@/lib/api";
 import { checkCredentialLabel, credentialCheckState, subscribeCredentialCheck } from "@/lib/credential-check";
+import { readConsoleSnapshot, refreshErrorMessage } from "@/lib/console-refresh";
 import {
   DASHBOARD_LAYOUT_KEY,
   defaultLayouts,
@@ -342,15 +343,19 @@ function ConsoleProvider({ children }: { children: (ctx: ConsoleContext) => Reac
       setLoading(true);
     }
     try {
-      const next = await fetchConsoleState();
+      const result = await readConsoleSnapshot(fetchConsoleState);
       if (version < appliedVersion.current) return;
       appliedVersion.current = version;
-      setState(next);
-      setError(null);
-    } catch (err) {
+      if (result.ok) {
+        setState(result.state);
+        setError(null);
+      } else {
+        setError(result.error);
+      }
+    } catch (error) {
       if (version < appliedVersion.current) return;
       appliedVersion.current = version;
-      setError(err instanceof Error ? err.message : String(err));
+      setError(refreshErrorMessage(error));
     } finally {
       // A quiet poll in flight does not keep an accepted foreground result loading.
       if (version === appliedVersion.current && version >= loadingVersion.current) setLoading(false);

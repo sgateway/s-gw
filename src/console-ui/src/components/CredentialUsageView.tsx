@@ -70,8 +70,12 @@ export function CredentialUsageView({
   const historyNote = report?.historyStartsAt
     ? `Earliest retained record: ${dayLabel(report.historyStartsAt)}. Counts are observed completed executions, not lifetime use. History can be incomplete, and some executions may not have a completion record.`
     : report
-      ? "s-gw has no request or audit history yet, so it cannot tell which credentials were used."
-      : "This console did not receive usage data. Connect to a running s-gw daemon to see credential usage.";
+      ? stale
+        ? "The last loaded data had no request or audit history, so it could not establish which credentials were used."
+        : "s-gw has no request or audit history yet, so it cannot tell which credentials were used."
+      : stale
+        ? "The last loaded data did not include usage data."
+        : "This console did not receive usage data. Connect to a running s-gw daemon to see credential usage.";
 
   return (
     <div className="sgw-page-frame space-y-4 p-4 lg:p-5" data-credential-usage>

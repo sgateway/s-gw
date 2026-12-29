@@ -51,6 +51,16 @@ describe("Credential Usage connection state", () => {
     expect(recovered).not.toContain("Last known review");
   });
 
+  it("describes null history as last loaded data while disconnected", () => {
+    const noHistory = { ...state, credentialUsage: { ...state.credentialUsage!, historyStartsAt: null } };
+    const disconnected = render(true, noHistory);
+    const recovered = render(false, noHistory);
+    expect(disconnected).toContain("The last loaded data had no request or audit history");
+    expect(disconnected).not.toContain("s-gw has no request or audit history yet");
+    expect(recovered).toContain("s-gw has no request or audit history yet");
+    expect(recovered).not.toContain("The last loaded data had no request or audit history");
+  });
+
   it("keeps an empty cached result visibly qualified and clears the notice after recovery", () => {
     const empty = { ...state, handles: [], credentialUsage: undefined };
     const disconnected = render(true, empty);
@@ -58,6 +68,7 @@ describe("Credential Usage connection state", () => {
     expect(disconnected).toContain("Last known counts:");
     expect(disconnected).toContain("Usage unavailable");
     expect(disconnected).toContain("Unable to refresh.");
+    expect(disconnected).toContain("The last loaded data did not include usage data.");
     expect(recovered).not.toContain("data-usage-disconnected");
     expect(recovered).toContain("Usage unavailable");
   });
