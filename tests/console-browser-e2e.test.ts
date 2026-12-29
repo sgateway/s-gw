@@ -1324,30 +1324,48 @@ describeBrowser("React local console (real headless Chrome)", () => {
       const y = Math.round(rect.top + rect.height / 2);
       return node.contains(document.elementFromPoint(x, y)) ? { x, y } : null;
     })()`);
-    // A swipe keeps flinging after its touchend. The sheet is clamped at its end by then, so the
-    // target already reads as steady while the gesture is still live, and a tap in that window can
-    // be eaten as the fling stop. scrollend is the real "gesture over" signal, so wait for it.
+    // A target can stay at the same position while its fling is still live. Wait for its
+    // scrollend, but do not let a removed scroller block every later tap.
     if (input === "touch") await client.eval(`(() => {
-      const touch = window.__phoneTouch = { scrolling: false, tap: null };
-      document.addEventListener("scroll", () => { touch.scrolling = true; }, true);
-      document.addEventListener("scrollend", () => { touch.scrolling = false; }, true);
+      const touch = window.__phoneTouch = { active: new Set(), history: [], tap: null };
+      const ids = new WeakMap();
+      let nextId = 0;
+      const describe = (target) => {
+        if (!ids.has(target)) ids.set(target, ++nextId);
+        return { id: ids.get(target), name: target === document ? "document" : "element",
+          slot: target instanceof Element && target.getAttribute("data-slot") === "sheet-content" ? "sheet-content" : null,
+          connected: target.isConnected };
+      };
+      touch.blocked = () => [...touch.active].some((target) => target.isConnected);
+      touch.snapshot = () => ({ active: [...touch.active].map(describe), history: touch.history });
+      for (const type of ["scroll", "scrollend"]) document.addEventListener(type, (event) => {
+        if (type === "scroll") touch.active.add(event.target);
+        else touch.active.delete(event.target);
+        touch.history.push({ type, ...describe(event.target) });
+        if (touch.history.length > 80) touch.history.shift();
+      }, true);
       document.addEventListener("touchend", () => { if (touch.tap) touch.tap.touchends++; }, true);
       document.addEventListener("click", (event) => {
         const tap = touch.tap;
         if (!tap) return;
         const node = event.target instanceof Element ? event.target : null;
         if (node?.closest(tap.selector)) tap.clicks++;
-        else tap.missed.push(node ? node.tagName + " " + (node.textContent || "").trim().slice(0, 40) : String(event.target));
+        else tap.missed.push("other target");
       }, true);
     })()`);
+    const waitForScrollEnd = (label: string) => waitForTouch(
+      () => client.eval<boolean>("!window.__phoneTouch.blocked()"), label, 12_000,
+      () => client.eval("window.__phoneTouch.snapshot()")
+    );
     const steadyPoint = async (selector: string) => {
-      await waitFor(() => client.eval<boolean>("!window.__phoneTouch.scrolling"), `scrolling to end before tapping ${selector}`);
+      await waitForScrollEnd(`scrolling to end before tapping ${selector}`);
       let point: { x: number; y: number } | null = null;
-      await waitFor(async () => {
+      await waitForTouch(async () => {
         const prev = point;
         point = await hitPoint(selector);
-        return Boolean(point && prev && point.x === prev.x && point.y === prev.y);
-      }, `steady tap target ${selector}`);
+        if (!point || !prev || point.x !== prev.x || point.y !== prev.y) return false;
+        return client.eval<boolean>("!window.__phoneTouch.blocked()");
+      }, `steady tap target ${selector}`, 12_000, () => client.eval("window.__phoneTouch.snapshot()"));
       return point as unknown as { x: number; y: number };
     };
     type TapRecord = { touchends: number; clicks: number; missed: string[] };
@@ -1356,19 +1374,16 @@ describeBrowser("React local console (real headless Chrome)", () => {
     // all; once the target got its click, wait for the effect instead of undoing it.
     const tap = async (selector: string, done: () => Promise<boolean>) => {
       await client.eval(`window.__phoneTouch.tap = { selector: ${JSON.stringify(selector)}, touchends: 0, clicks: 0, missed: [] }`);
-      for (let attempt = 0; attempt < 3; attempt++) {
-        const point = await steadyPoint(selector);
-        if ((await tapRecord()).clicks) break;
-        await client.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [point] });
-        await client.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
-        const clicked = await waitFor(async () => (await tapRecord()).clicks > 0, `click from tapping ${selector}`, 3000).then(() => true, () => false);
-        if (clicked) break;
-        const record = await tapRecord();
-        if (record.missed.length) throw new Error(`tap on ${selector} clicked something else: ${JSON.stringify(record)}`);
-      }
-      const record = await tapRecord();
-      if (record.clicks !== 1) throw new Error(`expected one click from tapping ${selector}: ${JSON.stringify(record)}`);
-      await waitFor(done, `touch effect for ${selector}`);
+      await runTouchTap({
+        steadyPoint: () => steadyPoint(selector),
+        tapRecord,
+        dispatch: async (point) => {
+          await client.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [point] });
+          await client.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+        },
+        waitClick: () => waitForTouch(async () => (await tapRecord()).clicks > 0, `click from tapping ${selector}`, 3000),
+        waitEffect: () => waitForTouch(done, `touch effect for ${selector}`)
+      });
     };
     const open = async (review: string, id: string) => {
       await client.eval(`document.querySelector(${JSON.stringify(review)}).scrollIntoView({ block: 'center' })`);
@@ -1413,6 +1428,68 @@ describeBrowser("React local console (real headless Chrome)", () => {
       else await clickElement(client, selector);
     };
 
+    let detachedScrollId = 0;
+    if (input === "touch") {
+      const detached = await client.eval<{ id: number; blocked: boolean; connected: boolean; sawEnd: boolean }>(`new Promise((resolve) => {
+        const scroller = document.createElement("div");
+        scroller.style.cssText = "position:fixed;width:20px;height:20px;overflow:auto;top:0;left:0";
+        scroller.innerHTML = "<div style=height:200px></div>";
+        document.body.appendChild(scroller);
+        scroller.addEventListener("scroll", () => {
+          scroller.remove();
+          setTimeout(() => {
+            const state = window.__phoneTouch.snapshot();
+            const id = state.active.find((target) => !target.connected)?.id;
+            resolve({ id, blocked: window.__phoneTouch.blocked(), connected: scroller.isConnected,
+              sawEnd: state.history.some((event) => event.id === id && event.type === "scrollend") });
+          }, 250);
+        }, { once: true });
+        scroller.scrollTop = 100;
+      })`);
+      expect(detached).toEqual({ id: expect.any(Number), blocked: false, connected: false, sawEnd: false });
+      detachedScrollId = detached.id;
+      await waitForScrollEnd("detached scroller does not block a tap");
+
+      await client.eval(`(() => {
+        const scroller = document.createElement("div");
+        scroller.id = "synthetic-scroll-probe";
+        scroller.style.cssText = "position:fixed;z-index:9999;top:0;left:10px;width:300px;height:640px;overflow:auto;touch-action:pan-y";
+        scroller.innerHTML = "<div style=height:5000px></div>";
+        document.body.appendChild(scroller);
+        const other = document.createElement("div");
+        document.body.appendChild(other);
+        const probe = window.__scrollProbe = { released: false, samples: [], ended: false, otherEndBlocked: null };
+        document.addEventListener("touchend", () => { probe.released = true; }, { once: true });
+        scroller.addEventListener("scroll", () => {
+          if (probe.otherEndBlocked === null) {
+            other.dispatchEvent(new Event("scrollend"));
+            probe.otherEndBlocked = window.__phoneTouch.blocked();
+          }
+          if (probe.released) probe.samples.push({ top: scroller.scrollTop, blocked: window.__phoneTouch.blocked() });
+        });
+        scroller.addEventListener("scrollend", () => { if (probe.released) probe.ended = true; });
+      })()`);
+      await client.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x: 150, y: 580 }] });
+      for (const y of [530, 470, 400, 330, 250, 170, 100]) {
+        await client.send("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: [{ x: 150, y }] });
+        await delay(20);
+      }
+      await waitFor(() => client.eval<boolean>("window.__phoneTouch.blocked()"), "connected scroller is active");
+      let guardFinished = false;
+      const guard = waitForScrollEnd("connected fling finishes before a tap").then(() => { guardFinished = true; });
+      await client.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+      await waitForTouch(() => client.eval<boolean>("window.__scrollProbe.samples.length >= 2"), "connected scroller moves after touchend", 3_000, () => client.eval("window.__scrollProbe"));
+      expect(guardFinished).toBe(false);
+      await waitFor(() => client.eval<boolean>("window.__scrollProbe.ended"), "connected fling scrollend");
+      await guard;
+      const probe = await client.eval<{ samples: Array<{ top: number; blocked: boolean }>; otherEndBlocked: boolean }>("window.__scrollProbe");
+      expect(probe.otherEndBlocked).toBe(true);
+      expect(new Set(probe.samples.map((sample) => sample.top)).size).toBeGreaterThan(1);
+      expect(probe.samples.every((sample) => sample.blocked)).toBe(true);
+      await waitForScrollEnd("connected fling finishes before a tap");
+      await client.eval("document.querySelector('#synthetic-scroll-probe').remove()");
+    }
+
     await open(reviewAt(pending.findIndex((item) => item.id === approved.id)), approved.id);
     const geometry = await client.eval<{ top: number; height: number; scrollHeight: number; horizontal: boolean; footerBelow: boolean; overflow: string }>(`(() => {
       const sheet = document.querySelector('[data-slot="sheet-content"]');
@@ -1446,6 +1523,9 @@ describeBrowser("React local console (real headless Chrome)", () => {
     expect((await readQueue()).pendingRequests.map(({ id }) => id)).toEqual([denied.id]);
 
     await open(reviewAt(0), denied.id);
+    if (input === "touch") {
+      expect(await client.eval<boolean>(`window.__phoneTouch.snapshot().active.some((target) => target.id === ${detachedScrollId} && !target.connected)`)).toBe(true);
+    }
     expect(await hitPoint(buttonAt(3))).toBeNull();
     await activateFooter(buttonAt(3), postsSent(posts.length));
     await waitFor(async () => (await readQueue()).requests.some((item) => item.id === denied.id && item.state === "denied"), "phone denial persisted");
@@ -1459,6 +1539,20 @@ describeBrowser("React local console (real headless Chrome)", () => {
       { path: `/api/requests/${approved.id}/approve`, body: { mode: "per-transaction", agentScope: "same-agent" } },
       { path: `/api/requests/${denied.id}/deny`, body: {} }
     ]);
+    if (input === "touch") {
+      const trace = sanitizeScrollDiagnostics(await client.eval("window.__phoneTouch.snapshot()"));
+      process.stderr.write(`touch trace: ${JSON.stringify(trace)}\n`);
+      const history = await client.eval<Array<{ type: string; id: number; connected: boolean }>>(`(() => {
+        for (let i = 0; i < 50; i++) {
+          document.dispatchEvent(new Event("scroll"));
+          document.dispatchEvent(new Event("scrollend"));
+        }
+        return window.__phoneTouch.snapshot().history;
+      })()`);
+      expect(history).toHaveLength(80);
+      expect(history.at(-1)).toMatchObject({ type: "scrollend", connected: true });
+      expect(history.at(-1)?.id).toBe(history.at(-2)?.id);
+    }
   }, 45_000);
 
   it.each(["wheel", "touch", "keyboard"])("keeps the named Allow for choices reachable at 320 by 200 by %s", async (input) => {
@@ -4443,6 +4537,220 @@ async function firstCredentialName(client: Cdp): Promise<string> {
   return client.eval<string>("document.querySelector('[data-credential-name]')?.textContent?.trim() || ''");
 }
 
+type TouchRecord = { touchends: number; clicks: number; missed: string[] };
+type WaitFailure = { type: string; pollingErrors: number; pollingTypes: string[] };
+
+function summarizeWaitFailure(error: unknown): WaitFailure {
+  const message = error instanceof Error ? error.message : "";
+  const count = message.match(/; errorCount=(\d+); errors=(\[[^\]]*\]); diagnostics=/);
+  let types: string[] = [];
+  if (count) {
+    try {
+      const parsed: unknown = JSON.parse(count[2]);
+      if (Array.isArray(parsed)) types = parsed.filter((item): item is string =>
+        typeof item === "string" && ["Error", "TypeError", "RangeError", "non-Error"].includes(item)).slice(-5);
+    } catch { /* Keep the error type when the diagnostic is malformed. */ }
+  }
+  return { type: safeErrorType(error), pollingErrors: count ? Number(count[1]) : 0, pollingTypes: types };
+}
+
+async function runTouchTap(io: {
+  steadyPoint: () => Promise<{ x: number; y: number }>;
+  tapRecord: () => Promise<TouchRecord>;
+  dispatch: (point: { x: number; y: number }) => Promise<void>;
+  waitClick: () => Promise<void>;
+  waitEffect: () => Promise<void>;
+  report?: (failures: WaitFailure[]) => void;
+}): Promise<void> {
+  const failures: WaitFailure[] = [];
+  try {
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const point = await io.steadyPoint();
+      if ((await io.tapRecord()).clicks) break;
+      await io.dispatch(point);
+      try {
+        await io.waitClick();
+        break;
+      } catch (error) {
+        failures.push(summarizeWaitFailure(error));
+      }
+      const record = await io.tapRecord();
+      if (record.missed.length) throw new Error(`touch clicked something else; missed=${record.missed.length}`);
+    }
+    const record = await io.tapRecord();
+    if (record.clicks !== 1) throw new Error(`expected one touch click; clicks=${record.clicks}; missed=${record.missed.length}`);
+    await io.waitEffect();
+  } finally {
+    if (failures.length) {
+      try {
+        (io.report ?? ((items) => process.stderr.write(`touch click wait failures: ${JSON.stringify(items)}\n`)))(failures);
+      } catch { /* Reporting must not replace the actual test result. */ }
+    }
+  }
+}
+
+it("reports bounded polling errors on timeout and recovery without error messages", async () => {
+  const secret = "synthetic-secret-marker";
+  let attempts = 0;
+  let message = "";
+  try {
+    await waitForTouch(() => { attempts++; throw new Error(secret); }, secret, 380,
+      async () => ({ active: [{ id: 1, name: secret, slot: secret, connected: true }], history: [{ type: secret }] }));
+  } catch (error) { message = String(error); }
+  expect(message).toContain(`errorCount=${attempts}`);
+  expect(message).toContain('"id":1');
+  expect(message).toContain('"connected":true');
+  expect(message).not.toContain(secret);
+  const match = message.match(/errors=(\[.*?\]); diagnostics=/);
+  expect(JSON.parse(match![1])).toHaveLength(Math.min(attempts, 5));
+
+  expect(safeTouchLabel(secret)).toBe("condition");
+  expect(safeTouchLabel("phone queue")).toBe("condition");
+  expect(safeTouchLabel(`touch effect for ${secret}`)).toBe("touch effect");
+  expect(safeTouchLabel("detached scroller does not block a tap")).toBe("detached scroller does not block a tap");
+  expect(safeTouchLabel("connected fling finishes before a tap")).toBe("connected fling finishes before a tap");
+  const motion = sanitizeScrollDiagnostics({ samples: [{ top: 12, blocked: true, extra: secret }, { top: secret, blocked: false }], released: true, ended: false });
+  expect(motion).toMatchObject({ released: true, ended: false, samples: [{ top: 12, blocked: true }, { top: null, blocked: false }] });
+  expect(JSON.stringify(motion)).not.toContain(secret);
+  const malformed = sanitizeScrollDiagnostics({ samples: [{ blocked: false }, { blocked: secret }, {}] });
+  expect(malformed).toMatchObject({ samples: [{ blocked: false }, { blocked: null }, { blocked: null }] });
+  let effectMessage = "";
+  try { await waitForTouch(() => false, `touch effect for ${secret}`, 0); }
+  catch (error) { effectMessage = String(error); }
+  expect(effectMessage).toContain("timeout waiting for touch effect;");
+  expect(effectMessage).not.toContain(secret);
+  let timeoutMessage = "";
+  try {
+    await waitForTouch(() => false, "connected scroller moves after touchend", 0, async () => ({ released: true, samples: Array.from({ length: 100 }, (_, top) => ({ top, blocked: true, extra: secret })) }));
+  } catch (error) { timeoutMessage = String(error); }
+  expect(timeoutMessage).toContain("timeout waiting for connected scroller moves after touchend");
+  expect(timeoutMessage).toContain('"top":99');
+  expect(timeoutMessage).not.toContain('"top":19,');
+  expect(timeoutMessage).not.toContain(secret);
+  let reporterCalls = 0;
+  let conditionCalls = 0;
+  await waitForTouch(() => { if (++conditionCalls === 1) throw new Error(secret); return true; }, "phone queue", 1000,
+    undefined, () => { reporterCalls++; throw new Error(secret); });
+  expect(conditionCalls).toBe(2);
+  expect(reporterCalls).toBe(1);
+  expect(JSON.stringify(sanitizeScrollDiagnostics({ active: [{ id: 1, name: secret, slot: secret, connected: true }], history: [{ type: secret }] }))).not.toContain(secret);
+  let calls = 0;
+  const recovered: Array<{ count: number; errors: string[] }> = [];
+  await waitForTouch(() => { if (++calls <= 2) throw new TypeError(secret); return true; }, "recovery", 1000,
+    undefined, (info) => recovered.push(info));
+  expect(recovered).toEqual([{ count: 2, errors: ["TypeError", "TypeError"] }]);
+  expect(JSON.stringify(recovered)).not.toContain(secret);
+
+});
+
+it.each(["delayed click", "steady error", "record error", "report error", "report success", "dispatch error", "dispatch initial", "missed click"])('reports prior click waits on %s', async (scenario) => {
+  const secret = "synthetic-secret-marker";
+  const original = new Error(secret);
+  const reports: WaitFailure[][] = [];
+  let points = 0;
+  let records = 0;
+  let dispatches = 0;
+  const io = {
+    steadyPoint: async () => {
+      if (++points === 2 && (scenario === "steady error" || scenario === "report error")) throw original;
+      return { x: 1, y: 1 };
+    },
+    tapRecord: async () => {
+      records++;
+      if (records === 3 && scenario === "record error") throw original;
+      return { touchends: 1, clicks: records >= 3 && scenario !== "dispatch error" ? 1 : 0, missed: records === 2 && scenario === "missed click" ? ["other"] : [] };
+    },
+    dispatch: async () => { dispatches++; if ((dispatches === 2 && scenario === "dispatch error") || (dispatches === 1 && scenario === "dispatch initial")) throw original; },
+    waitClick: async () => { throw new Error(`timeout; errorCount=7; errors=["TypeError","Error"]; diagnostics=undefined ${secret}`); },
+    waitEffect: async () => {},
+    report: (items: WaitFailure[]) => { reports.push(items); if (scenario === "report error" || scenario === "report success") throw new Error("report failed"); }
+  };
+  if (scenario === "delayed click" || scenario === "report success") await runTouchTap(io);
+  else if (scenario === "missed click") await expect(runTouchTap(io)).rejects.toThrow("clicked something else");
+  else await expect(runTouchTap(io)).rejects.toBe(original);
+  expect(dispatches).toBe(scenario === "dispatch error" ? 2 : 1);
+  expect(reports).toEqual(scenario === "dispatch initial" ? [] : [[{ type: "Error", pollingErrors: 7, pollingTypes: ["TypeError", "Error"] }]]);
+  expect(JSON.stringify(reports)).not.toContain(secret);
+});
+
+function safeErrorType(error: unknown): string {
+  if (error instanceof TypeError) return "TypeError";
+  if (error instanceof RangeError) return "RangeError";
+  if (error instanceof Error) return "Error";
+  return "non-Error";
+}
+
+function sanitizeScrollDiagnostics(value: unknown): unknown {
+  if (!value || typeof value !== "object") return undefined;
+  const data = value as Record<string, unknown>;
+  const entries = (items: unknown, limit: number) => Array.isArray(items) ? items.slice(-limit).map((item: unknown) => {
+    const event = item && typeof item === "object" ? item as Record<string, unknown> : {};
+    return { id: typeof event.id === "number" && Number.isSafeInteger(event.id) ? event.id : null,
+      type: event.type === "scroll" || event.type === "scrollend" ? event.type : null,
+      name: event.name === "document" ? "document" : "element",
+      slot: event.slot === "sheet-content" ? "sheet-content" : null,
+      connected: event.connected === true };
+  }) : [];
+  const samples = Array.isArray(data.samples) ? data.samples.slice(-80).map((item: unknown) => {
+    const sample = item && typeof item === "object" ? item as Record<string, unknown> : {};
+    return { top: typeof sample.top === "number" && Number.isFinite(sample.top) ? sample.top : null,
+      blocked: typeof sample.blocked === "boolean" ? sample.blocked : null };
+  }) : [];
+  return { active: entries(data.active, 80), history: entries(data.history, 80),
+    released: data.released === true, ended: data.ended === true,
+    otherEndBlocked: typeof data.otherEndBlocked === "boolean" ? data.otherEndBlocked : null, samples };
+}
+
+function safeTouchLabel(label: string): string {
+  if (label.startsWith("scrolling to end before tapping")) return "scrolling to end before tapping";
+  if (label.startsWith("steady tap target")) return "steady tap target";
+  if (label.startsWith("click from tapping")) return "click from tapping";
+  if (label.startsWith("touch effect for")) return "touch effect";
+  if (["connected scroller moves after touchend", "detached scroller does not block a tap",
+    "connected fling finishes before a tap"].includes(label)) return label;
+  return "condition";
+}
+
+async function waitForTouch(
+  cond: () => Promise<unknown> | unknown,
+  label: string,
+  ms = 12_000,
+  diagnostics?: () => Promise<unknown>,
+  reportRecovery: (info: { count: number; errors: string[] }) => void = (info) => {
+    process.stderr.write(`polling recovered after errors: ${JSON.stringify(info)}\n`);
+  }
+): Promise<void> {
+  const start = performance.now();
+  const errors: string[] = [];
+  let errorCount = 0;
+  for (;;) {
+    let satisfied = false;
+    try {
+      satisfied = Boolean(await cond());
+    } catch (error) {
+      errorCount++;
+      errors.push(safeErrorType(error));
+      if (errors.length > 5) errors.shift();
+    }
+    if (satisfied) {
+      if (errorCount) {
+        try { reportRecovery({ count: errorCount, errors }); } catch { /* Diagnostics cannot change the outcome. */ }
+      }
+      return;
+    }
+    if (performance.now() - start > ms) {
+      let details: unknown;
+      try {
+        details = sanitizeScrollDiagnostics(await diagnostics?.());
+      } catch (error) {
+        details = `diagnostics failed: ${safeErrorType(error)}`;
+      }
+      throw new Error(`timeout waiting for ${safeTouchLabel(label)}; errorCount=${errorCount}; errors=${JSON.stringify(errors)}; diagnostics=${JSON.stringify(details)}`);
+    }
+    await delay(60);
+  }
+}
+
 async function waitFor(cond: () => Promise<unknown> | unknown, label: string, ms = 12_000): Promise<void> {
   const start = performance.now();
   for (;;) {
@@ -4455,6 +4763,14 @@ async function waitFor(cond: () => Promise<unknown> | unknown, label: string, ms
     await delay(60);
   }
 }
+
+it("preserves unrelated dynamic wait labels", async () => {
+  const selector = '[data-slot="dialog-content"]';
+  const width = 320;
+  for (const label of [`focus on ${selector}`, `${width}px viewport`, `${width}px viewport with a pending request`]) {
+    await expect(waitFor(() => false, label, 0)).rejects.toThrow(`timeout waiting for ${label}`);
+  }
+});
 
 function delay(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
