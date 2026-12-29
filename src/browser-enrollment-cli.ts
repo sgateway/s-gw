@@ -14,6 +14,7 @@ import {
 } from "./browser-enrollment-install.js";
 import type { SecretStore } from "./store.js";
 import type { ApprovalPolicyDecision, SecretType } from "./types.js";
+import { unknownCommandMessage } from "./command-suggest.js";
 
 type Flags = Record<string, string | boolean | string[]>;
 
@@ -121,7 +122,7 @@ export async function handleBrowserEnrollmentCommand(
       deps.printJson(await store.deleteBrowserEnrollmentRule(requireId(extra, "policy delete")));
       return;
     }
-    throw new Error(`Unknown browser-enrollment policy command: ${target}`);
+    throw new Error(unknownCommandMessage(["browser-enrollment", "policy", target]));
   }
   if (sub === "serve") {
     const broker = await startBrowserEnrollmentBroker(store);
@@ -131,7 +132,7 @@ export async function handleBrowserEnrollmentCommand(
     return;
   }
 
-  throw new Error(`Unknown browser-enrollment command: ${sub || "(none)"}. Run s-gw help.`);
+  throw new Error(unknownCommandMessage(["browser-enrollment", ...(sub ? [sub] : [])]));
 }
 
 function requireId(value: string | undefined, label: string): string {

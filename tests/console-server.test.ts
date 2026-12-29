@@ -1,8 +1,9 @@
 import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
+import { request as httpRequest } from "node:http";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { consoleMcpSnippet, startConsoleServer, type RunningConsoleServer } from "../src/console-server.js";
 import { getSgwInstanceKey } from "../src/paths.js";
 import { ReleaseChecker } from "../src/update-check.js";
@@ -70,6 +71,209 @@ describe("local console server", () => {
       body: JSON.stringify({ name: "blocked", value: "nope" })
     });
     expect(rejected.status).toBe(403);
+  });
+
+  it("refuses foreign Host headers before serving the UI, the token or any API", async () => {
+    running = await startConsoleServer({ port: 0 });
+    const port = new URL(running.url).port;
+
+    const foreign = [
+      `rebind.example:${port}`,
+      `127.0.0.1.rebind.example:${port}`,
+      `localhost.rebind.example:${port}`,
+      `user@127.0.0.1:${port}`,
+      `192.0.2.10:${port}`,
+      "127.0.0.1:1",
+      "localhost"
+    ];
+    for (const host of foreign) {
+      const page = await rawRequest("/", { host });
+      expect(page.status).toBe(421);
+      expect(page.body).not.toContain("SGW_CONSOLE_TOKEN");
+      expect(page.body).not.toContain(running.token);
+
+      const health = await rawRequest("/api/health", { host });
+      expect(health.status).toBe(421);
+      expect(health.body).not.toContain("instanceKey");
+
+      const state = await rawRequest("/api/state", { host, "x-sgw-console-token": running.token });
+      expect(state.status).toBe(421);
+    }
+  });
+
+  it("serves the console on each loopback host form", async () => {
+    running = await startConsoleServer({ port: 0 });
+    const port = new URL(running.url).port;
+
+    // Forms the native clients send (127.0.0.1, localhost) plus canonical spellings of the same loopback address.
+    const forms = [
+      `127.0.0.1:${port}`,
+      `localhost:${port}`,
+      `[::1]:${port}`,
+      `LocalHost:${port}`,
+      `localhost.:${port}`,
+      `console.localhost:${port}`,
+      `[0:0:0:0:0:0:0:1]:${port}`,
+      `[::ffff:127.0.0.1]:${port}`,
+      `2130706433:${port}`
+    ];
+    for (const host of forms) {
+      const page = await rawRequest("/", { host });
+      expect(page.status).toBe(200);
+      expect(page.body).toContain("SGW_CONSOLE_TOKEN");
+
+      const health = await rawRequest("/api/health", { host });
+      expect(health.status).toBe(200);
+    }
+  });
+
+  it("refuses cross-origin writes even with a valid token", async () => {
+    running = await startConsoleServer({ port: 0 });
+    const port = new URL(running.url).port;
+    const host = `127.0.0.1:${port}`;
+    const body = JSON.stringify({ name: "host-check", value: "placeholder-value" });
+    const base = { host, "content-type": "application/json", "x-sgw-console-token": running.token };
+
+    const foreignOrigin = await rawRequest("/api/secrets", { ...base, origin: "http://rebind.example" }, "POST", body);
+    expect(foreignOrigin.status).toBe(403);
+
+    const otherPort = await rawRequest("/api/secrets", { ...base, origin: "http://127.0.0.1:1" }, "POST", body);
+    expect(otherPort.status).toBe(403);
+
+    const crossSite = await rawRequest("/api/secrets", { ...base, "sec-fetch-site": "cross-site" }, "POST", body);
+    expect(crossSite.status).toBe(403);
+
+    const nullOrigin = await rawRequest("/api/secrets", { ...base, origin: "null" }, "DELETE", body);
+    expect(nullOrigin.status).toBe(403);
+
+    // Reads are still fine from anywhere on an allowed Host; only writes need a matching origin.
+    const read = await rawRequest("/api/state", { ...base, origin: "http://rebind.example" });
+    expect(read.status).toBe(200);
+
+    const sameOrigin = await rawRequest(
+      "/api/secrets",
+      { ...base, origin: `http://${host}`, "sec-fetch-site": "same-origin" },
+      "POST",
+      body
+    );
+    expect(sameOrigin.status).toBeLessThan(300);
+
+    const noOrigin = await rawRequest("/api/secrets", base, "POST", JSON.stringify({ name: "host-check-cli", value: "placeholder-value" }));
+    expect(noOrigin.status).toBeLessThan(300);
+
+    const noToken = await rawRequest("/api/secrets", { host, "content-type": "application/json", origin: `http://${host}` }, "POST", body);
+    expect(noToken.status).toBe(403);
+  });
+
+  it("refuses a request target whose authority disagrees with Host", async () => {
+    running = await startConsoleServer({ port: 0 });
+    const port = new URL(running.url).port;
+    const host = `127.0.0.1:${port}`;
+
+    const mismatched = await rawRequest(`http://rebind.example:${port}/`, { host });
+    expect(mismatched.status).toBe(421);
+    expect(mismatched.body).not.toContain(running.token);
+
+    const networkPath = await rawRequest(`//rebind.example:${port}/`, { host });
+    expect(networkPath.status).toBe(421);
+
+    const matching = await rawRequest(`http://localhost:${port}/`, { host: `localhost:${port}` });
+    expect(matching.status).toBe(200);
+
+    const canonicalMatch = await rawRequest(`http://127.0.0.1:${port}/api/health`, { host });
+    expect(canonicalMatch.status).toBe(200);
+
+    // The URL parser reads "\\" as "/", so these would otherwise name another authority.
+    const ambiguous = [
+      `/\\rebind.example:${port}/`,
+      `\\/rebind.example:${port}/`,
+      `/\\/rebind.example:${port}/`,
+      `http://user@127.0.0.1:${port}/`,
+      `http://user:pass@127.0.0.1:${port}/`,
+      `https://127.0.0.1:${port}/`,
+      `ftp://127.0.0.1:${port}/`,
+      `file:///etc/hosts`,
+      `http:\\\\127.0.0.1:${port}/`
+    ];
+    for (const target of ambiguous) {
+      const refused = await rawRequest(target, { host });
+      expect([400, 421], target).toContain(refused.status);
+      expect(refused.body, target).not.toContain(running.token);
+    }
+  });
+
+  it("returns stable messages for malformed JSON and unexpected errors", async () => {
+    const uiDir = path.join(tmpHome, "ui");
+    mkdirSync(uiDir, { recursive: true });
+    writeFileSync(path.join(uiDir, "index.html"), "<html><head></head><body>s-gw</body></html>");
+    running = await startConsoleServer({ port: 0, uiDir });
+
+    const malformed = await fetch(consoleUrl("api/approval/policies"), {
+      method: "POST",
+      headers: authHeaders(),
+      body: "{not json"
+    });
+    expect(malformed.status).toBe(400);
+    expect((await malformed.json()).error).toBe("Malformed JSON request body.");
+
+    const quiet = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const missing = await fetch(consoleUrl("assets/missing.js"));
+      expect(missing.status).toBe(500);
+      const text = await missing.text();
+      expect(text).not.toContain(uiDir);
+      expect(text).not.toContain("ENOENT");
+      expect(JSON.parse(text).error).toMatch(/unexpected error/i);
+      expect(quiet).toHaveBeenCalled();
+    } finally {
+      quiet.mockRestore();
+    }
+  });
+
+  it("hides the store lock path when a request times out on the lock", async () => {
+    running = await startConsoleServer({ port: 0 });
+    await fetchJson("api/state");
+    process.env.SGW_TEST_MODE = "1";
+    process.env.SGW_TEST_LOCK_TIMEOUT_MS = "150";
+
+    // A non-empty lock directory with no readable owner is never treated as abandoned.
+    expect(existsSync(path.join(tmpHome, "store.json"))).toBe(true);
+    const lockPath = path.join(tmpHome, "store.json.lock");
+    mkdirSync(lockPath);
+    writeFileSync(path.join(lockPath, "held-by-test"), "");
+
+    const logged = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const response = await fetch(consoleUrl("api/approval/policies"), {
+        method: "POST",
+        headers: authHeaders(),
+        body: JSON.stringify({ name: "lock-check", decision: "ask" })
+      });
+      const text = await response.text();
+      expect(response.status).toBe(500);
+      expect(text).not.toContain(tmpHome);
+      expect(text).not.toContain(".lock");
+      expect(JSON.parse(text).error).toMatch(/unexpected error/i);
+      expect(logged.mock.calls.some((call) => String(call[0]).includes("Timed out waiting for s-gw store lock"))).toBe(true);
+    } finally {
+      logged.mockRestore();
+      rmSync(lockPath, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps IP literal hosts working on a wildcard bind but still refuses hostnames", async () => {
+    running = await startConsoleServer({ port: 0, host: "0.0.0.0" });
+    const port = new URL(running.url).port;
+
+    const lan = await rawRequest("/", { host: `192.0.2.10:${port}` });
+    expect(lan.status).toBe(200);
+
+    const named = await rawRequest("/", { host: `rebind.example:${port}` });
+    expect(named.status).toBe(421);
+    expect(named.body).not.toContain(running.token);
+
+    const wrongPort = await rawRequest("/", { host: "192.0.2.10:1" });
+    expect(wrongPort.status).toBe(421);
   });
 
   it("does not report favicon requests as server errors", async () => {
@@ -1012,6 +1216,28 @@ async function fetchText(pathName: string): Promise<string> {
   });
   expect(response.ok).toBe(true);
   return response.text();
+}
+
+function rawRequest(
+  pathName: string,
+  headers: Record<string, string>,
+  method = "GET",
+  body?: string
+): Promise<{ status: number; body: string }> {
+  const target = new URL(running!.url);
+  return new Promise((resolve, reject) => {
+    const req = httpRequest(
+      { host: "127.0.0.1", port: Number(target.port), path: pathName, method, headers, setHost: false },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on("data", (chunk: Buffer) => chunks.push(chunk));
+        res.on("end", () => resolve({ status: res.statusCode || 0, body: Buffer.concat(chunks).toString("utf8") }));
+        res.on("error", reject);
+      }
+    );
+    req.on("error", reject);
+    req.end(body);
+  });
 }
 
 function consoleUrl(pathName: string): string {
