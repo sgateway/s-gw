@@ -3931,10 +3931,11 @@ describeBrowser("React local console (real headless Chrome)", () => {
     process.env.SGW_MASTER_PASSPHRASE = "browser react passphrase";
     const store = new SecretStore(tmpHome);
     const longText = Array.from({ length: 28 }, (_, i) => `Line ${i} says the approval list flickers when it refreshes quickly.`).join("\n").slice(0, 1900);
+    const whatHappened = `The sheet closed and the request stayed pending.\n${longText}`.slice(0, 1990);
     const filed = await store.fileIssueReport({
       kind: "fix",
       title: "Approval sheet closes before the decision is saved",
-      whatHappened: `The sheet closed and the request stayed pending.\n${longText}`.slice(0, 1990),
+      whatHappened,
       stepsToReproduce: longText,
       expected: longText.slice(0, 990),
       actual: longText.slice(0, 990),
@@ -4015,11 +4016,13 @@ describeBrowser("React local console (real headless Chrome)", () => {
     // re-check reruns the guard on the saved text; a clean issue keeps its text
     await clickElement(cdp, `[data-issue-recheck="${filed.report.id}"]`);
     await waitFor(async () => (await store.getIssueReport(filed.report.id)).updatedAt !== linked.updatedAt, "issue re-checked");
-    expect((await store.getIssueReport(filed.report.id)).whatHappened).toBe("The sheet closed and the request stayed pending.");
+    expect((await store.getIssueReport(filed.report.id)).whatHappened).toBe(whatHappened);
 
     await clickElement(cdp, '[data-issue-set-status="done"]');
     await waitFor(async () => (await store.getIssueReport(filed.report.id)).status === "done", "status set to done");
 
+    // the long issue leaves the page scrolled down, which would put the filter under the sticky top bar
+    await cdp.eval("window.scrollTo({ top: 0, behavior: 'instant' })");
     await clickElement(cdp, '[data-issue-filter="all"]');
     await waitFor(async () => (await rowCount()) === 2, "all issues");
     await clickElement(cdp, '[data-issue-export="list"]');
