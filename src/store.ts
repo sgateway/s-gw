@@ -99,6 +99,13 @@ import type {
 } from "./types.js";
 import { PublicError } from "./public-error.js";
 
+export class IssueNotFoundError extends Error {
+  constructor(id: string) {
+    super(`Unknown issue: ${id}`);
+    this.name = "IssueNotFoundError";
+  }
+}
+
 const defaultApprovalSettings: ApprovalSettings = {
   mode: "per-transaction",
   durationMs: 15 * 60 * 1000
@@ -1736,7 +1743,7 @@ export class SecretStore {
     const sanitized = await sanitizeIssueReport(input, guard);
     return this.mutate((store) => {
       const found = (store.issueReports || []).find((item) => item.id === id);
-      if (!found) throw new Error(`Unknown issue: ${id}`);
+      if (!found) throw new IssueNotFoundError(id);
       // the record changed while the check ran; compare exactly, since a case or spacing edit
       // is still an edit, and let the person try again on the new text
       if (!sameIssueText(found, saved)) {
@@ -1763,7 +1770,7 @@ export class SecretStore {
     await this.prepareIssueSubmission(id);
     return this.mutate((store) => {
       const found = (store.issueReports || []).find((item) => item.id === id);
-      if (!found) throw new Error(`Unknown issue: ${id}`);
+      if (!found) throw new IssueNotFoundError(id);
       const nowIso = new Date().toISOString();
       if (found.status === "open") found.status = "opened";
       found.openedAt = nowIso;
@@ -1778,7 +1785,7 @@ export class SecretStore {
     const canonical = parseSubmittedIssueUrl(url);
     return this.mutate((store) => {
       const found = (store.issueReports || []).find((item) => item.id === id);
-      if (!found) throw new Error(`Unknown issue: ${id}`);
+      if (!found) throw new IssueNotFoundError(id);
       const nowIso = new Date().toISOString();
       found.issueUrl = canonical;
       if (found.status === "open" || found.status === "opened") found.status = "submitted";
@@ -1798,7 +1805,7 @@ export class SecretStore {
   async getIssueReport(id: string): Promise<IssueReport> {
     const store = await this.read();
     const found = (store.issueReports || []).find((item) => item.id === id);
-    if (!found) throw new Error(`Unknown issue: ${id}`);
+    if (!found) throw new IssueNotFoundError(id);
     return structuredClone(found);
   }
 
@@ -1808,7 +1815,7 @@ export class SecretStore {
     }
     return this.mutate((store) => {
       const found = (store.issueReports || []).find((item) => item.id === id);
-      if (!found) throw new Error(`Unknown issue: ${id}`);
+      if (!found) throw new IssueNotFoundError(id);
       if (found.status === status) return structuredClone(found);
       found.status = status;
       found.updatedAt = new Date().toISOString();

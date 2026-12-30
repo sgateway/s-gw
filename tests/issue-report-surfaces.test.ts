@@ -2,11 +2,12 @@ import { spawnSync } from "node:child_process";
 import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { startConsoleServer, type RunningConsoleServer } from "../src/console-server.js";
 import { ISSUE_REPORT_GUIDANCE } from "../src/issue-report.js";
+import { IssueSubmitRefused } from "../src/issue-submit.js";
 import { SecretStore } from "../src/store.js";
 
 const repoRoot = process.cwd();
@@ -71,6 +72,11 @@ function cli(args: string[], input?: string) {
 }
 
 describe("s-gw issues CLI", () => {
+  it("keeps the missing issue error text", () => {
+    const result = cli(["issues", "show", "rpt_missing"]);
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain("Unknown issue: rpt_missing");
+  });
   it("adds, lists, shows, sets status and exports Markdown", () => {
     const added = cli(["issues", "add", ...cleanArgs, "--agent", "Codex"]);
     expect(added.status, added.stderr).toBe(0);
@@ -231,6 +237,81 @@ describe("console issues API", () => {
     });
     return { status: response.status, body: await response.json() };
   }
+
+  it("returns a safe 404 for missing issues on every issue endpoint", async () => {
+    running = await startConsoleServer({ port: 0 });
+    const cases = [
+      ["api/issues/rpt_missing", {}],
+      ["api/issues/export?id=rpt_missing", {}],
+      ["api/issues/rpt_missing/submission", {}],
+      ["api/issues/rpt_missing/submit", { method: "POST", body: {} }],
+      ["api/issues/rpt_missing/recheck", { method: "POST", body: {} }],
+      ["api/issues/rpt_missing/status", { method: "POST", body: { status: "done" } }],
+      ["api/issues/rpt_missing/link", { method: "POST", body: { url: "https://github.com/sgateway/s-gw/issues/7" } }]
+    ] as const;
+    for (const [endpoint, options] of cases) {
+      expect(await call(endpoint, options)).toEqual({ status: 404, body: { error: "Unknown issue." } });
+      expect((await call(endpoint, { ...options, token: false })).status).toBe(403);
+    }
+  });
+
+  it("does not expose unexpected errors that resemble a missing issue", async () => {
+    const failure = vi.spyOn(SecretStore.prototype, "getIssueReport")
+      .mockRejectedValue(new Error("Unknown issue: /private/secret"));
+    const quiet = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      running = await startConsoleServer({ port: 0 });
+      const result = await call("api/issues/rpt_missing");
+      expect(result.status).toBe(500);
+      expect(JSON.stringify(result.body)).not.toContain("/private/secret");
+    } finally {
+      failure.mockRestore();
+      quiet.mockRestore();
+    }
+  });
+
+  it("preserves validation precedence and existing action errors", async () => {
+    running = await startConsoleServer({ port: 0 });
+    expect((await call("api/issues/rpt_missing/status", { method: "POST", body: { status: "closed" } })).status).toBe(400);
+    expect((await call("api/issues/rpt_missing/link", { method: "POST", body: { url: "not a URL" } })).status).toBe(400);
+    const conflict = vi.spyOn(SecretStore.prototype, "recheckIssueReport").mockRejectedValueOnce(new Error("The issue changed while it was being re-checked. Try again."));
+    const refused = vi.spyOn(SecretStore.prototype, "prepareIssueSubmission").mockRejectedValueOnce(new IssueSubmitRefused(["guard refused"]));
+    try {
+      expect((await call("api/issues/rpt_any/recheck", { method: "POST", body: {} })).status).toBe(409);
+      expect(await call("api/issues/rpt_any/submission")).toMatchObject({ status: 422, body: { problems: ["guard refused"] } });
+    } finally {
+      conflict.mockRestore();
+      refused.mockRestore();
+    }
+  });
+
+  it.each(["deleted", "changed"])("preserves recheck behavior if an issue is %s during the guard", async (change) => {
+    const store = new SecretStore(home);
+    const { report } = await store.fileIssueReport({
+      kind: "fix", title: "Approval request is missing", whatHappened: "The request did not appear.",
+      stepsToReproduce: "Open the request list.", expected: "The request appears.", actual: "The list is empty."
+    }, { agentName: "Codex" });
+    type Mutable = { mutate: (fn: (data: { issueReports?: Array<{ id: string; actual: string }> }) => void) => Promise<void> };
+    type Guard = { issueGuardOptions: () => Promise<unknown> };
+    const target = SecretStore.prototype as unknown as Guard;
+    const original = target.issueGuardOptions;
+    const guard = vi.spyOn(target, "issueGuardOptions").mockImplementationOnce(async function (this: SecretStore) {
+      await (store as unknown as Mutable).mutate((data) => {
+        if (change === "deleted") data.issueReports = data.issueReports!.filter((item) => item.id !== report.id);
+        else data.issueReports!.find((item) => item.id === report.id)!.actual = "The list changed.";
+      });
+      return original.call(this);
+    });
+    try {
+      running = await startConsoleServer({ port: 0 });
+      const result = await call(`api/issues/${report.id}/recheck`, { method: "POST", body: {} });
+      expect(result.status).toBe(change === "deleted" ? 404 : 409);
+      if (change === "changed") expect((await store.getIssueReport(report.id)).actual).toBe("The list changed.");
+      else expect(await store.listIssueReports()).toEqual([]);
+    } finally {
+      guard.mockRestore();
+    }
+  });
 
   it("lists, shows, exports and sets status behind the console token", async () => {
     const store = new SecretStore(home);

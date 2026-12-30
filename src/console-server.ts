@@ -30,7 +30,7 @@ import { assertMacRuntimeForManagedSurfaces, getPackageLayout, readinessForUnloc
 import { getSgwInstanceKey } from "./paths.js";
 import { PublicError } from "./public-error.js";
 import { maskSubmittedValue } from "./provider-error-mask.js";
-import { SecretStore, previewScopedAllowPolicy, type AddApprovalPolicyRuleInput, type UpdateApprovalPolicyRuleInput } from "./store.js";
+import { IssueNotFoundError, SecretStore, previewScopedAllowPolicy, type AddApprovalPolicyRuleInput, type UpdateApprovalPolicyRuleInput } from "./store.js";
 import { buildApprovalSummary } from "./approval-summary.js";
 import { unlockStatus } from "./unlock.js";
 import { ReleaseChecker, UPDATE_CHECK_INTERVAL_MS, type UpdateCheckResult } from "./update-check.js";
@@ -1973,6 +1973,11 @@ function logUnexpectedError(error: unknown): void {
 // Only errors written for clients (HttpError, PublicError) are echoed. Plain errors can
 // carry lock paths, helper paths or wrapped tool output, so they get a fixed message.
 function sendError(res: ServerResponse, error: unknown): void {
+  if (error instanceof IssueNotFoundError) {
+    sendJson(res, 404, { error: "Unknown issue." });
+    return;
+  }
+
   if (error instanceof HttpError) {
     sendJson(res, error.status, { error: error.message });
     return;
