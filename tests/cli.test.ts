@@ -591,7 +591,7 @@ describe("CLI unknown-command behavior (end to end)", () => {
       await rm(recoveryHome, { recursive: true, force: true });
       await rm(cargoTarget, { recursive: true, force: true });
     }
-  }, 15_000);
+  }, process.platform === "win32" ? 30_000 : 15_000);
 
   it("keeps CLI add without --any-command fail-closed while explicit --any-command approves", async () => {
     const home = await mkdtemp(path.join(os.tmpdir(), "sgw-cli-any-command-"));

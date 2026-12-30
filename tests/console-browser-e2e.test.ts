@@ -9,6 +9,7 @@ import { ReleaseChecker } from "../src/update-check.js";
 import { buildHttpRequestAction } from "../src/http-action.js";
 import { SecretStore } from "../src/store.js";
 import { sampleState } from "../src/console-ui/src/lib/sample-data.js";
+import { clippedByBounds } from "./console-usage-visibility.js";
 
 const CHROME_CANDIDATES = [
   "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
@@ -58,6 +59,151 @@ afterEach(async () => {
 });
 
 describeBrowser("React local console (real headless Chrome)", () => {
+  it.skipIf(!process.env.SGW_USAGE_CAPTURE_DIR)("captures synthetic credential usage guidance", async () => {
+    const outputDir = process.env.SGW_USAGE_CAPTURE_DIR!;
+    mkdirSync(outputDir, { recursive: true });
+    const client = await launchAddCredentialChrome();
+    const synthetic = { ...sampleState, handles: [], audit: [], requests: [], pendingRequests: [], agents: [], credentials: [],
+      metrics: { localSecrets: 0, pendingApprovals: 0, activeAgents: 0, highRiskFindings: 0 }, credentialUsage: {
+      generatedAt: "2026-01-01T00:00:00Z", historyStartsAt: "2025-01-01T00:00:00Z", recordedUses: 0, credentials: []
+    } };
+    const fixture = await mockAddCredentialConsole(client, false, 640, "/credential-usage", synthetic, true);
+    const summary = '[data-credential-usage] details > summary';
+    await waitFor(() => client.eval<boolean>(`Boolean(document.querySelector(${JSON.stringify(summary)}))`), "usage guidance");
+    await waitFor(() => client.eval<boolean>(`(() => {
+      const count = document.querySelector('[data-usage-count="total"]');
+      const note = document.querySelector('[data-usage-history-note]');
+      return count?.textContent?.trim() === '0 credentials'
+        && note?.textContent?.trim() === 'Earliest retained record: 2025-01-01. Records can be incomplete, so check what depends on a credential before you delete it.'
+        && !document.querySelector('[data-usage-row]');
+    })()`), "rendered synthetic state");
+    expect(fixture.posts).toEqual([]);
+    expect(fixture.unexpected).toEqual([]);
+    const saveShot = async (name: string, width: number, height: number) => {
+      const shot = await client.send("Page.captureScreenshot", { format: "png", captureBeyondViewport: false }) as { data: string };
+      const png = Buffer.from(shot.data, "base64");
+      expect(png.subarray(0, 8).toString("hex")).toBe("89504e470d0a1a0a");
+      expect(png.readUInt32BE(16)).toBe(width);
+      expect(png.readUInt32BE(20)).toBe(height);
+      writeFileSync(path.join(outputDir, `${name}.png`), png);
+    };
+    await client.send("Emulation.setDeviceMetricsOverride", { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
+    for (const open of [false, true]) {
+      await client.eval(`(() => {
+        const details = document.querySelector(${JSON.stringify(summary)}).parentElement;
+        details.open = ${open};
+        if (${open}) details.scrollIntoView({ block: 'start', behavior: 'instant' });
+        else document.querySelector('[data-credential-usage]').scrollIntoView({ block: 'start', behavior: 'instant' });
+      })()`);
+      await saveShot(`desktop-${open ? "open" : "closed"}`, 1440, 900);
+    }
+    await client.send("Emulation.setDeviceMetricsOverride", { width: 320, height: 640, deviceScaleFactor: 1, mobile: false });
+    await client.eval(`document.querySelector(${JSON.stringify(summary)}).parentElement.open = false`);
+    const visibleAtCenter = async (selector: string, scroll = true) => client.eval<boolean>(`(() => {
+      const node = document.querySelector(${JSON.stringify(selector)});
+      if (!node) return false;
+      if (${scroll}) node.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'instant' });
+      const r = node.getBoundingClientRect();
+      if (r.width < 2 || r.height < 2 || r.left < 0 || r.right > innerWidth || r.top < 0 || r.bottom > innerHeight) return false;
+      return [[r.left + 1, r.top + 1], [r.right - 1, r.top + 1], [r.left + 1, r.bottom - 1], [r.right - 1, r.bottom - 1], [r.left + r.width / 2, r.top + r.height / 2]].every(([x, y]) => {
+        const hit = document.elementFromPoint(x, y);
+        return node === hit || node.contains(hit);
+      });
+    })()`);
+    expect(await visibleAtCenter('[data-credential-usage] .sgw-page-heading')).toBe(true);
+    expect(await visibleAtCenter('[data-usage-history-note]', false)).toBe(true);
+    await saveShot("phone-01-introduction", 320, 640);
+    await client.eval(`document.querySelector(${JSON.stringify(summary)}).parentElement.open = true`);
+    for (let index = 1; index <= 5; index++) {
+      expect(await visibleAtCenter(`${summary} + ul > li:nth-child(${index})`)).toBe(true);
+      await saveShot(`phone-0${index + 1}-guidance-${index}`, 320, 640);
+    }
+    expect(fixture.posts).toEqual([]);
+    expect(fixture.unexpected).toEqual([]);
+  });
+
+  it("opens and closes the usage explanation with the keyboard and exposes its state", async () => {
+    const client = await launchAddCredentialChrome();
+    const fixture = await mockAddCredentialConsole(client, false, 640, "/credential-usage");
+    const summary = '[data-credential-usage] details > summary';
+    await waitFor(() => client.eval<boolean>(`Boolean(document.querySelector(${JSON.stringify(summary)}))`), "usage explanation");
+    fixture.failRefresh();
+    await client.eval(`window.__sgwTestRefresh()`);
+    await waitFor(() => client.eval<boolean>(`Boolean(document.querySelector('[data-usage-disconnected]'))`), "stale warning");
+    const root = await client.send("DOM.getDocument") as { root: { nodeId: number } };
+    const found = await client.send("DOM.querySelector", { nodeId: root.root.nodeId, selector: summary }) as { nodeId: number };
+    const expanded = async () => {
+      const tree = await client.send("Accessibility.getPartialAXTree", { nodeId: found.nodeId, fetchRelatives: false }) as {
+        nodes: Array<{ name?: { value?: string }; properties?: Array<{ name: string; value?: { value?: boolean } }> }>;
+      };
+      const node = tree.nodes.find((item) => item.name?.value === "How these numbers work");
+      return node?.properties?.find((property) => property.name === "expanded")?.value?.value;
+    };
+    const visible = async (selector: string) => client.eval<boolean>(`(() => {
+      const node = document.querySelector(${JSON.stringify(selector)});
+      if (!node) return false;
+      node.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'instant' });
+      const rect = node.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0 || rect.left < 0 || rect.right > innerWidth || rect.top < 0 || rect.bottom > innerHeight) return false;
+      for (let parent = node; parent; parent = parent.parentElement) {
+        const style = getComputedStyle(parent);
+        if (style.visibility !== 'visible' || style.display === 'none' || Number(style.opacity) === 0) return false;
+        if (parent !== node && (${clippedByBounds.toString()})(rect, parent.getBoundingClientRect(), style.overflowX, style.overflowY)) return false;
+      }
+      const hit = document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2);
+      return node === hit || node.contains(hit);
+    })()`);
+    expect(await expanded()).toBe(false);
+    expect(await client.eval<boolean>(`!document.querySelector(${JSON.stringify(summary)}).parentElement.open`)).toBe(true);
+    expect(await client.eval<boolean>(`!document.querySelector(${JSON.stringify(summary)}).nextElementSibling.checkVisibility()`)).toBe(true);
+    expect(await client.eval<boolean>(`document.querySelector('[data-usage-disconnected]').getBoundingClientRect().height > 0`)).toBe(true);
+    await client.eval(`document.querySelector('[data-usage-summary] button').focus()`);
+    await pressCredentialKey(client, "Tab", 9);
+    expect(await client.eval<boolean>(`document.activeElement === document.querySelector(${JSON.stringify(summary)})`)).toBe(true);
+    expect(await client.eval<boolean>(`document.querySelector(${JSON.stringify(summary)}).matches(':focus-visible')`)).toBe(true);
+    expect(await visible(summary)).toBe(true);
+    expect(await client.eval<boolean>(`(() => {
+      const node = document.querySelector(${JSON.stringify(summary)});
+      const style = getComputedStyle(node);
+      const rect = node.getBoundingClientRect();
+      const width = parseFloat(style.outlineWidth);
+      const edge = Math.max(0, width + parseFloat(style.outlineOffset));
+      if (style.outlineStyle === 'none' || style.outlineStyle === 'hidden' || !(width > 0) || style.outlineColor === 'rgba(0, 0, 0, 0)' || rect.left < edge || rect.top < edge || rect.right + edge > innerWidth || rect.bottom + edge > innerHeight) return false;
+      for (let parent = node.parentElement; parent; parent = parent.parentElement) {
+        const parentStyle = getComputedStyle(parent);
+        if ((${clippedByBounds.toString()})(rect, parent.getBoundingClientRect(), parentStyle.overflowX, parentStyle.overflowY, edge)) return false;
+      }
+      return true;
+    })()`)).toBe(true);
+    const lines = [
+      "Recorded use counts cover completed uses that s-gw recorded, not every use there has ever been.",
+      '"No recorded use" doesn\'t prove that a credential was never used, and an old last use doesn\'t prove it has been idle since.',
+      "Expiry is a date someone entered. s-gw doesn't check it with the provider.",
+      "Possible duplicates match on name and details. s-gw doesn't compare the secret values.",
+      "Handle reuse comes from kept audit records, which can be incomplete."
+    ];
+    for (const [key, code] of [["Enter", 13], [" ", 32]] as const) {
+      await pressCredentialKey(client, key, code);
+      await waitFor(async () => await expanded() === true, "explanation expanded");
+      expect(await client.eval<boolean>(`document.querySelector(${JSON.stringify(summary)}).parentElement.open`)).toBe(true);
+      expect(await client.eval<string[]>(`[...document.querySelectorAll(${JSON.stringify(summary + ' + ul > li')})].filter(node => node.getBoundingClientRect().height > 0).map(node => node.textContent.trim())`)).toEqual(lines);
+      expect(await visible('[data-usage-disconnected]')).toBe(true);
+      for (let index = 1; index <= lines.length; index++) {
+        expect(await visible(`${summary} + ul > li:nth-child(${index})`)).toBe(true);
+      }
+      expect(await client.eval<boolean>(`document.activeElement === document.querySelector(${JSON.stringify(summary)}) && document.activeElement.matches(':focus-visible')`)).toBe(true);
+      await pressCredentialKey(client, key, code);
+      await waitFor(async () => await expanded() === false, "explanation collapsed");
+      expect(await client.eval<boolean>(`!document.querySelector(${JSON.stringify(summary)}).parentElement.open`)).toBe(true);
+      expect(await client.eval<boolean>(`document.activeElement === document.querySelector(${JSON.stringify(summary)}) && document.activeElement.matches(':focus-visible')`)).toBe(true);
+      expect(await client.eval<boolean>(`!document.querySelector(${JSON.stringify(summary)}).nextElementSibling.checkVisibility() && document.querySelector('[data-usage-disconnected]').getBoundingClientRect().height > 0`)).toBe(true);
+      expect(await visible('[data-usage-disconnected]')).toBe(true);
+    }
+    await pressCredentialKey(client, "Tab", 9);
+    expect(await client.eval<boolean>(`document.activeElement === document.querySelector('[aria-label="Search credential usage"]')`)).toBe(true);
+    expect(fixture.unexpected).toEqual([]);
+  });
+
   const addCredentialCases = [false, true].flatMap((nativeShell) =>
     [200, 640].flatMap((height) => [false, true].flatMap((multiline) =>
       [false, true].map((nameFocused) => ({ nativeShell, height, multiline, nameFocused }))))
@@ -1324,30 +1470,48 @@ describeBrowser("React local console (real headless Chrome)", () => {
       const y = Math.round(rect.top + rect.height / 2);
       return node.contains(document.elementFromPoint(x, y)) ? { x, y } : null;
     })()`);
-    // A swipe keeps flinging after its touchend. The sheet is clamped at its end by then, so the
-    // target already reads as steady while the gesture is still live, and a tap in that window can
-    // be eaten as the fling stop. scrollend is the real "gesture over" signal, so wait for it.
+    // A target can stay at the same position while its fling is still live. Wait for its
+    // scrollend, but do not let a removed scroller block every later tap.
     if (input === "touch") await client.eval(`(() => {
-      const touch = window.__phoneTouch = { scrolling: false, tap: null };
-      document.addEventListener("scroll", () => { touch.scrolling = true; }, true);
-      document.addEventListener("scrollend", () => { touch.scrolling = false; }, true);
+      const touch = window.__phoneTouch = { active: new Set(), history: [], tap: null };
+      const ids = new WeakMap();
+      let nextId = 0;
+      const describe = (target) => {
+        if (!ids.has(target)) ids.set(target, ++nextId);
+        return { id: ids.get(target), name: target === document ? "document" : "element",
+          slot: target instanceof Element && target.getAttribute("data-slot") === "sheet-content" ? "sheet-content" : null,
+          connected: target.isConnected };
+      };
+      touch.blocked = () => [...touch.active].some((target) => target.isConnected);
+      touch.snapshot = () => ({ active: [...touch.active].map(describe), history: touch.history });
+      for (const type of ["scroll", "scrollend"]) document.addEventListener(type, (event) => {
+        if (type === "scroll") touch.active.add(event.target);
+        else touch.active.delete(event.target);
+        touch.history.push({ type, ...describe(event.target) });
+        if (touch.history.length > 80) touch.history.shift();
+      }, true);
       document.addEventListener("touchend", () => { if (touch.tap) touch.tap.touchends++; }, true);
       document.addEventListener("click", (event) => {
         const tap = touch.tap;
         if (!tap) return;
         const node = event.target instanceof Element ? event.target : null;
         if (node?.closest(tap.selector)) tap.clicks++;
-        else tap.missed.push(node ? node.tagName + " " + (node.textContent || "").trim().slice(0, 40) : String(event.target));
+        else tap.missed.push("other target");
       }, true);
     })()`);
+    const waitForScrollEnd = (label: string) => waitForTouch(
+      () => client.eval<boolean>("!window.__phoneTouch.blocked()"), label, 12_000,
+      () => client.eval("window.__phoneTouch.snapshot()")
+    );
     const steadyPoint = async (selector: string) => {
-      await waitFor(() => client.eval<boolean>("!window.__phoneTouch.scrolling"), `scrolling to end before tapping ${selector}`);
+      await waitForScrollEnd(`scrolling to end before tapping ${selector}`);
       let point: { x: number; y: number } | null = null;
-      await waitFor(async () => {
+      await waitForTouch(async () => {
         const prev = point;
         point = await hitPoint(selector);
-        return Boolean(point && prev && point.x === prev.x && point.y === prev.y);
-      }, `steady tap target ${selector}`);
+        if (!point || !prev || point.x !== prev.x || point.y !== prev.y) return false;
+        return client.eval<boolean>("!window.__phoneTouch.blocked()");
+      }, `steady tap target ${selector}`, 12_000, () => client.eval("window.__phoneTouch.snapshot()"));
       return point as unknown as { x: number; y: number };
     };
     type TapRecord = { touchends: number; clicks: number; missed: string[] };
@@ -1356,19 +1520,16 @@ describeBrowser("React local console (real headless Chrome)", () => {
     // all; once the target got its click, wait for the effect instead of undoing it.
     const tap = async (selector: string, done: () => Promise<boolean>) => {
       await client.eval(`window.__phoneTouch.tap = { selector: ${JSON.stringify(selector)}, touchends: 0, clicks: 0, missed: [] }`);
-      for (let attempt = 0; attempt < 3; attempt++) {
-        const point = await steadyPoint(selector);
-        if ((await tapRecord()).clicks) break;
-        await client.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [point] });
-        await client.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
-        const clicked = await waitFor(async () => (await tapRecord()).clicks > 0, `click from tapping ${selector}`, 3000).then(() => true, () => false);
-        if (clicked) break;
-        const record = await tapRecord();
-        if (record.missed.length) throw new Error(`tap on ${selector} clicked something else: ${JSON.stringify(record)}`);
-      }
-      const record = await tapRecord();
-      if (record.clicks !== 1) throw new Error(`expected one click from tapping ${selector}: ${JSON.stringify(record)}`);
-      await waitFor(done, `touch effect for ${selector}`);
+      await runTouchTap({
+        steadyPoint: () => steadyPoint(selector),
+        tapRecord,
+        dispatch: async (point) => {
+          await client.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [point] });
+          await client.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+        },
+        waitClick: () => waitForTouch(async () => (await tapRecord()).clicks > 0, `click from tapping ${selector}`, 3000),
+        waitEffect: () => waitForTouch(done, `touch effect for ${selector}`)
+      });
     };
     const open = async (review: string, id: string) => {
       await client.eval(`document.querySelector(${JSON.stringify(review)}).scrollIntoView({ block: 'center' })`);
@@ -1413,6 +1574,45 @@ describeBrowser("React local console (real headless Chrome)", () => {
       else await clickElement(client, selector);
     };
 
+    let detachedScrollId = 0;
+    if (input === "touch") {
+      const detached = await client.eval<{ id: number; blocked: boolean; connected: boolean; sawEnd: boolean }>(`new Promise((resolve) => {
+        const scroller = document.createElement("div");
+        scroller.style.cssText = "position:fixed;width:20px;height:20px;overflow:auto;top:0;left:0";
+        scroller.innerHTML = "<div style=height:200px></div>";
+        document.body.appendChild(scroller);
+        scroller.addEventListener("scroll", () => {
+          scroller.remove();
+          setTimeout(() => {
+            const state = window.__phoneTouch.snapshot();
+            const id = state.active.find((target) => !target.connected)?.id;
+            resolve({ id, blocked: window.__phoneTouch.blocked(), connected: scroller.isConnected,
+              sawEnd: state.history.some((event) => event.id === id && event.type === "scrollend") });
+          }, 250);
+        }, { once: true });
+        scroller.scrollTop = 100;
+      })`);
+      expect(detached).toEqual({ id: expect.any(Number), blocked: false, connected: false, sawEnd: false });
+      detachedScrollId = detached.id;
+      await waitForScrollEnd("detached scroller does not block a tap");
+
+      const connected = await client.eval<{ active: boolean; unrelatedEnd: boolean; ended: boolean }>(`(() => {
+        const scroller = document.createElement("div");
+        const other = document.createElement("div");
+        document.body.append(scroller, other);
+        scroller.dispatchEvent(new Event("scroll"));
+        const active = window.__phoneTouch.blocked();
+        other.dispatchEvent(new Event("scrollend"));
+        const unrelatedEnd = window.__phoneTouch.blocked();
+        scroller.dispatchEvent(new Event("scrollend"));
+        const ended = window.__phoneTouch.blocked();
+        scroller.remove();
+        other.remove();
+        return { active, unrelatedEnd, ended };
+      })()`);
+      expect(connected).toEqual({ active: true, unrelatedEnd: true, ended: false });
+    }
+
     await open(reviewAt(pending.findIndex((item) => item.id === approved.id)), approved.id);
     const geometry = await client.eval<{ top: number; height: number; scrollHeight: number; horizontal: boolean; footerBelow: boolean; overflow: string }>(`(() => {
       const sheet = document.querySelector('[data-slot="sheet-content"]');
@@ -1446,6 +1646,9 @@ describeBrowser("React local console (real headless Chrome)", () => {
     expect((await readQueue()).pendingRequests.map(({ id }) => id)).toEqual([denied.id]);
 
     await open(reviewAt(0), denied.id);
+    if (input === "touch") {
+      expect(await client.eval<boolean>(`window.__phoneTouch.snapshot().active.some((target) => target.id === ${detachedScrollId} && !target.connected)`)).toBe(true);
+    }
     expect(await hitPoint(buttonAt(3))).toBeNull();
     await activateFooter(buttonAt(3), postsSent(posts.length));
     await waitFor(async () => (await readQueue()).requests.some((item) => item.id === denied.id && item.state === "denied"), "phone denial persisted");
@@ -1459,6 +1662,20 @@ describeBrowser("React local console (real headless Chrome)", () => {
       { path: `/api/requests/${approved.id}/approve`, body: { mode: "per-transaction", agentScope: "same-agent" } },
       { path: `/api/requests/${denied.id}/deny`, body: {} }
     ]);
+    if (input === "touch") {
+      const trace = sanitizeScrollDiagnostics(await client.eval("window.__phoneTouch.snapshot()"));
+      process.stderr.write(`touch trace: ${JSON.stringify(trace)}\n`);
+      const history = await client.eval<Array<{ type: string; id: number; connected: boolean }>>(`(() => {
+        for (let i = 0; i < 50; i++) {
+          document.dispatchEvent(new Event("scroll"));
+          document.dispatchEvent(new Event("scrollend"));
+        }
+        return window.__phoneTouch.snapshot().history;
+      })()`);
+      expect(history).toHaveLength(80);
+      expect(history.at(-1)).toMatchObject({ type: "scrollend", connected: true });
+      expect(history.at(-1)?.id).toBe(history.at(-2)?.id);
+    }
   }, 45_000);
 
   it.each(["wheel", "touch", "keyboard"])("keeps the named Allow for choices reachable at 320 by 200 by %s", async (input) => {
@@ -4247,7 +4464,7 @@ async function openSingleValueForm(client: Cdp, nameSelector: string): Promise<v
 }
 
 async function pressCredentialKey(client: Cdp, key: string, windowsVirtualKeyCode: number): Promise<void> {
-  const event = { key, code: key, windowsVirtualKeyCode };
+  const event = { key, code: key === " " ? "Space" : key, windowsVirtualKeyCode };
   await client.send("Input.dispatchKeyEvent", key === "Enter"
     ? { ...event, type: "keyDown", text: "\r", unmodifiedText: "\r" }
     : { ...event, type: "rawKeyDown" });
@@ -4303,7 +4520,7 @@ function credentialFixtureControls(client: Cdp, nativeShell: boolean) {
   };
 }
 
-async function mockAddCredentialConsole(client: Cdp, nativeShell: boolean, height: number) {
+async function mockAddCredentialConsole(client: Cdp, nativeShell: boolean, height: number, route = "/credentials", state = sampleState, blockPosts = false) {
   const origin = "http://credential-dialog.test";
   const build = path.join(repoRoot, "dist/console-ui");
   const assetTypes: Record<string, string> = {
@@ -4312,6 +4529,7 @@ async function mockAddCredentialConsole(client: Cdp, nativeShell: boolean, heigh
   const posts: Array<{ id: string; body?: string }> = [];
   const unexpected: string[] = [];
   let refreshes = 0;
+  let refreshFails = false;
   const fulfill = (requestId: string, responseCode: number, contentType: string, body: Buffer) =>
     client.send("Fetch.fulfillRequest", {
       requestId,
@@ -4328,8 +4546,10 @@ async function mockAddCredentialConsole(client: Cdp, nativeShell: boolean, heigh
     window.SGW_CONSOLE_LIVE = true;
     // Keep the state GET count specific to the initial load and the submit's refresh.
     const setInterval = window.setInterval.bind(window);
-    window.setInterval = (callback, delay, ...args) =>
-      delay === 5000 ? 0 : setInterval(callback, delay, ...args);
+    window.setInterval = (callback, delay, ...args) => {
+      if (delay === 5000) { window.__sgwTestRefresh = callback; return 0; }
+      return setInterval(callback, delay, ...args);
+    };
   ` });
   await client.send("Fetch.enable", { patterns: [{ urlPattern: "*" }] });
   client.on((message) => {
@@ -4342,11 +4562,15 @@ async function mockAddCredentialConsole(client: Cdp, nativeShell: boolean, heigh
     void (async () => {
       if (url.origin === origin && url.pathname === "/api/secrets" && request.method === "POST") {
         posts.push({ id: requestId, body: request.postData });
+        if (blockPosts) {
+          unexpected.push("POST /api/secrets");
+          await client.send("Fetch.failRequest", { requestId, errorReason: "BlockedByClient" });
+        }
         return;
       }
       if (url.origin === origin && request.method === "GET") {
         if (url.pathname === "/api/state") {
-          await reply(requestId, 200, sampleState);
+          await reply(requestId, refreshFails ? 500 : 200, refreshFails ? { error: "Synthetic refresh failure" } : state);
           refreshes++;
           return;
         }
@@ -4354,7 +4578,7 @@ async function mockAddCredentialConsole(client: Cdp, nativeShell: boolean, heigh
           await fulfill(requestId, 204, "image/x-icon", Buffer.alloc(0));
           return;
         }
-        if (url.pathname === "/credentials") {
+        if (url.pathname === route) {
           await fulfill(requestId, 200, "text/html", readFileSync(path.join(build, "index.html")));
           return;
         }
@@ -4368,8 +4592,8 @@ async function mockAddCredentialConsole(client: Cdp, nativeShell: boolean, heigh
       await client.send("Fetch.failRequest", { requestId, errorReason: "BlockedByClient" });
     })().catch((error: unknown) => unexpected.push(String(error)));
   });
-  await client.send("Page.navigate", { url: `${origin}/credentials${nativeShell ? "?native-shell=1" : ""}` });
-  return { posts, unexpected, reply, get refreshes() { return refreshes; } };
+  await client.send("Page.navigate", { url: `${origin}${route}${nativeShell ? "?native-shell=1" : ""}` });
+  return { posts, unexpected, reply, failRefresh() { refreshFails = true; }, get refreshes() { return refreshes; } };
 }
 
 async function sendCdpSetup(
@@ -4534,6 +4758,198 @@ async function credentialNames(client: Cdp): Promise<string[]> {
 
 async function firstCredentialName(client: Cdp): Promise<string> {
   return client.eval<string>("document.querySelector('[data-credential-name]')?.textContent?.trim() || ''");
+}
+
+type TouchRecord = { touchends: number; clicks: number; missed: string[] };
+type WaitFailure = { type: string; pollingErrors: number; pollingTypes: string[] };
+
+function summarizeWaitFailure(error: unknown): WaitFailure {
+  const message = error instanceof Error ? error.message : "";
+  const count = message.match(/; errorCount=(\d+); errors=(\[[^\]]*\]); diagnostics=/);
+  let types: string[] = [];
+  if (count) {
+    try {
+      const parsed: unknown = JSON.parse(count[2]);
+      if (Array.isArray(parsed)) types = parsed.filter((item): item is string =>
+        typeof item === "string" && ["Error", "TypeError", "RangeError", "non-Error"].includes(item)).slice(-5);
+    } catch { /* Keep the error type when the diagnostic is malformed. */ }
+  }
+  return { type: safeErrorType(error), pollingErrors: count ? Number(count[1]) : 0, pollingTypes: types };
+}
+
+async function runTouchTap(io: {
+  steadyPoint: () => Promise<{ x: number; y: number }>;
+  tapRecord: () => Promise<TouchRecord>;
+  dispatch: (point: { x: number; y: number }) => Promise<void>;
+  waitClick: () => Promise<void>;
+  waitEffect: () => Promise<void>;
+  report?: (failures: WaitFailure[]) => void;
+}): Promise<void> {
+  const failures: WaitFailure[] = [];
+  try {
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const point = await io.steadyPoint();
+      if ((await io.tapRecord()).clicks) break;
+      await io.dispatch(point);
+      try {
+        await io.waitClick();
+        break;
+      } catch (error) {
+        failures.push(summarizeWaitFailure(error));
+      }
+      const record = await io.tapRecord();
+      if (record.missed.length) throw new Error(`touch clicked something else; missed=${record.missed.length}`);
+    }
+    const record = await io.tapRecord();
+    if (record.clicks !== 1) throw new Error(`expected one touch click; clicks=${record.clicks}; missed=${record.missed.length}`);
+    await io.waitEffect();
+  } finally {
+    if (failures.length) {
+      try {
+        (io.report ?? ((items) => process.stderr.write(`touch click wait failures: ${JSON.stringify(items)}\n`)))(failures);
+      } catch { /* Reporting must not replace the actual test result. */ }
+    }
+  }
+}
+
+it("reports bounded polling errors on timeout and recovery without error messages", async () => {
+  const secret = "synthetic-secret-marker";
+  let attempts = 0;
+  let message = "";
+  try {
+    await waitForTouch(() => { attempts++; throw new Error(secret); }, secret, 380,
+      async () => ({ active: [{ id: 1, name: secret, slot: secret, connected: true }], history: [{ type: secret }] }));
+  } catch (error) { message = String(error); }
+  expect(message).toContain(`errorCount=${attempts}`);
+  expect(message).toContain('"id":1');
+  expect(message).toContain('"connected":true');
+  expect(message).not.toContain(secret);
+  const match = message.match(/errors=(\[.*?\]); diagnostics=/);
+  expect(JSON.parse(match![1])).toHaveLength(Math.min(attempts, 5));
+
+  expect(safeTouchLabel(secret)).toBe("condition");
+  expect(safeTouchLabel("phone queue")).toBe("condition");
+  expect(safeTouchLabel(`touch effect for ${secret}`)).toBe("touch effect");
+  expect(safeTouchLabel("detached scroller does not block a tap")).toBe("detached scroller does not block a tap");
+  let effectMessage = "";
+  try { await waitForTouch(() => false, `touch effect for ${secret}`, 0); }
+  catch (error) { effectMessage = String(error); }
+  expect(effectMessage).toContain("timeout waiting for touch effect;");
+  expect(effectMessage).not.toContain(secret);
+  let reporterCalls = 0;
+  let conditionCalls = 0;
+  await waitForTouch(() => { if (++conditionCalls === 1) throw new Error(secret); return true; }, "phone queue", 1000,
+    undefined, () => { reporterCalls++; throw new Error(secret); });
+  expect(conditionCalls).toBe(2);
+  expect(reporterCalls).toBe(1);
+  expect(JSON.stringify(sanitizeScrollDiagnostics({ active: [{ id: 1, name: secret, slot: secret, connected: true }], history: [{ type: secret }] }))).not.toContain(secret);
+  let calls = 0;
+  const recovered: Array<{ count: number; errors: string[] }> = [];
+  await waitForTouch(() => { if (++calls <= 2) throw new TypeError(secret); return true; }, "recovery", 1000,
+    undefined, (info) => recovered.push(info));
+  expect(recovered).toEqual([{ count: 2, errors: ["TypeError", "TypeError"] }]);
+  expect(JSON.stringify(recovered)).not.toContain(secret);
+
+});
+
+it.each(["delayed click", "steady error", "record error", "report error", "report success", "dispatch error", "dispatch initial", "missed click"])('reports prior click waits on %s', async (scenario) => {
+  const secret = "synthetic-secret-marker";
+  const original = new Error(secret);
+  const reports: WaitFailure[][] = [];
+  let points = 0;
+  let records = 0;
+  let dispatches = 0;
+  const io = {
+    steadyPoint: async () => {
+      if (++points === 2 && (scenario === "steady error" || scenario === "report error")) throw original;
+      return { x: 1, y: 1 };
+    },
+    tapRecord: async () => {
+      records++;
+      if (records === 3 && scenario === "record error") throw original;
+      return { touchends: 1, clicks: records >= 3 && scenario !== "dispatch error" ? 1 : 0, missed: records === 2 && scenario === "missed click" ? ["other"] : [] };
+    },
+    dispatch: async () => { dispatches++; if ((dispatches === 2 && scenario === "dispatch error") || (dispatches === 1 && scenario === "dispatch initial")) throw original; },
+    waitClick: async () => { throw new Error(`timeout; errorCount=7; errors=["TypeError","Error"]; diagnostics=undefined ${secret}`); },
+    waitEffect: async () => {},
+    report: (items: WaitFailure[]) => { reports.push(items); if (scenario === "report error" || scenario === "report success") throw new Error("report failed"); }
+  };
+  if (scenario === "delayed click" || scenario === "report success") await runTouchTap(io);
+  else if (scenario === "missed click") await expect(runTouchTap(io)).rejects.toThrow("clicked something else");
+  else await expect(runTouchTap(io)).rejects.toBe(original);
+  expect(dispatches).toBe(scenario === "dispatch error" ? 2 : 1);
+  expect(reports).toEqual(scenario === "dispatch initial" ? [] : [[{ type: "Error", pollingErrors: 7, pollingTypes: ["TypeError", "Error"] }]]);
+  expect(JSON.stringify(reports)).not.toContain(secret);
+});
+
+function safeErrorType(error: unknown): string {
+  if (error instanceof TypeError) return "TypeError";
+  if (error instanceof RangeError) return "RangeError";
+  if (error instanceof Error) return "Error";
+  return "non-Error";
+}
+
+function sanitizeScrollDiagnostics(value: unknown): unknown {
+  if (!value || typeof value !== "object") return undefined;
+  const data = value as Record<string, unknown>;
+  const entries = (items: unknown, limit: number) => Array.isArray(items) ? items.slice(-limit).map((item: unknown) => {
+    const event = item && typeof item === "object" ? item as Record<string, unknown> : {};
+    return { id: typeof event.id === "number" && Number.isSafeInteger(event.id) ? event.id : null,
+      type: event.type === "scroll" || event.type === "scrollend" ? event.type : null,
+      name: event.name === "document" ? "document" : "element",
+      slot: event.slot === "sheet-content" ? "sheet-content" : null,
+      connected: event.connected === true };
+  }) : [];
+  return { active: entries(data.active, 80), history: entries(data.history, 80) };
+}
+
+function safeTouchLabel(label: string): string {
+  if (label.startsWith("scrolling to end before tapping")) return "scrolling to end before tapping";
+  if (label.startsWith("steady tap target")) return "steady tap target";
+  if (label.startsWith("click from tapping")) return "click from tapping";
+  if (label.startsWith("touch effect for")) return "touch effect";
+  if (label === "detached scroller does not block a tap") return label;
+  return "condition";
+}
+
+async function waitForTouch(
+  cond: () => Promise<unknown> | unknown,
+  label: string,
+  ms = 12_000,
+  diagnostics?: () => Promise<unknown>,
+  reportRecovery: (info: { count: number; errors: string[] }) => void = (info) => {
+    process.stderr.write(`polling recovered after errors: ${JSON.stringify(info)}\n`);
+  }
+): Promise<void> {
+  const start = performance.now();
+  const errors: string[] = [];
+  let errorCount = 0;
+  for (;;) {
+    let satisfied = false;
+    try {
+      satisfied = Boolean(await cond());
+    } catch (error) {
+      errorCount++;
+      errors.push(safeErrorType(error));
+      if (errors.length > 5) errors.shift();
+    }
+    if (satisfied) {
+      if (errorCount) {
+        try { reportRecovery({ count: errorCount, errors }); } catch { /* Diagnostics cannot change the outcome. */ }
+      }
+      return;
+    }
+    if (performance.now() - start > ms) {
+      let details: unknown;
+      try {
+        details = sanitizeScrollDiagnostics(await diagnostics?.());
+      } catch (error) {
+        details = `diagnostics failed: ${safeErrorType(error)}`;
+      }
+      throw new Error(`timeout waiting for ${safeTouchLabel(label)}; errorCount=${errorCount}; errors=${JSON.stringify(errors)}; diagnostics=${JSON.stringify(details)}`);
+    }
+    await delay(60);
+  }
 }
 
 async function waitFor(cond: () => Promise<unknown> | unknown, label: string, ms = 12_000): Promise<void> {

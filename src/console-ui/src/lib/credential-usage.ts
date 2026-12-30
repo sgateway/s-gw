@@ -27,11 +27,7 @@ export function classifyUsage(
   }
 
   if (usage.useCount === 0) {
-    // Only call it "never used" when the history reaches back to when the credential was added.
-    if (usage.historyCoversLifetime) {
-      return { status: "never-used", label: `Never used (added ${dayLabel(credential.createdAt)})`, daysSinceUse: null };
-    }
-    return { status: "no-use-recorded", label: `No use recorded since ${dayLabel(usage.recordedSince)}`, daysSinceUse: null };
+    return { status: "no-use-recorded", label: "No retained use record", daysSinceUse: null };
   }
 
   return activeOrStale(usage, staleDays, now);
@@ -40,13 +36,14 @@ export function classifyUsage(
 function activeOrStale(usage: CredentialUsageRecord, staleDays: number, now: number) {
   const last = usage.lastUsedAt ? Date.parse(usage.lastUsedAt) : Number.NaN;
   if (!Number.isFinite(last)) {
-    return { status: "active" as const, label: "Used, date not recorded", daysSinceUse: null };
+    return { status: "active" as const, label: "Recorded use, date unavailable", daysSinceUse: null };
   }
-  const days = Math.max(0, Math.floor((now - last) / DAY_MS));
+  if (last > now) return { status: "active" as const, label: "Recorded use has a future date", daysSinceUse: null };
+  const days = Math.floor((now - last) / DAY_MS);
   if (days >= staleDays) {
-    return { status: "stale" as const, label: `Not used in ${days} day${days === 1 ? "" : "s"}`, daysSinceUse: days };
+    return { status: "stale" as const, label: `Last recorded use ${days} day${days === 1 ? "" : "s"} ago`, daysSinceUse: days };
   }
-  return { status: "active" as const, label: days === 0 ? "Used today" : `Used ${days} day${days === 1 ? "" : "s"} ago`, daysSinceUse: days };
+  return { status: "active" as const, label: days === 0 ? "Recorded use today" : `Recorded use ${days} day${days === 1 ? "" : "s"} ago`, daysSinceUse: days };
 }
 
 export function buildUsageRows(
@@ -111,4 +108,30 @@ export function dayLabel(value: string | null | undefined): string {
   const parsed = new Date(value);
   if (!Number.isFinite(parsed.getTime())) return "unknown date";
   return parsed.toISOString().slice(0, 10);
+}
+
+export function possibleMatches(handles: HandleSummary[]): Map<string, HandleSummary[]> {
+  const groups = new Map<string, HandleSummary[]>();
+  for (const handle of handles) {
+    if (handle.demo || !handle.name.trim()) continue;
+    const key = JSON.stringify([handle.name.trim().toLowerCase(), handle.type, handle.provider || "", handle.backend || ""]);
+    const group = groups.get(key) || [];
+    group.push(handle);
+    groups.set(key, group);
+  }
+  const matches = new Map<string, HandleSummary[]>();
+  for (const group of groups.values()) {
+    if (group.length < 2) continue;
+    for (const handle of group) matches.set(handle.handle, group.filter((other) => other.handle !== handle.handle));
+  }
+  return matches;
+}
+
+export function expirationStatus(value: string | undefined, today = new Date()): "expired" | "current" | "missing" | "invalid" {
+  if (!value) return "missing";
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return "invalid";
+  const parsed = new Date(`${value}T00:00:00.000Z`);
+  if (!Number.isFinite(parsed.getTime()) || parsed.toISOString().slice(0, 10) !== value) return "invalid";
+  const localDay = [today.getFullYear(), String(today.getMonth() + 1).padStart(2, "0"), String(today.getDate()).padStart(2, "0")].join("-");
+  return value < localDay ? "expired" : "current";
 }
