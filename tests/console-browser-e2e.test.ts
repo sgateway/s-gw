@@ -3930,13 +3930,15 @@ describeBrowser("React local console (real headless Chrome)", () => {
   it("shows the Issues tab, previews a GitHub submission, marks it opened and then submitted", async () => {
     process.env.SGW_MASTER_PASSPHRASE = "browser react passphrase";
     const store = new SecretStore(tmpHome);
+    const longText = Array.from({ length: 28 }, (_, i) => `Line ${i} says the approval list flickers when it refreshes quickly.`).join("\n").slice(0, 1900);
     const filed = await store.fileIssueReport({
       kind: "fix",
       title: "Approval sheet closes before the decision is saved",
-      whatHappened: "The sheet closed and the request stayed pending.",
-      stepsToReproduce: "1. Open a pending request. 2. Choose Allow once.",
-      expected: "The request is approved.",
-      actual: "The request is still pending."
+      whatHappened: `The sheet closed and the request stayed pending.\n${longText}`.slice(0, 1990),
+      stepsToReproduce: longText,
+      expected: longText.slice(0, 990),
+      actual: longText.slice(0, 990),
+      tried: longText.slice(0, 990)
     }, { agentName: "Codex" });
     await store.fileIssueReport({
       kind: "feature",
@@ -3965,6 +3967,14 @@ describeBrowser("React local console (real headless Chrome)", () => {
     expect(await cdp.eval<string>("document.querySelector('[data-issue-preview-warning]').textContent")).toMatch(/GitHub issues are public/);
     expect(await cdp.eval<string>("document.querySelector('[data-issue-preview-title]').textContent")).toBe("Fix: Approval sheet closes before the decision is saved");
     const body = await cdp.eval<string>("document.querySelector('[data-issue-preview-body]').value");
+    const fullBody = await cdp.eval<string>("document.querySelector('[data-issue-preview-full-body]').value");
+    expect(fullBody.length).toBeGreaterThan(body.length);
+    expect(fullBody).toContain(longText.slice(-50));
+    expect(await cdp.eval<string>("document.querySelector('[data-issue-preview]').textContent")).toMatch(/sends its title and body.*before you submit/);
+    await cdp.eval("Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: async (text) => { window.__copiedIssue = text; } } })");
+    await clickElement(cdp, "[data-issue-copy-body]");
+    await waitFor(() => cdp!.eval<boolean>("typeof window.__copiedIssue === 'string'"), "full issue copied");
+    expect(await cdp.eval<string>("window.__copiedIssue")).toBe(fullBody);
     expect(body).toContain("The sheet closed and the request stayed pending.");
     expect(body).toMatch(/Filed from s-gw \S+ on \S+/);
     expect(body).not.toContain("Codex");

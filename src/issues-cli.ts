@@ -9,7 +9,7 @@ import {
   type IssueReportInput,
   type IssueReportStatus
 } from "./issue-report.js";
-import { IssueSubmitRefused } from "./issue-submit.js";
+import { IssueSubmitRefused, type IssueSubmission } from "./issue-submit.js";
 import type { SecretStore } from "./store.js";
 
 type Flags = Record<string, string | boolean | string[]>;
@@ -35,7 +35,7 @@ export async function handleIssuesCommand(store: SecretStore, args: string[], fl
 
   // never let a help flag fall through into a write
   if (!sub || sub === "help" || flags.help !== undefined || target === "-h") {
-    process.stdout.write(`s-gw issues: local fix and feature requests. s-gw never sends them anywhere itself.\n\n${ISSUES_HELP}`);
+    process.stdout.write(`s-gw issues: local fix and feature requests. Opening a GitHub draft sends its title and body to GitHub.\n\n${ISSUES_HELP}`);
     return;
   }
 
@@ -83,7 +83,6 @@ export async function handleIssuesCommand(store: SecretStore, args: string[], fl
 
   if (sub === "submit") {
     if (!target) throw new Error("issues submit requires an issue id.");
-    await confirmAtTerminal(target, "open it as a GitHub draft");
     await openSubmission(store, target);
     return;
   }
@@ -133,6 +132,9 @@ async function confirmAtTerminal(id: string, action: string): Promise<void> {
 // Opens the prefilled GitHub draft. The person reviews it there and submits it under their
 // own account, then confirms with `issues status ID submitted` or `issues link`.
 async function openSubmission(store: SecretStore, id: string): Promise<void> {
+  if (!process.stdin.isTTY || !process.stdout.isTTY) {
+    throw new Error("To open it as a GitHub draft, run this in an interactive terminal and confirm it, or use the Issues tab in the s-gw console. Non-interactive runs are refused so a script cannot do it by accident.");
+  }
   let submission;
   try {
     submission = await store.prepareIssueSubmission(id);
@@ -142,11 +144,16 @@ async function openSubmission(store: SecretStore, id: string): Promise<void> {
     process.exitCode = 1;
     return;
   }
-  process.stderr.write(`${submission.warning}\n${submission.trimmed ? "The body was trimmed to fit a GitHub link. Use `s-gw issues export` for the full text.\n" : ""}`);
+  process.stderr.write(submissionReview(submission));
+  await confirmAtTerminal(id, "open it as a GitHub draft");
   process.stdout.write(`${submission.url}\n`);
   openInBrowser(submission.url);
   await store.markIssueOpened(id);
   process.stderr.write("After you submit it on GitHub, run `s-gw issues link ID URL` or confirm it in the console.\n");
+}
+
+export function submissionReview(submission: IssueSubmission): string {
+  return `${submission.warning}\nOpening the link sends its title and body to GitHub before you submit the issue.\nTitle:\n${submission.title}\nFull body:\n${submission.fullBody}\n${submission.trimmed ? `The link contains this trimmed body:\n${submission.body}\nUse s-gw issues export for the full text.\n` : ""}`;
 }
 
 function openInBrowser(url: string): void {

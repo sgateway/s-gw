@@ -8,6 +8,7 @@ import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js"
 import { startConsoleServer, type RunningConsoleServer } from "../src/console-server.js";
 import { ISSUE_REPORT_GUIDANCE } from "../src/issue-report.js";
 import { IssueSubmitRefused } from "../src/issue-submit.js";
+import { submissionReview } from "../src/issues-cli.js";
 import { SecretStore } from "../src/store.js";
 
 const repoRoot = process.cwd();
@@ -72,6 +73,14 @@ function cli(args: string[], input?: string) {
 }
 
 describe("s-gw issues CLI", () => {
+  it("shows the full and transmitted text before opening a trimmed draft", () => {
+    const fullBody = "A long issue paragraph. ".repeat(500) + " END OF FULL BODY";
+    const body = "A long issue paragraph.\n[trimmed]";
+    const review = submissionReview({ title: "Fix: synthetic", body, fullBody, trimmed: true, url: "https://github.com/example", warning: "GitHub issues are public." });
+    expect(review).toContain(fullBody);
+    expect(review).toContain(body);
+    expect(review).toMatch(/sends its title and body to GitHub before you submit/);
+  });
   it("keeps the missing issue error text", () => {
     const result = cli(["issues", "show", "rpt_missing"]);
     expect(result.status).toBe(1);

@@ -415,8 +415,8 @@ function SubmitPreviewDialog({ preview, onCancel, onConfirm }: { preview: Previe
         {submission ? (
           <div className="space-y-3">
             <p className="text-sm">
-              This opens a new issue on <span className="font-medium">github.com/sgateway/s-gw</span> with exactly this text.
-              Nothing is posted until you click Submit on GitHub.
+              Opening the link sends its title and body to <span className="font-medium">github.com/sgateway/s-gw</span> before you submit the issue.
+              Nothing is posted as an issue until you click Submit on GitHub.
             </p>
             <div>
               <h3 className="text-sm font-medium">Title</h3>
@@ -427,9 +427,10 @@ function SubmitPreviewDialog({ preview, onCancel, onConfirm }: { preview: Previe
               <Textarea readOnly value={submission.body} rows={12} className="mt-1 font-mono text-xs" aria-label="Issue body" data-issue-preview-body />
             </div>
             {submission.trimmed ? (
-              <p className="text-sm text-amber-500" data-issue-preview-trimmed>
-                The body was trimmed to fit a GitHub link. Copy the full body and paste it on GitHub if you want all of it.
-              </p>
+              <div data-issue-preview-trimmed>
+                <p className="text-sm text-amber-500">The body above is trimmed to fit the link. Review the full body below before copying it to GitHub.</p>
+                <Textarea readOnly value={submission.fullBody} rows={12} className="mt-1 font-mono text-xs" aria-label="Full issue body" data-issue-preview-full-body />
+              </div>
             ) : null}
           </div>
         ) : null}
