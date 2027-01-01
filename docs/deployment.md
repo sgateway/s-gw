@@ -257,7 +257,7 @@ s-gw approval policy add \
   --priority 10
 ```
 
-Policy rules can match credential handles, types, providers, minimum severity, agent names, action kinds, commands, injected environment names, working directories, SSH targets, and SSH ports. `allow` skips the approval popup for matching requests, `ask` keeps the normal approval/grant flow, and `deny` blocks matching requests before local execution.
+Policy rules can match credential handles, types, providers, minimum severity, agent names, action kinds, commands, injected environment names, working directories, SSH targets, and SSH ports. `allow` skips the approval popup for matching requests, `ask` keeps the normal approval/grant flow, and `deny` blocks matching requests before local execution. Agent-specific automatic approvals require a configured or detected agent name; an inferred name can still be shown and matched by `ask` or `deny` rules. Configured names are self-declared and do not verify caller identity.
 
 Run the browser console in the foreground when needed:
 

@@ -1,4 +1,4 @@
-import { spawn, type ChildProcess } from "node:child_process";
+import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
@@ -113,6 +113,20 @@ it("summarizes repeated browser steps and keeps only the latest 15", async () =>
   expect(browserSteps).toHaveLength(15);
   expect(formatBrowserSteps()).not.toContain("step 4:");
   expect(formatBrowserSteps()).toMatch(/step 19: \d+ms \(3 times\)/);
+});
+
+it.skipIf(process.platform === "win32")("cleans up a child after its browser parent exits", async () => {
+  const script = `require('node:child_process').spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)', '--', process.argv[1]], {stdio: 'ignore'}); setTimeout(() => process.exit(0), 300)`;
+  chrome = spawn(process.execPath, ["-e", script, "--", `--user-data-dir=${profileDir}`], { detached: true, stdio: "ignore" });
+  const parent = chrome;
+  try {
+    await waitFor(() => profileProcesses(profileDir).some((pid) => pid !== parent.pid), "test child started");
+    if (parent.exitCode === null) await new Promise<void>((resolve) => parent.once("exit", () => resolve()));
+    await stopChrome();
+    expect(profileProcesses(profileDir)).toEqual([]);
+  } finally {
+    if (parent.pid) { try { process.kill(-parent.pid, "SIGKILL"); } catch {} }
+  }
 });
 
 describeBrowser("React local console (real headless Chrome)", () => {
@@ -4433,7 +4447,7 @@ async function launchChromeOnce(url: string, browserOptions: boolean | string[])
       ...browserArgs,
       "about:blank"
     ],
-    { stdio: ["ignore", "ignore", "pipe"] }
+    { stdio: ["ignore", "ignore", "pipe"], detached: process.platform !== "win32" }
   );
 
   const wsUrl = await waitForChromeEndpoint(chrome);
@@ -4651,18 +4665,52 @@ async function sendCdpSetup(
 async function stopChrome(ms = 3_000): Promise<void> {
   const runningChrome = chrome;
   chrome = undefined;
+  if (process.platform !== "win32" && runningChrome?.pid) {
+    try {
+      const members = profileProcessInfo(profileDir);
+      if (members.some((item) => item.group === runningChrome.pid)) {
+        try { process.kill(-runningChrome.pid, "SIGKILL"); } catch {}
+      }
+      const end = Date.now() + ms;
+      let remaining = profileProcesses(profileDir);
+      while (remaining.length && Date.now() < end) {
+        await new Promise((resolve) => setTimeout(resolve, 100));
+        remaining = profileProcesses(profileDir);
+      }
+      if (remaining.length) {
+        process.stderr.write(`Stopping ${remaining.length} remaining browser profile processes\n`);
+        for (const pid of remaining) { try { process.kill(pid, "SIGKILL"); } catch {} }
+      }
+    } catch (error) {
+      process.stderr.write(`Browser profile cleanup failed: ${String(error)}\n`);
+    }
+    return;
+  }
   if (!runningChrome || runningChrome.exitCode !== null) return;
 
   let onExit: () => void;
   const exited = new Promise<void>((resolve) => { onExit = resolve; runningChrome.once("exit", onExit); });
-  runningChrome.kill("SIGKILL");
   try {
+    runningChrome.kill("SIGKILL");
     await browserStep("Chrome shutdown", exited, ms);
   } catch {
     // A stuck exit should not prevent the remaining cleanup or the retry.
   } finally {
     runningChrome.off("exit", onExit!);
   }
+}
+
+function profileProcesses(profile: string): number[] {
+  return profileProcessInfo(profile).map((item) => item.pid);
+}
+
+function profileProcessInfo(profile: string): Array<{ pid: number; group: number }> {
+  if (!profile) return [];
+  const marker = `--user-data-dir=${profile}`;
+  return execFileSync("ps", ["-axo", "pid=,pgid=,command="], { encoding: "utf8" }).split("\n").flatMap((line) => {
+    const match = line.trim().match(/^(\d+)\s+(\d+)\s+(.*)$/);
+    return match && match[3].split(/\s+/).includes(marker) ? [{ pid: Number(match[1]), group: Number(match[2]) }] : [];
+  });
 }
 
 async function api<T = unknown>(pathName: string, body?: unknown): Promise<T> {

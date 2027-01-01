@@ -2,6 +2,12 @@
 
 Notable changes to s-gw are documented here. The project follows [Semantic Versioning](https://semver.org/) once public releases begin.
 
+## Unreleased
+
+### Approvals
+
+- Requests with an inferred agent name ask for approval again when an agent-specific rule or same-agent grant would otherwise apply. Any-agent approvals remain available.
+
 ## 0.2.1 - 2026-12-20
 
 ### Credentials
