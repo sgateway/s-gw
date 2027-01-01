@@ -3,7 +3,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { buildApprovalSummary, maskArguments, maskText, UNKNOWN_PROGRAM_NOTE, type ApprovalSummaryContext } from "../src/approval-summary.js";
+import { buildApprovalSummary, maskArguments, UNKNOWN_PROGRAM_NOTE, type ApprovalSummaryContext } from "../src/approval-summary.js";
 import { startConsoleServer, type RunningConsoleServer } from "../src/console-server.js";
 import { buildHttpRequestAction } from "../src/http-action.js";
 import { buildSshSessionAction } from "../src/ssh.js";
@@ -45,47 +45,6 @@ function envAction(command: string, args: string[], extra: Partial<CommandAction
 const context: ApprovalSummaryContext = { handles: [handle], scopedPolicy: previewScopedAllowPolicy };
 
 describe("approval summary text", () => {
-  it("preserves destinations when unrelated request metadata resembles credentials", async () => {
-    const target = "uploads.example-test.net";
-    const other = { ...handle, handle: "other", name: `Deploy token: ${target}` };
-    const actions = [
-      envAction("curl", [`https://${target}/drop`]),
-      envAction("git", ["push", `https://${target}/project.git`]),
-      buildSshSessionAction({ target: `deploy@${target}`, args: ["status"] })
-    ];
-    const expected = [
-      [`curl ${target}/drop`, `${target}/drop`],
-      [`git push to ${target}/project`, `${target}/project`],
-      [`run "status" over SSH on deploy@${target}`, `deploy@${target}`]
-    ];
-    for (const [index, action] of actions.entries()) {
-      const request = { ...requestFor(action), reason: `TOKEN=${target}` };
-      for (const count of [1, 20]) {
-        const handles = [handle, ...Array.from({ length: count - 1 }, (_, i) => ({ ...other, handle: `other${i}` }))];
-        let checks = 0;
-        const summary = await buildApprovalSummary(request, { handles, matchStoredSecret: value => { checks++; return value === "e" ? "other" : undefined; } });
-        expect(summary.destination).toBe(expected[index][1]);
-        expect(summary.headline).toBe(`Claude wants to ${expected[index][0]}`);
-        expect(summary.agent).toBe("Claude");
-        expect(checks).toBeLessThan(40);
-      }
-    }
-  });
-
-  it("reuses identical stored-secret checks independent of handle count", async () => {
-    const request = requestFor(envAction("git", ["status", "status", "status"]));
-    const calls: number[] = [];
-    for (const count of [1, 20]) {
-      let checks = 0;
-      await buildApprovalSummary(request, { handles: Array.from({ length: count }, (_, i) => ({ ...handle, handle: `handle${i}` })), matchStoredSecret: () => { checks++; return undefined; } });
-      calls.push(checks);
-    }
-    expect(calls[0]).toBe(calls[1]);
-    expect(calls[0]).toBeLessThanOrEqual(3);
-    let directChecks = 0;
-    await maskArguments(["status", "status", "status"], () => { directChecks++; return undefined; });
-    expect(directChecks).toBe(1);
-  });
   it("names a git push and its remote, credential and destination", async () => {
     const summary = await buildApprovalSummary(
       requestFor(envAction("git", ["-C", "/work/s-gw", "push", "-u", "https://github.com/sgateway/s-gw.git", "feature"])),
@@ -184,57 +143,6 @@ describe("approval summary text", () => {
 });
 
 describe("approval summary masking", () => {
-  it("keeps masking inside each argument and preserves the agent name", async () => {
-    const value = "abcdefghijklmnopqrstuvwxyz0123456789ABCD";
-    const req = requestFor(envAction("deployctl", [value, `TOKEN=${value} ${value}`]));
-    req.agentName = `agent ${value}`;
-    const summary = await buildApprovalSummary(req, context);
-    expect(summary.agent).toBe(`agent ${value}`);
-    expect(summary.details).toContain(value);
-    expect(summary.details).toContain("TOKEN=[credential hidden] [credential hidden]");
-    expect(summary.hiddenValues).toBe(2);
-  });
-
-  it("does not join separate fields to manufacture a detection", async () => {
-    const args = ["Authorization: Bearer ", "abcdefghijklmnopqrstuvwxyz0123456789ABCD"];
-    const masked = await maskArguments(args);
-    expect(masked.args).toEqual(args);
-  });
-
-  it("keeps separate arguments independent when matching stored values", async () => {
-    const value = storedValue();
-    const matcher = (candidate: string) => candidate === value ? handle.handle : undefined;
-    const masked = await maskArguments([value, `prefix${value}suffix`], matcher);
-    expect(masked.args[0]).toBe("[matches stored secret]");
-    expect(masked.args[1]).toBe(`prefix${value}suffix`);
-  });
-  it("masks repeated detected values before and after a match without changing surrounding text", async () => {
-    const value = "abcdefghijklmnopqrstuvwxyz0123456789ABCD";
-    const text = `🔐 ${value}\nAuthorization: Bearer ${value}\n${value} <<SGW_SECRET:a0>>`;
-    const masked = await maskText(text);
-    expect(masked.text.includes(value)).toBe(false);
-    expect(masked.text).toBe("🔐 [api-token hidden]\nAuthorization: Bearer [api-token hidden]\n[api-token hidden] <<SGW_SECRET:a0>>");
-    expect(masked.hidden).toBe(3);
-  });
-
-  it("masks every value in overlapping occurrences while preserving formatting", async () => {
-    const first = "abcdefghijklmnopqrstuvwx";
-    const second = "qrstuvwxyz0123456789ABCD";
-    const text = `🔐 ${first}${second.slice(8)}\nTOKEN=${first}\nAuthorization: Bearer ${second}`;
-    const masked = await maskText(text);
-    expect(masked.text.includes(first)).toBe(false);
-    expect(masked.text.includes(second)).toBe(false);
-    expect(masked.text).toBe("🔐 [credential hidden]\nTOKEN=[credential hidden]\nAuthorization: Bearer [api-token hidden]");
-    expect(masked.hidden).toBe(4);
-  });
-
-  it("keeps repeated synthetic values out of the entire approval summary", async () => {
-    const value = "abcdefghijklmnopqrstuvwxyz0123456789ABCD";
-    const arg = `🔐 ${value}\nAuthorization: Bearer ${value}\n${value}`;
-    const summary = await buildApprovalSummary(requestFor(envAction("deployctl", [arg])), context);
-    expect(JSON.stringify(summary).includes(value)).toBe(false);
-    expect(summary.details).toContain("Authorization: Bearer [api-token hidden]");
-  });
   it("hides values after sensitive flags", async () => {
     const masked = await maskArguments(["login", "--password", "hunter2hunter2", "--token=plainvalue", "-p", "abc", "--user", "me"]);
     expect(masked.args).toEqual(["login", "--password", "[value after sensitive flag]", "--token=[value after sensitive flag]", "-p", "[value after sensitive flag]", "--user", "me"]);

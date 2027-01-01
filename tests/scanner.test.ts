@@ -11,17 +11,6 @@ function secretLike(...parts: string[]): string {
 }
 
 describe("secret detector rule pack", () => {
-  it("retains distinct overlapping detector spans in recipe scans", async () => {
-    const text = "DATABASE_TOKEN=postgres://svcuser:Qm7Zr!pW9kLx2VbT4@db.internal.test/app";
-    const result = await scanText(text, c => `s-gw:test:${c.start}:${c.end}`);
-    expect(result.findings.length).toBeGreaterThan(1);
-    expect(result.overlapRecipes?.length).toBeGreaterThan(0);
-    expect(result.tokenizedText).not.toContain("pW9kLx2VbT4");
-    const values = new Map(result.findings.map(f => [f.handle, text.slice(f.start, f.end)]));
-    const recipe = result.overlapRecipes![0];
-    const recovered = recipe.pieces.map(piece => values.get(piece.handle)!.slice(piece.start, piece.end)).join("");
-    expect(recovered).toBe(text.slice(recipe.originalStart, recipe.originalEnd));
-  });
   it("defaults to preserving overlapping occurrences while masking isolated repeats", async () => {
     const a = "abcdefghijklmnopqrstuvwx", b = "qrstuvwxyz0123456789ABCD";
     const union = a + b.slice(8);

@@ -1,6 +1,6 @@
 import path from "node:path";
 import { extractActionDestinations, destinationKey } from "./destinations.js";
-import { scanText, tokenForHandle } from "./scanner.js";
+import { scanText } from "./scanner.js";
 import type { ApprovalPolicyConditions, HandleSummary, RequestRecord } from "./types.js";
 
 // Plain-language projection of a pending request for approvers. It is display text only:
@@ -111,13 +111,8 @@ interface MaskResult {
   hidden: number;
 }
 
-export async function maskArguments(args: string[], matchStoredSecret?: StoredSecretMatcher | null, mainBehavior = false): Promise<MaskResult> {
+export async function maskArguments(args: string[], matchStoredSecret?: StoredSecretMatcher | null): Promise<MaskResult> {
   const out: string[] = [];
-  const cache = new Map<string, string | undefined>();
-  const matcher = matchStoredSecret ? (value: string) => {
-    if (!cache.has(value)) cache.set(value, safeMatch(matchStoredSecret, value));
-    return cache.get(value);
-  } : undefined;
   let hidden = 0;
   let hideNext = false;
   for (const raw of args) {
@@ -141,7 +136,7 @@ export async function maskArguments(args: string[], matchStoredSecret?: StoredSe
       continue;
     }
 
-    const masked = await (mainBehavior ? maskMainText(arg, matcher) : maskText(arg, matcher));
+    const masked = await maskText(arg, matchStoredSecret);
     hidden += masked.hidden;
     out.push(masked.text);
   }
@@ -149,62 +144,6 @@ export async function maskArguments(args: string[], matchStoredSecret?: StoredSe
 }
 
 export async function maskText(text: string, matchStoredSecret?: StoredSecretMatcher | null): Promise<{ text: string; hidden: number }> {
-  if (!text) return { text, hidden: 0 };
-
-  const storedHandle = matchStoredSecret ? safeMatch(matchStoredSecret, text) : undefined;
-  if (storedHandle) {
-    return { text: placeholder("matches stored secret"), hidden: 1 };
-  }
-
-  let working = text;
-  let hidden = 0;
-  if (matchStoredSecret) {
-    // Secrets often hide inside key=value, user:pass or header-like strings, so check the pieces too.
-    const pieces = uniquePieces(text);
-    for (const piece of pieces) {
-      if (!piece || piece === text) continue;
-      if (safeMatch(matchStoredSecret, piece)) {
-        const parts = working.split(piece);
-        working = parts.join(placeholder("matches stored secret"));
-        hidden += parts.length - 1;
-      }
-    }
-  }
-
-  const labels = new Map<string, string>();
-  const detected = new Set<string>();
-  let nextHandle = 0;
-  const scan = await scanText(working, (candidate) => {
-    detected.add(candidate.value);
-    let token: string;
-    let handle: string;
-    do {
-      handle = `a${nextHandle++}`;
-      token = tokenForHandle(handle);
-    } while (working.includes(token));
-    labels.set(token, placeholder(`${candidate.type} hidden`));
-    return handle;
-  }, { includeOverlapRecipes: true });
-  if (scan.findings.length === 0) {
-    return { text: working, hidden };
-  }
-
-  let rebuilt = scan.tokenizedText;
-  for (const value of detected) {
-    let index = working.indexOf(value);
-    while (index !== -1) {
-      hidden += 1;
-      index = working.indexOf(value, index + 1);
-    }
-  }
-  for (const [token, label] of labels) {
-    const parts = rebuilt.split(token);
-    rebuilt = parts.join(label);
-  }
-  return { text: rebuilt, hidden };
-}
-
-async function maskMainText(text: string, matchStoredSecret?: StoredSecretMatcher | null): Promise<{ text: string; hidden: number }> {
   if (!text) return { text, hidden: 0 };
 
   const storedHandle = matchStoredSecret ? safeMatch(matchStoredSecret, text) : undefined;
@@ -240,7 +179,6 @@ async function maskMainText(text: string, matchStoredSecret?: StoredSecretMatche
   rebuilt += working.slice(cursor);
   return { text: rebuilt, hidden: hidden + scan.findings.length };
 }
-
 
 function safeMatch(matcher: StoredSecretMatcher, value: string): string | undefined {
   try {
@@ -416,7 +354,7 @@ async function maskUrl(raw: string, matcher?: StoredSecretMatcher | null): Promi
   try {
     url = new URL(raw);
   } catch {
-    return maskMainText(raw, matcher);
+    return maskText(raw, matcher);
   }
   let hidden = 0;
   for (const [name] of [...url.searchParams]) {
@@ -425,7 +363,7 @@ async function maskUrl(raw: string, matcher?: StoredSecretMatcher | null): Promi
       hidden += 1;
     }
   }
-  const masked = await maskMainText(url.toString(), matcher);
+  const masked = await maskText(url.toString(), matcher);
   return { text: masked.text, hidden: hidden + masked.hidden };
 }
 
@@ -551,12 +489,7 @@ function extractDestinations(request: RequestRecord): string[] {
 }
 
 export async function buildApprovalSummary(request: RequestRecord, context: ApprovalSummaryContext): Promise<ApprovalSummary> {
-  const cache = new Map<string, string | undefined>();
-  const originalMatcher = context.matchStoredSecret;
-  const matcher = originalMatcher ? (value: string) => {
-    if (!cache.has(value)) cache.set(value, safeMatch(originalMatcher, value));
-    return cache.get(value);
-  } : undefined;
+  const matcher = context.matchStoredSecret;
   const agent = request.agentName?.trim() || "Unknown agent";
   const action = request.action;
   const rawArgs = Array.isArray(action.args) ? action.args.map((arg) => (typeof arg === "string" ? arg : String(arg ?? ""))) : [];
@@ -570,18 +503,16 @@ export async function buildApprovalSummary(request: RequestRecord, context: Appr
   if (action.kind === "http_request" && action.http) {
     const http = describeHttp(request);
     const maskedUrl = await maskUrl(action.http.url, matcher);
-    const maskedAction = await maskMainText(http.action, matcher);
+    const maskedAction = await maskText(http.action, matcher);
     hidden += maskedUrl.hidden;
-    described = { ...http, action: maskedAction.text, destination: http.destination ? (await maskMainText(http.destination, matcher)).text : undefined };
+    described = { ...http, action: maskedAction.text, destination: http.destination ? (await maskText(http.destination, matcher)).text : undefined };
     details = `${action.http.method} ${maskedUrl.text}`;
   } else if (action.kind === "ssh_session") {
     const masked = await maskArguments(rawArgs, matcher);
-    const mainArgs = await maskArguments(rawArgs, matcher, true);
     hidden += masked.hidden;
     const target = action.ssh?.target || "unknown host";
     const port = action.ssh?.port && action.ssh.port !== 22 ? `:${action.ssh.port}` : "";
     const remote = masked.args.join(" ");
-    const mainRemote = mainArgs.args.join(" ");
     const transfer = action.ssh?.transfer;
     if (transfer) {
       described = {
@@ -591,7 +522,7 @@ export async function buildApprovalSummary(request: RequestRecord, context: Appr
       };
     } else {
       described = {
-        action: mainRemote ? `run "${mainRemote}" over SSH on ${target}${port}` : `open an SSH session on ${target}${port} (no command given)`,
+        action: remote ? `run "${remote}" over SSH on ${target}${port}` : `open an SSH session on ${target}${port} (no command given)`,
         interpreted: true,
         destination: `${target}${port}`
       };
@@ -599,17 +530,16 @@ export async function buildApprovalSummary(request: RequestRecord, context: Appr
     details = remote ? `ssh ${target}${port} ${remote}` : `ssh ${target}${port}`;
   } else {
     const masked = await maskArguments(rawArgs, matcher);
-    const mainArgs = await maskArguments(rawArgs, matcher, true);
     hidden += masked.hidden;
-    described = describeEnvCommand(action.command || "", mainArgs.args);
+    described = describeEnvCommand(action.command || "", masked.args);
     if (!described.destination) {
       const found = extractDestinations(request);
       if (found.length) {
-        const maskedFound = await maskMainText(found.join(", "), matcher);
+        const maskedFound = await maskText(found.join(", "), matcher);
         described.destination = maskedFound.text;
       }
     }
-    const shownCommand = (await maskMainText(programName(action.command || "") || "(unnamed)", matcher)).text;
+    const shownCommand = (await maskText(programName(action.command || "") || "(unnamed)", matcher)).text;
     details = [shownCommand, ...masked.args].join(" ").trim();
   }
 
@@ -617,7 +547,7 @@ export async function buildApprovalSummary(request: RequestRecord, context: Appr
   const destination = described.destination || "unknown (not stated in the request)";
   const headline = `${agent} wants to ${described.action}`;
 
-  const summary: ApprovalSummary = {
+  return {
     headline,
     agent,
     action: described.action,
@@ -635,5 +565,4 @@ export async function buildApprovalSummary(request: RequestRecord, context: Appr
       alwaysAllow: scopePreview(request, context, credentials, handle)
     }
   };
-  return summary;
 }
