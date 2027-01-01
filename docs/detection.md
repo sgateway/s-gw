@@ -22,7 +22,9 @@ Current provider coverage includes:
 - generic secret, token, API key, and password assignments
 - PEM private key blocks
 
-When a value is detected, only the matched sensitive value is replaced with a `<<SGW_SECRET:...>>` handle token. Non-secret context around it remains visible so the agent can still reason about code structure.
+Every exact occurrence of a detected value is replaced with a `<<SGW_SECRET:...>>` handle token. Non-secret context around it remains visible so the agent can still reason about code structure. Detection covers supported patterns and cannot identify every secret.
+
+When occurrences overlap, one token covers the entire overlapping span. Scan results include `overlapRecipes`, with original and tokenized output offsets and ordered slices of existing handles. Offsets and slice bounds use UTF-16 code units, with exclusive end positions. This metadata describes lengths and overlap relationships; it contains no secret values. s-gw cannot restore text from these recipes yet. A persisted recipe stops working if a referenced secret is deleted or replaced. A nonpersistent preview stores nothing and requires the original input to recover values. Other consumers that return only tokenized output, such as guard environment values, HTTP captured output and approval summaries, do not return recipes and cannot reconstruct overlapping spans from that output alone.
 
 ## Why Not Remote AI Detection
 

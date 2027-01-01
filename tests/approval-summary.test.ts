@@ -3,7 +3,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { buildApprovalSummary, maskArguments, UNKNOWN_PROGRAM_NOTE, type ApprovalSummaryContext } from "../src/approval-summary.js";
+import { buildApprovalSummary, maskArguments, maskText, UNKNOWN_PROGRAM_NOTE, type ApprovalSummaryContext } from "../src/approval-summary.js";
 import { startConsoleServer, type RunningConsoleServer } from "../src/console-server.js";
 import { buildHttpRequestAction } from "../src/http-action.js";
 import { buildSshSessionAction } from "../src/ssh.js";
@@ -143,6 +143,77 @@ describe("approval summary text", () => {
 });
 
 describe("approval summary masking", () => {
+  it("masks detected values across argument boundaries without changing argument count", async () => {
+    const first = "abcdefghijklmnopqrstuvwx";
+    const second = "qrstuvwxyz0123456789ABCD";
+    const args = [first + second.slice(8), `TOKEN=${first}`, `Authorization: Bearer ${second}`, `🔐 ${first}`];
+    const masked = await maskArguments(args);
+    expect(masked.args).toHaveLength(args.length);
+    expect(JSON.stringify(masked).includes(first)).toBe(false);
+    expect(JSON.stringify(masked).includes(second)).toBe(false);
+    expect(masked.args[0]).toBe("[secret hidden]");
+    expect(masked.args[3]).toBe("🔐 [secret hidden]");
+  });
+
+  it("masks a value detected in one field from every returned summary field", async () => {
+    const value = "abcdefghijklmnopqrstuvwxyz0123456789ABCD";
+    const req = requestFor(envAction("deployctl", [value, `Authorization: Bearer ${value}`, value]));
+    req.agentName = `🔐 ${value}`;
+    const summary = await buildApprovalSummary(req, context);
+    expect(JSON.stringify(summary).includes(value)).toBe(false);
+    expect(summary.agent).toBe("🔐 [secret hidden]");
+    expect(summary.details).toContain("Authorization: Bearer [api-token hidden]");
+  });
+
+  it("masks values at long formatting boundaries", async () => {
+    const value = "abcdefghijklmnopqrstuvwxyz0123456789ABCD";
+    const prefix = "x".repeat(8192);
+    const summary = await buildApprovalSummary(requestFor(envAction("deployctl", [`${prefix}${value}`, `TOKEN=${value}`])), context);
+    expect(JSON.stringify(summary).includes(value)).toBe(false);
+    expect(summary.details).toContain(`${prefix}[secret hidden]`);
+  });
+
+  it("does not join separate fields to manufacture a detection", async () => {
+    const args = ["Authorization: Bearer ", "abcdefghijklmnopqrstuvwxyz0123456789ABCD"];
+    const masked = await maskArguments(args);
+    expect(masked.args).toEqual(args);
+  });
+
+  it("masks a stored value repeated inside another argument", async () => {
+    const value = storedValue();
+    const matcher = (candidate: string) => candidate === value ? handle.handle : undefined;
+    const masked = await maskArguments([value, `prefix${value}suffix`], matcher);
+    expect(JSON.stringify(masked).includes(value)).toBe(false);
+    expect(masked.args[0]).toBe("[matches stored secret]");
+    expect(masked.args[1]).toBe("prefix[secret hidden]suffix");
+  });
+  it("masks repeated detected values before and after a match without changing surrounding text", async () => {
+    const value = "abcdefghijklmnopqrstuvwxyz0123456789ABCD";
+    const text = `🔐 ${value}\nAuthorization: Bearer ${value}\n${value} <<SGW_SECRET:a0>>`;
+    const masked = await maskText(text);
+    expect(masked.text.includes(value)).toBe(false);
+    expect(masked.text).toBe("🔐 [api-token hidden]\nAuthorization: Bearer [api-token hidden]\n[api-token hidden] <<SGW_SECRET:a0>>");
+    expect(masked.hidden).toBe(1);
+  });
+
+  it("masks every value in overlapping occurrences while preserving formatting", async () => {
+    const first = "abcdefghijklmnopqrstuvwx";
+    const second = "qrstuvwxyz0123456789ABCD";
+    const text = `🔐 ${first}${second.slice(8)}\nTOKEN=${first}\nAuthorization: Bearer ${second}`;
+    const masked = await maskText(text);
+    expect(masked.text.includes(first)).toBe(false);
+    expect(masked.text.includes(second)).toBe(false);
+    expect(masked.text).toBe("🔐 [credential hidden]\nTOKEN=[credential hidden]\nAuthorization: Bearer [api-token hidden]");
+    expect(masked.hidden).toBe(2);
+  });
+
+  it("keeps repeated synthetic values out of the entire approval summary", async () => {
+    const value = "abcdefghijklmnopqrstuvwxyz0123456789ABCD";
+    const arg = `🔐 ${value}\nAuthorization: Bearer ${value}\n${value}`;
+    const summary = await buildApprovalSummary(requestFor(envAction("deployctl", [arg])), context);
+    expect(JSON.stringify(summary).includes(value)).toBe(false);
+    expect(summary.details).toContain("Authorization: Bearer [api-token hidden]");
+  });
   it("hides values after sensitive flags", async () => {
     const masked = await maskArguments(["login", "--password", "hunter2hunter2", "--token=plainvalue", "-p", "abc", "--user", "me"]);
     expect(masked.args).toEqual(["login", "--password", "[value after sensitive flag]", "--token=[value after sensitive flag]", "-p", "[value after sensitive flag]", "--user", "me"]);

@@ -1,6 +1,6 @@
 import path from "node:path";
 import { extractActionDestinations, destinationKey } from "./destinations.js";
-import { scanText } from "./scanner.js";
+import { scanText, tokenForHandle } from "./scanner.js";
 import type { ApprovalPolicyConditions, HandleSummary, RequestRecord } from "./types.js";
 
 // Plain-language projection of a pending request for approvers. It is display text only:
@@ -111,7 +111,66 @@ interface MaskResult {
   hidden: number;
 }
 
+async function detectedValues(input: unknown, matcher?: StoredSecretMatcher | null): Promise<string[]> {
+  const values = new Set<string>();
+  const visited = new Set<object>();
+  async function visit(item: unknown): Promise<void> {
+    if (typeof item === "string") {
+      if (matcher) {
+        if (safeMatch(matcher, item)) values.add(item);
+        for (const piece of uniquePieces(item)) {
+          if (safeMatch(matcher, piece)) values.add(piece);
+        }
+      }
+      await scanText(item, candidate => {
+        values.add(candidate.value);
+        return "summary";
+      });
+      return;
+    }
+    if (!item || typeof item !== "object" || visited.has(item)) return;
+    visited.add(item);
+    for (const value of Object.values(item)) await visit(value);
+  }
+  await visit(input);
+  return [...values];
+}
+
+function maskDetectedValues(text: string, values: string[]): string {
+  const ranges: Array<{ start: number; end: number }> = [];
+  for (const value of values) {
+    let start = text.indexOf(value);
+    while (start !== -1) {
+      ranges.push({ start, end: start + value.length });
+      start = text.indexOf(value, start + 1);
+    }
+  }
+  ranges.sort((a, b) => a.start - b.start || b.end - a.end);
+  let result = "";
+  let cursor = 0;
+  for (let i = 0; i < ranges.length; i++) {
+    const range = ranges[i];
+    let end = range.end;
+    while (i + 1 < ranges.length && ranges[i + 1].start < end) {
+      end = Math.max(end, ranges[++i].end);
+    }
+    result += text.slice(cursor, range.start) + placeholder("secret hidden");
+    cursor = end;
+  }
+  return result + text.slice(cursor);
+}
+
+function maskSummaryValues<T>(input: T, values: string[]): T {
+  if (typeof input === "string") return maskDetectedValues(input, values) as T;
+  if (Array.isArray(input)) return input.map(item => maskSummaryValues(item, values)) as T;
+  if (input && typeof input === "object") {
+    return Object.fromEntries(Object.entries(input).map(([key, value]) => [key, maskSummaryValues(value, values)])) as T;
+  }
+  return input;
+}
+
 export async function maskArguments(args: string[], matchStoredSecret?: StoredSecretMatcher | null): Promise<MaskResult> {
+  const values = await detectedValues(args, matchStoredSecret);
   const out: string[] = [];
   let hidden = 0;
   let hideNext = false;
@@ -140,7 +199,7 @@ export async function maskArguments(args: string[], matchStoredSecret?: StoredSe
     hidden += masked.hidden;
     out.push(masked.text);
   }
-  return { args: out, hidden };
+  return { args: out.map(arg => maskDetectedValues(arg, values)), hidden };
 }
 
 export async function maskText(text: string, matchStoredSecret?: StoredSecretMatcher | null): Promise<{ text: string; hidden: number }> {
@@ -165,18 +224,24 @@ export async function maskText(text: string, matchStoredSecret?: StoredSecretMat
     }
   }
 
-  const scan = await scanText(working, (candidate) => candidate.type);
+  const labels = new Map<string, string>();
+  let nextHandle = 0;
+  const scan = await scanText(working, (candidate) => {
+    let token: string;
+    let handle: string;
+    do {
+      handle = `a${nextHandle++}`;
+      token = tokenForHandle(handle);
+    } while (working.includes(token));
+    labels.set(token, placeholder(`${candidate.type} hidden`));
+    return handle;
+  });
   if (scan.findings.length === 0) {
     return { text: working, hidden };
   }
 
-  let rebuilt = "";
-  let cursor = 0;
-  for (const finding of scan.findings) {
-    rebuilt += working.slice(cursor, finding.start) + placeholder(`${finding.type} hidden`);
-    cursor = finding.end;
-  }
-  rebuilt += working.slice(cursor);
+  let rebuilt = scan.tokenizedText;
+  for (const [token, label] of labels) rebuilt = rebuilt.split(token).join(label);
   return { text: rebuilt, hidden: hidden + scan.findings.length };
 }
 
@@ -489,6 +554,7 @@ function extractDestinations(request: RequestRecord): string[] {
 }
 
 export async function buildApprovalSummary(request: RequestRecord, context: ApprovalSummaryContext): Promise<ApprovalSummary> {
+  const values = await detectedValues([request, context.handles], context.matchStoredSecret);
   const matcher = context.matchStoredSecret;
   const agent = request.agentName?.trim() || "Unknown agent";
   const action = request.action;
@@ -547,7 +613,7 @@ export async function buildApprovalSummary(request: RequestRecord, context: Appr
   const destination = described.destination || "unknown (not stated in the request)";
   const headline = `${agent} wants to ${described.action}`;
 
-  return {
+  const summary: ApprovalSummary = {
     headline,
     agent,
     action: described.action,
@@ -565,4 +631,5 @@ export async function buildApprovalSummary(request: RequestRecord, context: Appr
       alwaysAllow: scopePreview(request, context, credentials, handle)
     }
   };
+  return maskSummaryValues(summary, values);
 }

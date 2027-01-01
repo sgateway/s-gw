@@ -268,6 +268,16 @@ const detectorRules: DetectorRule[] = [
     confidence: 0.82
   },
   {
+    id: "SEC-MARKDOWN-PROVIDER-TOKEN",
+    type: "api-token",
+    provider: "generic",
+    label: "provider token in Markdown",
+    regex: /\*\*(?:github|gitlab|openai|anthropic|slack|stripe)\s+token(?::\*\*|\*\*:)\s*`?([A-Za-z0-9]{40})(?![A-Za-z0-9_./+=~-])/gi,
+    group: 1,
+    severity: "high",
+    confidence: 0.72
+  },
+  {
     id: "SEC-HEX-ASSIGNMENT",
     type: "credential",
     provider: "generic",
@@ -305,14 +315,9 @@ export async function scanText(
 ): Promise<ScanResult> {
   const candidates = collectCandidates(text);
   const findings: ScanFinding[] = [];
-  const chunks: string[] = [];
-  let cursor = 0;
+  const replacements: Array<{ start: number; end: number; token: string; handle: string; matched: boolean; value: string }> = [];
 
   for (const candidate of candidates) {
-    if (candidate.start < cursor) {
-      continue;
-    }
-
     const handle = await getHandle(candidate);
     const token = tokenForHandle(handle);
     findings.push({
@@ -328,15 +333,68 @@ export async function scanText(
       end: candidate.end
     });
 
-    chunks.push(text.slice(cursor, candidate.start));
-    chunks.push(token);
-    cursor = candidate.end;
+    replacements.push({ start: candidate.start, end: candidate.end, token, handle, matched: true, value: candidate.value });
   }
 
+  const values = new Map<string, { token: string; handle: string }>();
+  for (let i = 0; i < candidates.length; i++) {
+    if (!values.has(candidates[i].value)) values.set(candidates[i].value, { token: findings[i].token, handle: findings[i].handle });
+  }
+  for (const [value, { token, handle }] of values) {
+    let start = text.indexOf(value);
+    while (start !== -1) {
+      replacements.push({ start, end: start + value.length, token, handle, matched: false, value });
+      start = text.indexOf(value, start + 1);
+    }
+  }
+
+  replacements.sort((a, b) => a.start - b.start || Number(b.matched) - Number(a.matched) || b.end - a.end);
+  const chunks: string[] = [];
+  let cursor = 0;
+  let outputLength = 0;
+  const overlapRecipes: NonNullable<ScanResult["overlapRecipes"]> = [];
+  let overlapsDistinctValues = false;
+  for (let i = 0; i < replacements.length; i++) {
+    const replacement = replacements[i];
+    const group = [replacement];
+    let end = replacement.end;
+    while (i + 1 < replacements.length && replacements[i + 1].start < end) {
+      const next = replacements[++i];
+      group.push(next);
+      if (next.value !== replacement.value) overlapsDistinctValues = true;
+      end = Math.max(end, next.end);
+    }
+    const prefix = text.slice(cursor, replacement.start);
+    chunks.push(prefix, replacement.token);
+    const outputStart = outputLength + prefix.length;
+    outputLength = outputStart + replacement.token.length;
+    if (group.some(item => item.start !== replacement.start || item.end !== replacement.end || item.value !== replacement.value)) {
+      const pieces: NonNullable<ScanResult["overlapRecipes"]>[number]["pieces"] = [];
+      let covered = replacement.start;
+      let nextIndex = 0;
+      while (covered < end) {
+        let next: typeof replacement | undefined;
+        while (nextIndex < group.length && group[nextIndex].start <= covered) {
+          const item = group[nextIndex++];
+          if (item.end > covered && (!next || item.end > next.end)) next = item;
+        }
+        if (!next) throw new Error("Unable to describe overlapping scan span");
+        pieces.push({ handle: next.handle, start: covered - next.start, end: next.end - next.start });
+        covered = next.end;
+      }
+      overlapRecipes.push({ originalStart: replacement.start, originalEnd: end, outputStart, outputEnd: outputLength, pieces });
+    }
+    cursor = end;
+  }
   chunks.push(text.slice(cursor));
   return {
     tokenizedText: chunks.join(""),
-    findings
+    findings,
+    ...(overlapRecipes.length ? { overlapRecipes } : {}),
+    ...(overlapsDistinctValues ? { warnings: [{
+      code: "overlapping_distinct_values" as const,
+      message: "Overlapping distinct detected values were masked together. A single handle token does not represent the entire masked span."
+    }] } : {})
   };
 }
 
