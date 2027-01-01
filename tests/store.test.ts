@@ -1578,6 +1578,26 @@ describe("SecretStore", () => {
     expect(summary.sanitized).toBe(true);
   });
 
+  it("preserves ordinary output and flushes incomplete UTF-8 on both streams", async () => {
+    const store = new SecretStore();
+    const record = await store.addSecret({
+      name: "ordinary output fixture", type: "credential", value: "unrelated-synthetic-secret",
+      policy: { injectEnv: "SGW_SPLIT_TOKEN", allowedCommands: [process.execPath], maxOutputBytes: 4096 }
+    });
+    const script = [
+      "for (const s of [process.stdout, process.stderr]) s.write(Buffer.from([0x70, 0x6c, 0x61, 0x69, 0x6e, 0xff, 0xe2]))",
+      "setTimeout(() => { for (const s of [process.stdout, process.stderr]) s.write(Buffer.from([0x82])) }, 100)"
+    ].join(";");
+    const request = await store.createRequest(record.handle, buildEnvCommandAction({
+      command: process.execPath, args: ["-e", script], injectEnv: "SGW_SPLIT_TOKEN"
+    }), "ordinary output test");
+    await store.approveRequest(request.id);
+    const result = await executeApprovedRequest(store, request.id, { engine: "typescript" });
+    expect(result.stdout).toBe("plain��");
+    expect(result.stderr).toBe("plain��");
+    expect(result.sanitized).toBe(false);
+  });
+
   it("never leaks a partial secret when output is truncated across the byte cap", async () => {
     const store = new SecretStore();
     // A secret with no detector-recognizable shape, so only the exact-value
