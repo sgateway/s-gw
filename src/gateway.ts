@@ -53,7 +53,7 @@ export async function scanLocalText(
     }, backend);
 
     return record.handle;
-  });
+  }, { includeOverlapRecipes: true });
 }
 
 export async function addLocalSecret(
@@ -121,7 +121,7 @@ export async function scanTextToOnePassword(
     });
 
     return record.handle;
-  });
+  }, { includeOverlapRecipes: true });
 }
 
 export async function scanLocalFile(

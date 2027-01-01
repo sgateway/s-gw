@@ -1,14 +1,23 @@
 import { describe, expect, it } from "vitest";
-import { sanitizeKnownSecrets, scanText } from "../src/scanner.js";
+import { sanitizeKnownSecrets, scanText as scanWithOptions } from "../src/scanner.js";
 import { scanLocalText } from "../src/gateway.js";
 import type { SecretStore } from "../src/store.js";
 import type { ScanCandidate } from "../src/types.js";
+
+const scanText: typeof scanWithOptions = (text, getHandle) => scanWithOptions(text, getHandle, { includeOverlapRecipes: true });
 
 function secretLike(...parts: string[]): string {
   return parts.join("");
 }
 
 describe("secret detector rule pack", () => {
+  it("defaults to preserving overlapping occurrences while masking isolated repeats", async () => {
+    const a = "abcdefghijklmnopqrstuvwx", b = "qrstuvwxyz0123456789ABCD";
+    const union = a + b.slice(8);
+    const result = await scanWithOptions(`${union}\n${a}\nTOKEN=${a}\nTOKEN=${b}`, c => `h${c.start}`);
+    expect(result.tokenizedText.startsWith(`${union}\n<<SGW_SECRET:`)).toBe(true);
+    expect(result.overlapRecipes).toBeUndefined();
+  });
   it("detects narrowly scoped Markdown provider token labels", async () => {
     const value = "abcdefghijklmnopqrstuvwxyz0123456789ABCD";
     for (const label of ["**GitHub Token:**", "**GitLab Token**:"]) {

@@ -38,6 +38,24 @@ afterEach(async () => {
 });
 
 describe("guard mode", () => {
+  it("preserves overlap as before and masks an isolated repeat in the launched child", async () => {
+    const store = new SecretStore(tmpHome);
+    await store.init();
+    const a = "abcdefghijklmnopqrstuvwx", b = "qrstuvwxyz0123456789ABCD";
+    const union = a + b.slice(8);
+    for (const persist of [false, true]) {
+      const prepared = await prepareGuardedRun(store, {
+        agent: "codex", command: process.execPath,
+        env: { MEMO: `${union}\n${a}\nTOKEN=${a}\nTOKEN=${b}`, PATH: "/usr/bin:/bin" }, persist
+      });
+      const child = execFileSync(process.execPath, ["-e", "process.stdout.write(process.env.MEMO)"], { env: prepared.env, encoding: "utf8" });
+      const lines = child.split("\n");
+      expect(lines[0]).toBe(union);
+      expect(lines[1]).toMatch(/^<<SGW_SECRET:/);
+      expect(lines[2]).toBe(`TOKEN=${lines[1]}`);
+      expect(lines[3]).toMatch(/^TOKEN=<<SGW_SECRET:/);
+    }
+  });
   it("replaces credential-looking environment values with SGW handles before launch", async () => {
     const store = new SecretStore(tmpHome);
     await store.init();

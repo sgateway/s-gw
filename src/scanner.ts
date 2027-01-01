@@ -311,7 +311,8 @@ const detectorRules: DetectorRule[] = [
 
 export async function scanText(
   text: string,
-  getHandle: HandleForCandidate
+  getHandle: HandleForCandidate,
+  options: { includeOverlapRecipes?: boolean } = {}
 ): Promise<ScanResult> {
   const candidates = collectCandidates(text);
   const findings: ScanFinding[] = [];
@@ -364,11 +365,21 @@ export async function scanText(
       if (next.value !== replacement.value) overlapsDistinctValues = true;
       end = Math.max(end, next.end);
     }
+    const overlaps = group.some(item => item.start !== replacement.start || item.end !== replacement.end || item.value !== replacement.value);
+    if (overlaps && !options.includeOverlapRecipes) {
+      for (const item of group) {
+        if (!item.matched) continue;
+        chunks.push(text.slice(cursor, item.start), item.token);
+        outputLength += item.start - cursor + item.token.length;
+        cursor = item.end;
+      }
+      continue;
+    }
     const prefix = text.slice(cursor, replacement.start);
     chunks.push(prefix, replacement.token);
     const outputStart = outputLength + prefix.length;
     outputLength = outputStart + replacement.token.length;
-    if (group.some(item => item.start !== replacement.start || item.end !== replacement.end || item.value !== replacement.value)) {
+    if (overlaps) {
       const pieces: NonNullable<ScanResult["overlapRecipes"]>[number]["pieces"] = [];
       let covered = replacement.start;
       let nextIndex = 0;
@@ -391,7 +402,7 @@ export async function scanText(
     tokenizedText: chunks.join(""),
     findings,
     ...(overlapRecipes.length ? { overlapRecipes } : {}),
-    ...(overlapsDistinctValues ? { warnings: [{
+    ...(options.includeOverlapRecipes && overlapsDistinctValues ? { warnings: [{
       code: "overlapping_distinct_values" as const,
       message: "Overlapping distinct detected values were masked together. A single handle token does not represent the entire masked span."
     }] } : {})

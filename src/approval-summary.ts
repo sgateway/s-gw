@@ -235,7 +235,7 @@ export async function maskText(text: string, matchStoredSecret?: StoredSecretMat
     } while (working.includes(token));
     labels.set(token, placeholder(`${candidate.type} hidden`));
     return handle;
-  });
+  }, { includeOverlapRecipes: true });
   if (scan.findings.length === 0) {
     return { text: working, hidden };
   }
