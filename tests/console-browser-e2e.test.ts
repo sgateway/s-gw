@@ -4044,6 +4044,32 @@ describeBrowser("React local console (real headless Chrome)", () => {
     );
   }, 45_000);
 
+  it("shows duplicate settings in the credential list, details and review candidates", async () => {
+    process.env.SGW_MASTER_PASSPHRASE = "synthetic duplicate settings passphrase";
+    running = await startConsoleServer({ port: 0, agentHomeDir: tmpHome, agentPathEnv: tmpHome });
+    const value = ["synthetic", "duplicate", "settings", "value", "123456789"].join("-");
+    for (const injectEnv of ["FIRST_TOKEN", "SECOND_TOKEN"]) {
+      await api("api/secrets", { name: "Synthetic duplicate", type: "api-token", value, injectEnv, allowedCommands: [] });
+    }
+    cdp = (await launchChrome(new URL("credentials", running.url).toString())).cdp;
+    await waitFor(() => cdp!.eval<boolean>("Boolean(document.querySelector('[data-credential-row] [data-duplicate-settings]'))"), "duplicate settings marker");
+    expect(await cdp.eval<number>("document.querySelectorAll('[data-credential-row]').length")).toBe(1);
+    await cdp.eval("document.querySelector('[data-credential-row]').click()");
+    await waitFor(() => cdp!.eval<boolean>("Boolean(document.querySelector('[data-duplicate-settings-detail]'))"), "duplicate settings detail");
+    const detail = await cdp.eval<string>("document.querySelector('[data-duplicate-settings-detail]').textContent");
+    expect(detail).toContain("FIRST_TOKEN, SECOND_TOKEN");
+    expect(detail).toContain("Current injection setting: SECOND_TOKEN");
+    expect(detail).not.toContain(value);
+    await key(cdp, "Escape");
+    await cdp.eval("document.querySelector('[data-nav=credential-usage]').click()");
+    await waitFor(() => cdp!.eval<boolean>("Boolean(document.querySelector('[data-usage-row] [data-duplicate-settings]'))"), "duplicate in review candidates");
+    const review = await cdp.eval<string>("document.querySelector('[data-usage-row] [data-duplicate-settings]').textContent");
+    expect(review).toContain("FIRST_TOKEN, SECOND_TOKEN");
+    expect(review).toContain("Current injection setting: SECOND_TOKEN");
+    expect(review).not.toContain(value);
+    expect(await cdp.eval<string>("document.body.innerText")).not.toContain(value);
+  }, 45_000);
+
   it("shows newest credentials first and supports credential search and sorting", async () => {
     process.env.SGW_MASTER_PASSPHRASE = "browser react passphrase";
     running = await startConsoleServer({ port: 0 });

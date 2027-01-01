@@ -114,6 +114,7 @@ export interface SecretRecord {
   encrypted: EncryptedBox;
   cache?: SecretValueCache;
   policy: SecretPolicy;
+  duplicateSettings?: string[];
   details?: SecretDetails;
 }
 
@@ -152,6 +153,7 @@ export interface HandleSummary {
   source?: string;
   fingerprint: string;
   policy: SecretPolicy;
+  duplicateSettings?: string[];
   details?: SecretDetails;
 }
 

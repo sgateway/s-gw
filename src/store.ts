@@ -389,7 +389,9 @@ export class SecretStore {
         existing.severity = input.severity || existing.severity;
         existing.confidence = input.confidence ?? existing.confidence;
         existing.source = input.source || existing.source;
-        existing.policy = normalizePolicy(input.policy, existing.policy);
+        const policy = normalizePolicy(input.policy, existing.policy);
+        rememberDuplicateSettings(existing, policy);
+        existing.policy = policy;
         if (input.details) existing.details = input.details;
         store.audit.push(audit("secret.matched", `Existing handle reused for ${existing.name}.`, existing.handle));
         return existing;
@@ -449,7 +451,9 @@ export class SecretStore {
         existing.confidence = input.confidence ?? existing.confidence;
         existing.source = input.source || existing.source || credentialStoreProvider();
         existing.encrypted = encryptedRef;
-        existing.policy = normalizePolicy(input.policy, existing.policy);
+        const policy = normalizePolicy(input.policy, existing.policy);
+        rememberDuplicateSettings(existing, policy);
+        existing.policy = policy;
         if (input.details) existing.details = input.details;
         delete existing.cache;
         store.audit.push(audit("secret.matched", `Existing handle moved to OS credential store for ${existing.name}.`, existing.handle));
@@ -502,7 +506,9 @@ export class SecretStore {
         existing.backend = "onepassword";
         existing.provider = "1password";
         existing.source = input.source || existing.source || "onepassword";
-        existing.policy = normalizePolicy(input.existingPolicy, existing.policy);
+        const policy = normalizePolicy(input.existingPolicy, existing.policy);
+        rememberDuplicateSettings(existing, policy);
+        existing.policy = policy;
         store.audit.push(audit("secret.matched", `Existing 1Password handle reused for ${existing.name}.`, existing.handle));
         return { record: existing, created: false };
       }
@@ -5170,8 +5176,16 @@ function summarizeSecret(secret: SecretRecord): HandleSummary {
     source: secret.source,
     fingerprint: secret.fingerprint,
     policy: secret.policy,
+    ...(secret.duplicateSettings ? { duplicateSettings: secret.duplicateSettings } : {}),
     ...(secret.details ? { details: secret.details } : {})
   };
+}
+
+function rememberDuplicateSettings(secret: SecretRecord, nextPolicy: SecretPolicy): void {
+  const previous = secret.policy.injectEnv;
+  const next = nextPolicy.injectEnv;
+  if (!previous || !next || previous === next) return;
+  secret.duplicateSettings = uniqueStrings([...(secret.duplicateSettings || []), previous, next]);
 }
 
 function makeHandle(type: SecretType): string {

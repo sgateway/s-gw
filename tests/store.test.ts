@@ -1,5 +1,6 @@
 import { chmod, copyFile, link, mkdir, mkdtemp, readFile, readdir, rm, stat, utimes, writeFile } from "node:fs/promises";
 import { createHash } from "node:crypto";
+import { execFileSync } from "node:child_process";
 import { realpathSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -117,6 +118,63 @@ afterEach(async () => {
 });
 
 describe("SecretStore", () => {
+  it("marks reused values across settings without creating another handle or changing latest-setting policy", async () => {
+    const store = new SecretStore();
+    const value = fakeOpenAiToken("duplicate_settings");
+    const add = (injectEnv: string) => store.addSecret({
+      name: `setting ${injectEnv}`, type: "api-token", value,
+      policy: { injectEnv, allowedCommands: [process.execPath] }
+    });
+    const first = await add("FIRST_TOKEN");
+    expect((await store.listHandles())[0].duplicateSettings).toBeUndefined();
+    await add("FIRST_TOKEN");
+    expect((await store.listHandles())[0].duplicateSettings).toBeUndefined();
+    const second = await add("SECOND_TOKEN");
+    expect(second.handle).toBe(first.handle);
+    const third = await add("THIRD_TOKEN");
+    expect(third.handle).toBe(first.handle);
+    const handles = await new SecretStore().listHandles();
+    expect(handles).toHaveLength(1);
+    expect(handles[0].duplicateSettings).toEqual(["FIRST_TOKEN", "SECOND_TOKEN", "THIRD_TOKEN"]);
+    expect(handles[0].policy.injectEnv).toBe("THIRD_TOKEN");
+    expect(JSON.stringify(handles)).not.toContain(value);
+    const cliOutput = execFileSync(process.execPath, [
+      path.resolve("node_modules/tsx/dist/cli.mjs"), path.resolve("src/cli.ts"), "secret", "list"
+    ], { encoding: "utf8", env: process.env });
+    expect(JSON.stringify(cliOutput)).not.toContain(value);
+    expect(JSON.parse(cliOutput)[0]).toMatchObject({
+      handle: first.handle,
+      duplicateSettings: ["FIRST_TOKEN", "SECOND_TOKEN", "THIRD_TOKEN"],
+      policy: { injectEnv: "THIRD_TOKEN" }
+    });
+    const action = buildEnvCommandAction({ command: process.execPath, args: [], injectEnv: "THIRD_TOKEN" });
+    expect(() => assertActionAllowed(third, action)).not.toThrow();
+    expect(() => assertActionAllowed(third, { ...action, injectEnv: "FIRST_TOKEN" })).toThrow(/only be injected/);
+  });
+
+  it("marks repeated OnePassword references only when their settings change", async () => {
+    const store = new SecretStore();
+    const reference = onePasswordFixtureRef();
+    const first = await store.addOnePasswordReference({ name: "first", type: "api-token", reference, policy: { injectEnv: "FIRST_TOKEN" } });
+    const same = await store.addOnePasswordReference({ name: "again", type: "api-token", reference, policy: { injectEnv: "FIRST_TOKEN" } });
+    expect(same.duplicateSettings).toBeUndefined();
+    const second = await store.addOnePasswordReference({ name: "second", type: "api-token", reference, policy: { injectEnv: "SECOND_TOKEN" } });
+    expect(second.handle).toBe(first.handle);
+    expect(second.policy.injectEnv).toBe("SECOND_TOKEN");
+    expect((await store.listHandles())[0].duplicateSettings).toEqual(["FIRST_TOKEN", "SECOND_TOKEN"]);
+  });
+
+  it("does not mark independent values or a policy edit as duplicate settings", async () => {
+    const store = new SecretStore();
+    const first = await store.addSecret({ name: "first", type: "api-token", value: fakeOpenAiToken("first"), policy: { injectEnv: "FIRST_TOKEN" } });
+    await store.addSecret({ name: "second", type: "api-token", value: fakeOpenAiToken("second"), policy: { injectEnv: "SECOND_TOKEN" } });
+    await store.setInjectEnv(first.handle, "NEW_TOKEN");
+    const handles = await store.listHandles();
+    expect(handles).toHaveLength(2);
+    expect(handles.every(item => item.duplicateSettings === undefined)).toBe(true);
+    expect(handles.find(item => item.handle === first.handle)?.policy.injectEnv).toBe("NEW_TOKEN");
+  });
+
   it("stores encrypted secret values and lists only handle metadata", async () => {
     const store = new SecretStore();
     await store.init();
@@ -1368,6 +1426,15 @@ describe("SecretStore", () => {
     expect(storeText).not.toContain(secret);
     expect(record.backend).toBe("keychain");
     expect(record.provider).toBe("macos-keychain");
+
+    const duplicate = await store.addKeychainSecret({
+      name: "same keychain token", type: "api-token", value: secret,
+      policy: { injectEnv: "OTHER_TOKEN", allowedCommands: [process.execPath] }
+    });
+    expect(duplicate.handle).toBe(record.handle);
+    expect(duplicate.duplicateSettings).toEqual(["SGW_KEYCHAIN_TOKEN", "OTHER_TOKEN"]);
+    expect(duplicate.policy.injectEnv).toBe("OTHER_TOKEN");
+    await store.setInjectEnv(record.handle, "SGW_KEYCHAIN_TOKEN");
 
     const handles = await store.listHandles();
     expect(handles[0].backend).toBe("keychain");
