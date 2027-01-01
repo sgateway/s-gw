@@ -1538,6 +1538,66 @@ describe("SecretStore", () => {
     expect(sessionRequest.action.timeoutMs).toBe(0);
   });
 
+  it.each([["é", 1, 4096], ["€", 1, 4096], ["€", 2, 4096], ["🔐", 1, 4096], ["🔐", 2, 4096], ["🔐", 3, 4096], ["🔐", 2, 24]])("redacts split UTF-8 %s at byte %i with a %i byte cap", async (character, splitAt, maxOutputBytes) => {
+    const store = new SecretStore();
+    const secret = `synthetic-prefix-${character}-synthetic-suffix`;
+    const record = await store.addSecret({
+      name: "split UTF-8 fixture",
+      type: "credential",
+      value: secret,
+      policy: { injectEnv: "SGW_SPLIT_TOKEN", allowedCommands: [process.execPath], maxOutputBytes }
+    });
+    const script = [
+      "const value = Buffer.from(process.env.SGW_SPLIT_TOKEN)",
+      `const split = value.indexOf(Buffer.from(${JSON.stringify(character)})) + ${splitAt}`,
+      ...(maxOutputBytes === 24 ? ["for (const stream of [process.stdout, process.stderr]) stream.write('p'.repeat(18))"] : []),
+      "for (const stream of [process.stdout, process.stderr]) stream.write(value.subarray(0, split))",
+      "setTimeout(() => {",
+      "  for (const stream of [process.stdout, process.stderr]) {",
+      "    stream.write(value.subarray(split))",
+      "    stream.write(Buffer.from([0xe2, 0x82]))",
+      "  }",
+      "}, 100)"
+    ].join(";");
+    const request = await store.createRequest(record.handle, buildEnvCommandAction({
+      command: process.execPath, args: ["-e", script], injectEnv: "SGW_SPLIT_TOKEN"
+    }), "split UTF-8 output test");
+    await store.approveRequest(request.id);
+    const summary = await executeApprovedRequest(store, request.id, { engine: "typescript" });
+    expect(summary.exitCode).toBe(0);
+    if (maxOutputBytes === 24) {
+      for (const output of [summary.stdout, summary.stderr]) {
+        expect(output.startsWith("p".repeat(18))).toBe(true);
+        expect(output.includes("synthetic-prefix-") || output.includes("synthetic-suffix")).toBe(false);
+        expect(output.endsWith("<<SGW_OUTPUT_TRUNCATED>>")).toBe(true);
+      }
+    } else {
+      expect(summary.stdout === `${tokenForHandle(record.handle)}�`).toBe(true);
+      expect(summary.stderr === `${tokenForHandle(record.handle)}�`).toBe(true);
+    }
+    expect(summary.sanitized).toBe(true);
+  });
+
+  it("preserves ordinary output and flushes incomplete UTF-8 on both streams", async () => {
+    const store = new SecretStore();
+    const record = await store.addSecret({
+      name: "ordinary output fixture", type: "credential", value: "unrelated-synthetic-secret",
+      policy: { injectEnv: "SGW_SPLIT_TOKEN", allowedCommands: [process.execPath], maxOutputBytes: 4096 }
+    });
+    const script = [
+      "for (const s of [process.stdout, process.stderr]) s.write(Buffer.from([0x70, 0x6c, 0x61, 0x69, 0x6e, 0xff, 0xe2]))",
+      "setTimeout(() => { for (const s of [process.stdout, process.stderr]) s.write(Buffer.from([0x82])) }, 100)"
+    ].join(";");
+    const request = await store.createRequest(record.handle, buildEnvCommandAction({
+      command: process.execPath, args: ["-e", script], injectEnv: "SGW_SPLIT_TOKEN"
+    }), "ordinary output test");
+    await store.approveRequest(request.id);
+    const result = await executeApprovedRequest(store, request.id, { engine: "typescript" });
+    expect(result.stdout).toBe("plain��");
+    expect(result.stderr).toBe("plain��");
+    expect(result.sanitized).toBe(false);
+  });
+
   it("never leaks a partial secret when output is truncated across the byte cap", async () => {
     const store = new SecretStore();
     // A secret with no detector-recognizable shape, so only the exact-value

@@ -547,11 +547,13 @@ async function runProcess(
     }, options.timeoutMs)
     : undefined;
 
-  child.stdout.on("data", (chunk: Buffer) => {
-    stdout = appendBounded(stdout, chunk.toString("utf8"), options.maxOutputBytes);
+  child.stdout.setEncoding("utf8");
+  child.stderr.setEncoding("utf8");
+  child.stdout.on("data", (chunk: string) => {
+    stdout = appendBounded(stdout, chunk, options.maxOutputBytes);
   });
-  child.stderr.on("data", (chunk: Buffer) => {
-    stderr = appendBounded(stderr, chunk.toString("utf8"), options.maxOutputBytes);
+  child.stderr.on("data", (chunk: string) => {
+    stderr = appendBounded(stderr, chunk, options.maxOutputBytes);
   });
 
   let status: { code: number | null; signal: NodeJS.Signals | null };

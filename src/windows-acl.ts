@@ -1,3 +1,4 @@
+import { StringDecoder } from "node:string_decoder";
 import { spawn } from "node:child_process";
 import type { BigIntStats } from "node:fs";
 import { lstat, realpath } from "node:fs/promises";
@@ -380,11 +381,13 @@ async function runAclOperation(mode: string, target: string, expectedSid?: strin
 
   let stdout = "";
   let stderr = "";
+  const stdoutDecoder = new StringDecoder("utf8");
+  const stderrDecoder = new StringDecoder("utf8");
   child.stdout.on("data", (chunk: Buffer) => {
-    stdout = appendSmall(stdout, chunk.toString("utf8"));
+    stdout = appendSmall(stdout, stdoutDecoder.write(chunk));
   });
   child.stderr.on("data", (chunk: Buffer) => {
-    stderr = appendSmall(stderr, chunk.toString("utf8"));
+    stderr = appendSmall(stderr, stderrDecoder.write(chunk));
   });
 
   let timedOut = false;
@@ -397,6 +400,9 @@ async function runAclOperation(mode: string, target: string, expectedSid?: strin
     child.once("error", reject);
     child.once("close", (code, signal) => resolve({ code, signal }));
   }).finally(() => clearTimeout(timeout));
+
+  stdout = appendSmall(stdout, stdoutDecoder.end());
+  stderr = appendSmall(stderr, stderrDecoder.end());
 
   if (timedOut) {
     throw new Error("Timed out while securing the Windows SSH private-key path.");
