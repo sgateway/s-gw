@@ -25,7 +25,7 @@ const log = process.env.OP_LOG;
 if (log) fs.appendFileSync(log, 'x');
 let output;
 if (process.env.OP_ERROR) output = Buffer.from(process.env.OP_BYTES, 'base64');
-else if (args[0] === 'item' && args[1] === 'list') output = JSON.stringify([{id:'item',title:'é-€-🔐'}]);
+else if (args[0] === 'item' && args[1] === 'list') output = JSON.stringify([{id:'item',title:'é-€-🔐'}, ...Array.from({length:1000},(_,i)=>({id:'other'+i,title:'Other '+i}))]);
 else if (args[0] === 'item' && args[1] === 'get') output = JSON.stringify({id:'item',title:'é-€-🔐',fields:Array.from({length:1000},(_,i)=>({id:'p'+i,label:'password '+i,type:'CONCEALED',reference:'op://Example/é-€-🔐/p'+i}))});
 else if (process.env.OP_LARGE) output = 'x' + 'é'.repeat(34000) + '\\n';
 else output = Buffer.from(process.env.OP_BYTES, 'base64');
@@ -91,7 +91,7 @@ it("decodes a split incomplete character at end of output", async () => {
 it("reads large item JSON with split characters", async () => {
   const bytes = Buffer.from(JSON.stringify([{ id: "item", title: "é-€-🔐" }]));
   process.env.OP_SPLIT = String(bytes.indexOf(Buffer.from("€")) + 1);
-  const refs = await listOnePasswordSecretReferences("Example");
+  const refs = await listOnePasswordSecretReferences("Example", ["é-€-🔐"]);
   expect(refs).toHaveLength(1000);
   expect(refs.every((ref) => ref.itemTitle === "é-€-🔐" && ref.reference.includes("é-€-🔐"))).toBe(true);
 });
