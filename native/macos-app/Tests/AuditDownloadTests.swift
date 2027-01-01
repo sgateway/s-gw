@@ -150,7 +150,8 @@ struct AuditDownloadTests {
       _ = waitUntil(1) { false }
       guard panelCount == 6 else { fail("wrong name or type reached the save panel") }
     }
-    _ = evaluate("(() => { const frame = document.createElement('iframe'); document.body.append(frame); const doc = frame.contentDocument; const a = doc.createElement('a'); a.href = frame.contentWindow.URL.createObjectURL(new Blob(['x'], {type:'text/csv'})); a.download = 's-gw-audit.csv'; doc.body.append(a); a.click(); })()", webView)
+    let subframeClicked = evaluate("(() => { const frame = document.createElement('iframe'); document.body.append(frame); const doc = frame.contentDocument; const a = doc.createElement('a'); a.href = frame.contentWindow.URL.createObjectURL(new Blob(['x'], {type:'text/csv'})); a.download = 's-gw-audit.csv'; doc.body.append(a); let clicked = false; a.addEventListener('click', () => { clicked = true; }); a.click(); return clicked; })()", webView) as? Bool == true
+    guard subframeClicked else { fail("subframe click did not run") }
     _ = waitUntil(1) { false }
     guard panelCount == 6 else { fail("subframe download reached the save panel") }
     print("AUDIT_DOWNLOAD_TESTS_OK")
