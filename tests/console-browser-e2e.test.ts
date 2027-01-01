@@ -83,6 +83,26 @@ describeBrowser("React local console (real headless Chrome)", () => {
     const file = path.join(profileDir, "s-gw-audit.csv");
     await waitFor(() => existsSync(file), `${source} CSV download`, 5000);
     expect(readFileSync(file, "utf8")).toBe(csv);
+    await cdp.eval(`(() => {
+      const originalFetch = window.fetch;
+      window.fetch = (url, options) => url === '/api/audit.csv'
+        ? Promise.resolve(new Response('failed', { status: 500 }))
+        : originalFetch(url, options);
+    })()`);
+    if (source === "audit") {
+      await clickElement(cdp, ".sgw-event-export");
+    } else {
+      await waitFor(() => cdp!.eval<boolean>("!document.querySelector('[role=dialog]')"), "palette closes after export");
+      await clickElement(cdp, 'input[placeholder="Search or run a command..."]');
+      await waitFor(() => cdp!.eval<boolean>("Boolean(document.querySelector('[cmdk-item]'))"), "command palette");
+      await cdp.eval(`Array.from(document.querySelectorAll('[cmdk-item]')).find(item => item.textContent.includes('Download audit CSV')).click()`);
+    }
+    await waitFor(() => cdp!.eval<boolean>(`(() => {
+      const toast = [...document.querySelectorAll('[data-sonner-toast]')].find(node => node.textContent.includes('Could not export audit CSV. Please try again.'));
+      if (!toast) return false;
+      const rect = toast.getBoundingClientRect();
+      return toast.contains(document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2));
+    })()`), "visible export error message");
   }, 30_000);
 
   it.skipIf(!process.env.SGW_USAGE_CAPTURE_DIR)("captures synthetic credential usage guidance", async () => {
