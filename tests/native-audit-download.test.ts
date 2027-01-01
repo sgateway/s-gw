@@ -50,7 +50,7 @@ native("native audit download", () => {
     expect(answer.status).toBe(200);
     expect(await readFile(path.join(saves, "saved.csv"))).toEqual(served);
     expect(await readFile(path.join(saves, "existing.csv"))).toEqual(served);
-    expect((await readdir(saves)).sort()).toEqual(["existing.csv", "read-only", "saved.csv"]);
+    expect((await readdir(saves)).sort()).toEqual(["existing.csv", "raced.csv", "read-only", "saved.csv"]);
     expect(await readdir(path.join(saves, "read-only"))).toEqual([]);
   }, 60_000);
 });

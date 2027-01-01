@@ -8,13 +8,19 @@ import WebKit
 @MainActor private var panelAnswer: URL?
 @MainActor private var panelCount = 0
 @MainActor private var suggestedName = ""
+@MainActor private var createAfterApproval = false
 
 extension NSSavePanel {
   @objc fileprivate func test_beginSheet(for window: NSWindow, completionHandler: @escaping (NSApplication.ModalResponse) -> Void) {
     panelCount += 1
     suggestedName = nameFieldStringValue
     let response: NSApplication.ModalResponse = panelAnswer == nil ? .cancel : .OK
-    DispatchQueue.main.async { completionHandler(response) }
+    DispatchQueue.main.async {
+      completionHandler(response)
+      if createAfterApproval, let url = panelAnswer {
+        try? Data("raced".utf8).write(to: url)
+      }
+    }
   }
 
   @objc fileprivate func test_url() -> URL? { panelAnswer }
@@ -117,12 +123,26 @@ struct AuditDownloadTests {
     guard waitUntil(5, { !window.sheets.isEmpty }) else { fail("failed save showed no error") }
     window.endSheet(window.sheets[0])
 
+    let raced = folder.appendingPathComponent("raced.csv")
+    panelAnswer = raced
+    createAfterApproval = true
+    _ = evaluate(click, webView)
+    guard waitUntil(5, { !window.sheets.isEmpty }) else { fail("racing file showed no error") }
+    guard (try? String(contentsOf: raced, encoding: .utf8)) == "raced" else { fail("racing file was replaced") }
+    createAfterApproval = false
+    window.endSheet(window.sheets[0])
+
     // Nothing but the console's own export may reach the panel.
     for href in ["data:text/csv,x", "/api/audit.csv", "blob:http://127.0.0.1:9/x"] {
       _ = evaluate("(() => { const a = document.createElement('a'); a.href = '\(href)'; a.download = 'x.csv'; document.body.append(a); a.click(); })()", webView)
       _ = waitUntil(1) { false }
-      guard panelCount == 4 else { fail("\(href) reached the save panel") }
+      guard panelCount == 5 else { fail("\(href) reached the save panel") }
       guard evaluate("window.stillHere === true", webView) as? Bool == true else { fail("\(href) reloaded the console page") }
+    }
+    for spec in [("wrong.csv", "text/csv"), ("s-gw-audit.csv", "text/plain")] {
+      _ = evaluate("(() => { const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob(['x'], {type: '\(spec.1)'})); a.download = '\(spec.0)'; a.click(); })()", webView)
+      _ = waitUntil(1) { false }
+      guard panelCount == 5 else { fail("wrong name or type reached the save panel") }
     }
     print("AUDIT_DOWNLOAD_TESTS_OK")
   }
