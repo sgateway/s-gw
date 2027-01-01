@@ -7,6 +7,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { consoleMcpSnippet, startConsoleServer, type RunningConsoleServer } from "../src/console-server.js";
 import { getSgwInstanceKey } from "../src/paths.js";
 import { ReleaseChecker } from "../src/update-check.js";
+import { SecretStore } from "../src/store.js";
+import { decryptSecret, encryptSecret } from "../src/crypto.js";
+import { requireUnlockPassphrase } from "../src/unlock.js";
 
 let tmpHome = "";
 let running: RunningConsoleServer | undefined;
@@ -40,6 +43,91 @@ afterEach(async () => {
 });
 
 describe("local console server", () => {
+  it("tags real missing and incorrect passphrase errors", () => {
+    const encrypted = encryptSecret("synthetic-secret");
+    process.env.SGW_MASTER_PASSPHRASE = "another synthetic passphrase";
+    expect(() => decryptSecret(encrypted)).toThrow(expect.objectContaining({ sgwDiagnostic: "SGW_DECRYPT_FAILED" }));
+    delete process.env.SGW_MASTER_PASSPHRASE;
+    expect(() => requireUnlockPassphrase()).toThrow(expect.objectContaining({ sgwDiagnostic: "SGW_NO_PASSPHRASE" }));
+  });
+  it.each([
+    ["SGW_NO_PASSPHRASE", "no passphrase"],
+    ["SGW_DECRYPT_FAILED", "decrypt failed"],
+    ["SGW_STORE_INVALID", "store invalid"],
+    ["SGW_STORE_UNREADABLE", "store not readable"],
+    ["SGW_ONEPASSWORD_FAILED", "1Password failed"]
+  ])("logs a safe diagnostic for %s", async (code, label) => {
+    running = await startConsoleServer({ port: 0 });
+    vi.spyOn(SecretStore.prototype, "getApprovalSettings").mockRejectedValue(
+      Object.assign(new Error("synthetic-secret user@example.test /Users/example/private"), { sgwDiagnostic: code })
+    );
+    const logged = vi.spyOn(console, "error").mockImplementation(() => {});
+    const response = await fetch(consoleUrl("api/approval"), { headers: authHeaders() });
+    expect(response.status).toBe(500);
+    const line = logged.mock.calls.flat().join(" ");
+    expect(line).toContain(label);
+    expect(line).not.toMatch(/synthetic-secret|user@example\.test|\/Users\/example/);
+  });
+  it("logs a safe throw site and a Node error code", async () => {
+    running = await startConsoleServer({ port: 0 });
+    const logged = vi.spyOn(console, "error").mockImplementation(() => {});
+    const error = Object.assign(new Error("synthetic-secret user@example.test /Users/example/private"), { code: "ERR_INVALID_ARG_VALUE" });
+    const unknown = new Error("synthetic-secret user@example.test /Users/example/private");
+    unknown.stack = `Error: synthetic-secret\n    at handler (${path.resolve("src/console-server.ts")}:37:8)\n    at /Users/example/private:4:3`;
+    vi.spyOn(SecretStore.prototype, "getApprovalSettings").mockRejectedValueOnce(error).mockRejectedValueOnce(unknown);
+    expect((await fetch(consoleUrl("api/approval"), { headers: authHeaders() })).status).toBe(500);
+    expect(logged.mock.calls.flat().join(" ")).toContain("ERR_INVALID_ARG_VALUE");
+    expect(logged.mock.calls.flat().join(" ")).not.toMatch(/synthetic-secret|user@example\.test|\/Users\/example/);
+    logged.mockClear();
+    expect((await fetch(consoleUrl("api/approval"), { headers: authHeaders() })).status).toBe(500);
+    expect(logged.mock.calls.flat().join(" ")).toContain("console-server.ts:37");
+    expect(logged.mock.calls.flat().join(" ")).not.toMatch(/synthetic-secret|user@example\.test|\/Users\/example/);
+  });
+  it("keeps PATCH in the policy operation label", async () => {
+    running = await startConsoleServer({ port: 0 });
+    vi.spyOn(SecretStore.prototype, "setApprovalPolicyRuleEnabled").mockRejectedValue(new Error("synthetic-secret"));
+    const logged = vi.spyOn(console, "error").mockImplementation(() => {});
+    const response = await fetch(consoleUrl("api/approval/policies/synthetic"), {
+      method: "PATCH", headers: authHeaders(), body: JSON.stringify({ enabled: true })
+    });
+    expect(response.status).toBe(500);
+    expect(logged.mock.calls.flat().join(" ")).toContain("PATCH approval");
+    expect(logged.mock.calls.flat().join(" ")).not.toContain("synthetic-secret");
+  });
+  it("keeps PUT in the policy operation label", async () => {
+    running = await startConsoleServer({ port: 0 });
+    vi.spyOn(SecretStore.prototype, "updateApprovalPolicyRule").mockRejectedValue(new Error("synthetic-secret"));
+    const logged = vi.spyOn(console, "error").mockImplementation(() => {});
+    const response = await fetch(consoleUrl("api/approval/policies/synthetic"), {
+      method: "PUT", headers: authHeaders(), body: JSON.stringify({ name: "test", decision: "ask" })
+    });
+    expect(response.status).toBe(500);
+    expect(logged.mock.calls.flat().join(" ")).toContain("PUT approval");
+    expect(logged.mock.calls.flat().join(" ")).not.toContain("synthetic-secret");
+  });
+  it.each([
+    ["Error", () => new TypeError("synthetic-secret user@example.test /Users/example/private")],
+    ["string", () => "synthetic-secret user@example.test /Users/example/private"],
+    ["object", () => ({ toString: () => "synthetic-secret user@example.test /Users/example/private" })],
+    ["cause", () => new Error("outer failure", { cause: new Error("synthetic-secret user@example.test /Users/example/private") })],
+    ["untrusted name and code", () => Object.assign(new Error("failure"), {
+      name: "synthetic-secret user@example.test /Users/example/private",
+      code: "synthetic-secret user@example.test /Users/example/private"
+    })],
+    ["non-string message", () => Object.assign(new Error(), { message: null })]
+  ])("keeps private details out of unexpected %s logs", async (_label, makeError) => {
+    running = await startConsoleServer({ port: 0 });
+    vi.spyOn(SecretStore.prototype, "getApprovalSettings").mockRejectedValue(makeError());
+    const logged = vi.spyOn(console, "error").mockImplementation(() => {});
+    const response = await fetch(consoleUrl("api/approval"), { headers: authHeaders() });
+    expect(response.status).toBe(500);
+    const line = logged.mock.calls.flat().join(" ");
+    expect(line).not.toContain("synthetic-secret");
+    expect(line).not.toContain("user@example.test");
+    expect(line).not.toContain("/Users/example/private");
+    expect(line).toMatch(/approval/i);
+    expect(line).toMatch(/error|string|object/i);
+  });
   it("identifies the credential home on the unauthenticated health endpoint", async () => {
     running = await startConsoleServer({ port: 0 });
 
@@ -254,7 +342,7 @@ describe("local console server", () => {
       expect(text).not.toContain(tmpHome);
       expect(text).not.toContain(".lock");
       expect(JSON.parse(text).error).toMatch(/unexpected error/i);
-      expect(logged.mock.calls.some((call) => String(call[0]).includes("Timed out waiting for s-gw store lock"))).toBe(true);
+      expect(logged.mock.calls.some((call) => String(call[0]).includes("store lock timeout"))).toBe(true);
     } finally {
       logged.mockRestore();
       rmSync(lockPath, { recursive: true, force: true });

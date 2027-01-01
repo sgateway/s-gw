@@ -98,7 +98,7 @@ describe.sequential("s-gw-owned SSH sessions", () => {
         args: ["hostname"],
         injectEnv: "SGW_SSH_PRIVATE_KEY"
       }),
-      "Codex owned ssh first command"
+      "Codex owned ssh first command", { agentName: "Codex", env: {} }
     );
     expect(first.state).toBe("pending");
 
@@ -116,7 +116,7 @@ describe.sequential("s-gw-owned SSH sessions", () => {
         args: ["uptime"],
         injectEnv: "SGW_SSH_PRIVATE_KEY"
       }),
-      "Codex owned ssh follow-up"
+      "Codex owned ssh follow-up", { agentName: "Codex", env: {} }
     );
     expect(sameTarget.state).toBe("approved");
     expect(sameTarget.approvalGrantId).toBe(approved.approvalGrantId);
@@ -129,7 +129,7 @@ describe.sequential("s-gw-owned SSH sessions", () => {
         args: ["uptime"],
         injectEnv: "SGW_SSH_PRIVATE_KEY"
       }),
-      "Codex owned ssh other host"
+      "Codex owned ssh other host", { agentName: "Codex", env: {} }
     );
     expect(otherTarget.state).toBe("pending");
   });
@@ -150,7 +150,7 @@ describe.sequential("s-gw-owned SSH sessions", () => {
       args: ["hostname"],
       injectEnv: "SGW_SSH_PRIVATE_KEY"
     });
-    const first = await store.createRequest(record.handle, firstAction, "Codex durable ssh first run");
+    const first = await store.createRequest(record.handle, firstAction, "Codex durable ssh first run", { agentName: "Codex", env: {} });
     await store.approveRequest(first.id, {
       mode: "timed-session",
       durationMs: 8 * 60 * 60 * 1000,
@@ -164,7 +164,7 @@ describe.sequential("s-gw-owned SSH sessions", () => {
         args: ["uptime"],
         injectEnv: "SGW_SSH_PRIVATE_KEY"
       }),
-      "Codex durable ssh follow-up"
+      "Codex durable ssh follow-up", { agentName: "Codex", env: {} }
     );
 
     expect(admission.kind).toBe("request");
@@ -199,7 +199,7 @@ describe.sequential("s-gw-owned SSH sessions", () => {
         args: ["hostname"],
         injectEnv: "SGW_SSH_PRIVATE_KEY"
       }),
-      "Codex owned ssh execute"
+      "Codex owned ssh execute", { agentName: "Codex", env: {} }
     );
     await store.approveRequest(first.id, {
       mode: "timed-session",
@@ -231,7 +231,7 @@ describe.sequential("s-gw-owned SSH sessions", () => {
         args: ["uptime"],
         injectEnv: "SGW_SSH_PRIVATE_KEY"
       }),
-      "Codex owned ssh execute again"
+      "Codex owned ssh execute again", { agentName: "Codex", env: {} }
     );
     expect(second.state).toBe("approved");
     const secondSummary = await executeApprovedRequest(store, second.id);
@@ -300,7 +300,7 @@ describe.sequential("s-gw-owned SSH sessions", () => {
         args: ["true"],
         injectEnv: "SGW_SSH_PASSWORD"
       }),
-      "Codex upgraded owned ssh"
+      "Codex upgraded owned ssh", { agentName: "Codex", env: {} }
     );
     expect(request.state).toBe("pending");
   });

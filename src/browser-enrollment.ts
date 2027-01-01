@@ -1,4 +1,5 @@
 import { existsSync } from "node:fs";
+import { canUseAgentForApproval } from "./agent-context.js";
 import path from "node:path";
 import { getSgwHome } from "./paths.js";
 import type { AgentIdentitySource, ApprovalPolicyDecision, SecretType } from "./types.js";
@@ -309,7 +310,7 @@ export function pruneBrowserEnrollments(intents: BrowserEnrollmentIntent[], nowM
 // Deny wins over allow, allow over ask. No match means ask.
 export function matchingBrowserEnrollmentRule(
   rules: BrowserEnrollmentRule[],
-  intent: Pick<BrowserEnrollmentIntent, "origin" | "agentName" | "fields">,
+  intent: Pick<BrowserEnrollmentIntent, "origin" | "agentName" | "fields"> & Partial<Pick<BrowserEnrollmentIntent, "agentSource">>,
   nowIso: string
 ): BrowserEnrollmentRule | undefined {
   const matches: BrowserEnrollmentRule[] = [];
@@ -317,6 +318,7 @@ export function matchingBrowserEnrollmentRule(
     if (!rule.enabled) continue;
     if (rule.expiresAt && rule.expiresAt <= nowIso) continue;
     if (!rule.origins.includes(intent.origin)) continue;
+    if (rule.decision === "allow" && rule.agents?.length && !canUseAgentForApproval(intent.agentSource)) continue;
     if (rule.agents?.length && !rule.agents.some((agent) => agent.toLowerCase() === intent.agentName.toLowerCase())) continue;
     if (rule.secretTypes?.length && !intent.fields.every((field) => rule.secretTypes!.includes(field.type))) continue;
     matches.push(rule);

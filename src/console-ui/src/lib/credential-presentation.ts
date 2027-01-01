@@ -5,6 +5,10 @@ export interface CredentialProviderPresentation {
   label: string;
 }
 
+export function hasDuplicateSettings(credential: { duplicateSettings?: string[] }): boolean {
+  return (credential.duplicateSettings?.length || 0) > 1;
+}
+
 export function credentialProviderPresentation(
   provider?: string,
   backend?: string

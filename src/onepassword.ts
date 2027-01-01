@@ -270,7 +270,7 @@ export async function readOnePasswordReference(
   }
 
   if (status.error) {
-    throw new Error(`Failed to run ${command}: ${status.error.message}`);
+    throw Object.assign(new Error(`Failed to run ${command}: ${status.error.message}`), { sgwDiagnostic: "SGW_ONEPASSWORD_FAILED" });
   }
 
   if (status.code !== 0) {
@@ -347,7 +347,7 @@ async function runOp(args: string[], route: OnePasswordRoute, input?: string): P
 
   if (status.code !== 0) {
     const message = stderr.trim() || stdout.trim() || `${command} ${args.join(" ")} failed.`;
-    throw new Error(`1Password command failed: ${message}`);
+    throw Object.assign(new Error(`1Password command failed: ${message}`), { sgwDiagnostic: "SGW_ONEPASSWORD_FAILED" });
   }
 
   return stdout;

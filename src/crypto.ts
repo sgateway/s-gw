@@ -48,10 +48,16 @@ export function decryptSecret(box: EncryptedBox): string {
   const decipher = createDecipheriv("aes-256-gcm", key, iv);
   decipher.setAuthTag(authTag);
 
-  const plain = Buffer.concat([
-    decipher.update(Buffer.from(box.ciphertext, "base64")),
-    decipher.final()
-  ]);
+  let plain: Buffer;
+  try {
+    plain = Buffer.concat([
+      decipher.update(Buffer.from(box.ciphertext, "base64")),
+      decipher.final()
+    ]);
+  } catch (error) {
+    if (error instanceof Error) Object.assign(error, { sgwDiagnostic: "SGW_DECRYPT_FAILED" });
+    throw error;
+  }
 
   return plain.toString("utf8");
 }

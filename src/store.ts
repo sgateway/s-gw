@@ -5,7 +5,7 @@ import { constants } from "node:fs";
 import { access, chmod, lstat, mkdir, open, readFile, readdir, rename, rm, rmdir, stat, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { decryptSecret, encryptSecret, fingerprintSecret, shortId } from "./crypto.js";
-import { agentNameFromReason, requestAgentIdentity, requestAgentName, type AgentIdentity, type AgentIdentityContext } from "./agent-context.js";
+import { agentNameFromReason, canUseAgentForApproval, requestAgentIdentity, requestAgentName, type AgentIdentity, type AgentIdentityContext } from "./agent-context.js";
 import { isAbsoluteCommand, resolveCommandExecutable, verifyPinnedCommand } from "./command-path.js";
 import { normalizeOnePasswordReference, readOnePasswordReference } from "./onepassword.js";
 import {
@@ -389,7 +389,9 @@ export class SecretStore {
         existing.severity = input.severity || existing.severity;
         existing.confidence = input.confidence ?? existing.confidence;
         existing.source = input.source || existing.source;
-        existing.policy = normalizePolicy(input.policy, existing.policy);
+        const policy = normalizePolicy(input.policy, existing.policy);
+        rememberDuplicateSettings(existing, policy);
+        existing.policy = policy;
         if (input.details) existing.details = input.details;
         store.audit.push(audit("secret.matched", `Existing handle reused for ${existing.name}.`, existing.handle));
         return existing;
@@ -449,7 +451,9 @@ export class SecretStore {
         existing.confidence = input.confidence ?? existing.confidence;
         existing.source = input.source || existing.source || credentialStoreProvider();
         existing.encrypted = encryptedRef;
-        existing.policy = normalizePolicy(input.policy, existing.policy);
+        const policy = normalizePolicy(input.policy, existing.policy);
+        rememberDuplicateSettings(existing, policy);
+        existing.policy = policy;
         if (input.details) existing.details = input.details;
         delete existing.cache;
         store.audit.push(audit("secret.matched", `Existing handle moved to OS credential store for ${existing.name}.`, existing.handle));
@@ -502,7 +506,9 @@ export class SecretStore {
         existing.backend = "onepassword";
         existing.provider = "1password";
         existing.source = input.source || existing.source || "onepassword";
-        existing.policy = normalizePolicy(input.existingPolicy, existing.policy);
+        const policy = normalizePolicy(input.existingPolicy, existing.policy);
+        rememberDuplicateSettings(existing, policy);
+        existing.policy = policy;
         store.audit.push(audit("secret.matched", `Existing 1Password handle reused for ${existing.name}.`, existing.handle));
         return { record: existing, created: false };
       }
@@ -618,7 +624,12 @@ export class SecretStore {
   ): Promise<string> {
     const record = await this.getSecretRecord(handle);
     if (record.backend === "onepassword") {
-      const cached = cachedOnePasswordValue(record, request);
+      let cached = cachedOnePasswordValue(record, request);
+      if (cached && request && record.cache?.approvalPolicyRuleId && !canUseAgentForApproval(request.agentSource)) {
+        const store = await this.read();
+        const rule = store.approvalPolicyRules.find(item => item.id === record.cache?.approvalPolicyRuleId);
+        if (rule?.conditions.agents?.length && !hasDirectPolicyApproval(store, request)) cached = undefined;
+      }
       if (cached) {
         return cached;
       }
@@ -685,7 +696,7 @@ export class SecretStore {
       const secret = store.secrets.find((item) => item.handle === handle && item.backend === "onepassword");
       const primary = store.secrets.find((item) => item.handle === request.handle);
       const policyRule = request.approvalPolicyRuleId && primary
-        ? matchingApprovalPolicyRuleForAction(store, primary, request.action, request.agentName || requestAgentName(request.reason), now)
+        ? matchingApprovalPolicyRuleForAction(store, primary, request.action, request.agentName || requestAgentName(request.reason), now, hasDirectPolicyApproval(store, request) || canUseAgentForApproval(request.agentSource))
         : undefined;
       const policyAuthorized = Boolean(
         policyRule?.decision === "allow" &&
@@ -1167,7 +1178,8 @@ export class SecretStore {
     const rule = matchingApprovalPolicyRuleForAction(store, secret, request.action, agentName, now);
     if (rule?.decision === "deny") throw new PublicError("Owned operation was denied by the current policy.");
     if (request.approvalGrantId) {
-      const grant = activeApprovalGrant(store, request.handle, request.action, agentName, now);
+      const grantStore = { ...store, approvalGrants: store.approvalGrants.filter(item => item.id === request.approvalGrantId) };
+      const grant = activeApprovalGrant(grantStore, request.handle, request.action, agentName, now);
       if (!grant || grant.id !== request.approvalGrantId) throw new PublicError("Owned approval grant expired or was revoked.");
     }
     const error = automaticRequestAuthorizationError(store, request, now);
@@ -1711,7 +1723,10 @@ export class SecretStore {
       if (recovered) {
         return recovered;
       }
-      throw new Error(`s-gw store is invalid and no verified recovery copy is available: ${errorMessage(error)}`);
+      const code = (error as NodeJS.ErrnoException)?.code;
+      throw Object.assign(new Error(`s-gw store is invalid and no verified recovery copy is available: ${errorMessage(error)}`), {
+        sgwDiagnostic: code === "EACCES" || code === "EPERM" ? "SGW_STORE_UNREADABLE" : "SGW_STORE_INVALID"
+      });
     }
 
     const fingerprint = controlPlaneFingerprint(store);
@@ -3190,7 +3205,8 @@ function activeApprovalGrant(
   action: CommandAction,
   agentName: string,
   nowIso: string,
-  loginSessionId = currentLoginSessionId()
+  loginSessionId = currentLoginSessionId(),
+  allowNamed = true
 ): ApprovalGrant | undefined {
   const settings = normalizeApprovalSettings(store.approvalSettings);
   store.approvalSettings = settings;
@@ -3203,7 +3219,7 @@ function activeApprovalGrant(
     if (grant.mode !== "always" && grant.loginSessionId !== loginSessionId) {
       return false;
     }
-    if ((grant.agentScope || "same-agent") === "same-agent" && grant.agentName !== agentName) {
+    if ((grant.agentScope || "same-agent") === "same-agent" && (!allowNamed || grant.agentName !== agentName)) {
       return false;
     }
     return !grant.expiresAt || grant.expiresAt > nowIso;
@@ -3409,7 +3425,8 @@ function createRequestInStore(
       admission.action,
       agent.name,
       admission.loginSessionId,
-      policyRule.id
+      policyRule.id,
+      agent.source
     );
     if (existing) {
       return existing;
@@ -3422,7 +3439,8 @@ function createRequestInStore(
       handle,
       admission.action,
       agent.name,
-      admission.loginSessionId
+      admission.loginSessionId,
+      agent.source
     );
     if (existing) {
       return existing;
@@ -3442,6 +3460,7 @@ function createRequestInStore(
     updatedAt: now,
     approvedAt: grant || allowedByPolicy ? now : undefined,
     approvalSource: allowedByPolicy ? "policy" : (grant ? "grant" : undefined),
+    approvalDecision: allowedByPolicy || grant ? "automatic" : undefined,
     approvalGrantId: grant?.id,
     approvalPolicyRuleId: policyRule?.id,
     deniedAt: deniedByPolicy ? now : undefined,
@@ -3534,9 +3553,45 @@ function executionAdmissionContext(
   assertBoundHandlesAllowed(store, handle, normalizedAction);
   const admittedAction = actionForAdmission(normalizedAction);
   assertCredentialBackedExecutableAllowed(admittedAction);
-  const policyRule = matchingApprovalPolicyRuleForAction(store, secret, admittedAction, agent.name, now);
-  const grant = activeApprovalGrant(store, handle, admittedAction, agent.name, now, loginSessionId);
+  const policyRule = matchingApprovalPolicyRuleForAction(store, secret, admittedAction, agent.name, now, canUseAgentForApproval(agent.source));
+  const grant = activeApprovalGrant(store, handle, admittedAction, agent.name, now, loginSessionId, canUseAgentForApproval(agent.source));
   return { secret, action: admittedAction, agent, loginSessionId, now, policyRule, grant };
+}
+
+function hasDirectPolicyApproval(store: StoreFile, request: RequestRecord): boolean {
+  if (request.approvalDecision) return request.approvalDecision === "operator";
+  const prefix = `Approved execution request ${request.id} with approval policy `;
+  return store.audit.some(event => event.requestId === request.id && event.type === "request.approved_by_policy" && event.message.startsWith(prefix) && event.message.length > prefix.length);
+}
+
+function isEstablishedAutomaticApproval(store: StoreFile, request: RequestRecord): boolean {
+  if (request.approvalDecision) return request.approvalDecision === "automatic";
+  if (request.approvalSource === "manual" || !request.approvalSource) return false;
+  let automatic = false;
+  let direct = false;
+  let ambiguous = false;
+  for (const event of store.audit) {
+    if (event.requestId !== request.id) continue;
+    if (event.type === "request.auto_approved_by_policy") {
+      const prefix = `Created execution request ${request.id} using approval policy `;
+      if (request.approvalSource === "policy" && event.message.startsWith(prefix) && event.message.length > prefix.length + 1 && event.message.endsWith(".")) automatic = true;
+      else ambiguous = true;
+    } else if (event.type === "request.approved_by_policy") {
+      const directPrefix = `Approved execution request ${request.id} with approval policy `;
+      const pendingPrefix = `Approved pending request ${request.id} with approval policy `;
+      if (event.message.startsWith(directPrefix) && event.message.length > directPrefix.length + 1 && event.message.endsWith(".")) direct = true;
+      else if (request.approvalSource === "policy" && event.message.startsWith(pendingPrefix) && /^[\s\S]+ after request \S+ was approved\.$/.test(event.message.slice(pendingPrefix.length))) automatic = true;
+      else ambiguous = true;
+    } else if (event.type === "request.auto_approved") {
+      const created = `Created execution request ${request.id} using approval grant ${request.approvalGrantId}.`;
+      const settled = `Approved pending request ${request.id} using approval grant ${request.approvalGrantId} after request `;
+      if (request.approvalSource === "grant" && request.approvalGrantId && (event.message === created || (event.message.startsWith(settled) && /^\S+ was approved\.$/.test(event.message.slice(settled.length))))) automatic = true;
+      else ambiguous = true;
+    } else if (event.type === "request.approved") {
+      direct = true;
+    }
+  }
+  return automatic && !direct && !ambiguous;
 }
 
 function automaticRequestAuthorizationError(
@@ -3544,9 +3599,21 @@ function automaticRequestAuthorizationError(
   request: RequestRecord,
   nowIso: string
 ): string | undefined {
+  const allowNamed = request.state === "executing" || !isEstablishedAutomaticApproval(store, request) || canUseAgentForApproval(request.agentSource);
+  const owned = ["http_request", "ssh_session"].includes(request.action.kind);
+  if (owned && request.approvalSource === "policy") {
+    const secret = store.secrets.find((item) => item.handle === request.handle);
+    const agentName = request.agentName || requestAgentName(request.reason);
+    const current = secret && matchingApprovalPolicyRuleForAction(store, secret, request.action, agentName, nowIso, allowNamed);
+    if (current && current.decision !== "allow") {
+      return "The approval policy for this request changed or no longer allows it; request approval again.";
+    }
+  }
   if (request.approvalSource === "grant") {
     const agentName = request.agentName || requestAgentName(request.reason);
-    const grant = activeApprovalGrant(store, request.handle, request.action, agentName, nowIso);
+    const grantStore = owned
+      ? { ...store, approvalGrants: store.approvalGrants.filter(item => item.id === request.approvalGrantId) } : store;
+    const grant = activeApprovalGrant(grantStore, request.handle, request.action, agentName, nowIso, currentLoginSessionId(), allowNamed);
     if (!request.approvalGrantId || !grant || grant.id !== request.approvalGrantId) {
       return "The reusable approval for this request was revoked or expired; request approval again.";
     }
@@ -3555,8 +3622,10 @@ function automaticRequestAuthorizationError(
   if (request.approvalSource === "policy") {
     const secret = store.secrets.find((item) => item.handle === request.handle);
     const agentName = request.agentName || requestAgentName(request.reason);
+    const policyStore = owned
+      ? { ...store, approvalPolicyRules: store.approvalPolicyRules.filter(item => item.id === request.approvalPolicyRuleId) } : store;
     const policyRule = secret
-      ? matchingApprovalPolicyRuleForAction(store, secret, request.action, agentName, nowIso)
+      ? matchingApprovalPolicyRuleForAction(policyStore, secret, request.action, agentName, nowIso, allowNamed)
       : undefined;
     if (
       !request.approvalPolicyRuleId ||
@@ -3585,7 +3654,7 @@ function validatedReusableExecutionRequest(store: StoreFile, permit: ReusableExe
   assertBoundHandlesAllowed(store, permit.handle, action);
 
   const now = new Date().toISOString();
-  const policyRule = matchingApprovalPolicyRuleForAction(store, secret, action, permit.agentName, now);
+  const policyRule = matchingApprovalPolicyRuleForAction(store, secret, action, permit.agentName, now, canUseAgentForApproval(permit.agentSource));
   if (policyRule?.decision === "deny") {
     throw new PublicError(`Execution is denied by approval policy ${policyRule.name}.`);
   }
@@ -3598,7 +3667,7 @@ function validatedReusableExecutionRequest(store: StoreFile, permit: ReusableExe
     if (policyRule?.decision === "allow") {
       throw new PublicError("s-gw approval policy changed before the command started; retry the command.");
     }
-    const grant = activeApprovalGrant(store, permit.handle, action, permit.agentName, now);
+    const grant = activeApprovalGrant(store, permit.handle, action, permit.agentName, now, currentLoginSessionId(), canUseAgentForApproval(permit.agentSource));
     if (!grant || grant.id !== permit.authorization.id) {
       throw new PublicError("s-gw approval grant is no longer valid; request approval again.");
     }
@@ -3664,9 +3733,10 @@ function matchingPendingRequest(
   handle: string,
   action: CommandAction,
   agentName: string,
-  loginSessionId?: string
+  loginSessionId: string | undefined,
+  agentSource: AgentIdentitySource
 ): RequestRecord | undefined {
-  const key = requestDuplicateKeyFor(handle, action, agentName, loginSessionId);
+  const key = requestDuplicateKeyFor(handle, action, agentName, loginSessionId, agentSource);
   for (let index = store.requests.length - 1; index >= 0; index -= 1) {
     const request = store.requests[index];
     if (request.state === "pending" && requestDuplicateKey(request) === key) {
@@ -3682,9 +3752,10 @@ function matchingDeniedRequest(
   action: CommandAction,
   agentName: string,
   loginSessionId: string | undefined,
-  policyRuleId: string
+  policyRuleId: string,
+  agentSource: AgentIdentitySource
 ): RequestRecord | undefined {
-  const key = requestDuplicateKeyFor(handle, action, agentName, loginSessionId);
+  const key = requestDuplicateKeyFor(handle, action, agentName, loginSessionId, agentSource);
   for (let index = store.requests.length - 1; index >= 0; index -= 1) {
     const request = store.requests[index];
     if (
@@ -3703,7 +3774,8 @@ function requestDuplicateKey(request: RequestRecord): string {
     request.handle,
     request.action,
     request.agentName || requestAgentName(request.reason),
-    request.loginSessionId || ""
+    request.loginSessionId || "",
+    request.agentSource
   );
 }
 
@@ -3711,12 +3783,14 @@ function requestDuplicateKeyFor(
   handle: string,
   action: CommandAction,
   agentName: string,
-  loginSessionId?: string
+  loginSessionId?: string,
+  agentSource?: AgentIdentitySource
 ): string {
   return JSON.stringify({
     handle,
     actionKey: approvalActionKey(handle, action),
     agentName,
+    namedApprovalEligible: canUseAgentForApproval(agentSource),
     loginSessionId: loginSessionId || ""
   });
 }
@@ -4008,7 +4082,8 @@ function matchingApprovalPolicyRule(
   action: CommandAction,
   agentName: string,
   nowIso: string,
-  envBindings: CommandEnvBinding[]
+  envBindings: CommandEnvBinding[],
+  allowNamed = true
 ): ApprovalPolicyRule | undefined {
   const rules = sortApprovalPolicyRules(store.approvalPolicyRules || []);
   for (const rule of rules) {
@@ -4018,6 +4093,7 @@ function matchingApprovalPolicyRule(
     if (rule.expiresAt && rule.expiresAt <= nowIso) {
       continue;
     }
+    if (rule.decision === "allow" && rule.conditions.agents?.length && !allowNamed) continue;
     if (approvalPolicyMatches(rule, secret, action, agentName, envBindings)) {
       return rule;
     }
@@ -4031,11 +4107,12 @@ function matchingApprovalPolicyRuleForAction(
   primarySecret: SecretRecord,
   action: CommandAction,
   agentName: string,
-  nowIso: string
+  nowIso: string,
+  allowNamed = true
 ): ApprovalPolicyRule | undefined {
   const envBindings = policyEnvBindingsForAction(primarySecret.handle, action);
   const matched = [
-    matchingApprovalPolicyRule(store, primarySecret, policyActionForBinding(action, action.injectEnv), agentName, nowIso, envBindings)
+    matchingApprovalPolicyRule(store, primarySecret, policyActionForBinding(action, action.injectEnv), agentName, nowIso, envBindings, allowNamed)
   ];
   for (const binding of action.env || []) {
     const secret = store.secrets.find((item) => item.handle === binding.handle);
@@ -4043,7 +4120,7 @@ function matchingApprovalPolicyRuleForAction(
       throw new PublicError(`Unknown secret handle: ${binding.handle}`);
     }
     matched.push(
-      matchingApprovalPolicyRule(store, secret, policyActionForBinding(action, binding.injectEnv), agentName, nowIso, envBindings)
+      matchingApprovalPolicyRule(store, secret, policyActionForBinding(action, binding.injectEnv), agentName, nowIso, envBindings, allowNamed)
     );
   }
 
@@ -4259,6 +4336,7 @@ function approvePendingRequest(
   request.approvedAt = now;
   request.updatedAt = now;
   request.approvalSource = policyRule ? "policy" : "manual";
+  request.approvalDecision = "operator";
   request.approvalPolicyRuleId = policyRule?.id;
   const grant = createApprovalGrant(store, request, now, options);
   request.approvalGrantId = grant?.id;
@@ -4305,7 +4383,7 @@ function settlePendingRequestIfCovered(store: StoreFile, request: RequestRecord,
   }
 
   const agentName = request.agentName || requestAgentName(request.reason);
-  const rule = matchingApprovalPolicyRuleForAction(store, secret, request.action, agentName, nowIso);
+  const rule = matchingApprovalPolicyRuleForAction(store, secret, request.action, agentName, nowIso, canUseAgentForApproval(request.agentSource));
   if (rule?.decision === "deny") {
     return false;
   }
@@ -4315,6 +4393,7 @@ function settlePendingRequestIfCovered(store: StoreFile, request: RequestRecord,
     request.approvedAt = nowIso;
     request.updatedAt = nowIso;
     request.approvalSource = "policy";
+    request.approvalDecision = "automatic";
     request.approvalPolicyRuleId = rule.id;
     store.audit.push(audit(
       "request.approved_by_policy",
@@ -4326,7 +4405,7 @@ function settlePendingRequestIfCovered(store: StoreFile, request: RequestRecord,
   }
 
   // Legacy requests without a login session only match "always" grants, same as createApprovalGrant.
-  const grant = activeApprovalGrant(store, request.handle, request.action, agentName, nowIso, request.loginSessionId || "");
+  const grant = activeApprovalGrant(store, request.handle, request.action, agentName, nowIso, request.loginSessionId || "", canUseAgentForApproval(request.agentSource));
   if (!grant) {
     return false;
   }
@@ -4335,6 +4414,7 @@ function settlePendingRequestIfCovered(store: StoreFile, request: RequestRecord,
   request.approvedAt = nowIso;
   request.updatedAt = nowIso;
   request.approvalSource = "grant";
+  request.approvalDecision = "automatic";
   request.approvalGrantId = grant.id;
   grant.lastRequestId = request.id;
   grant.updatedAt = nowIso;
@@ -5096,8 +5176,16 @@ function summarizeSecret(secret: SecretRecord): HandleSummary {
     source: secret.source,
     fingerprint: secret.fingerprint,
     policy: secret.policy,
+    ...(secret.duplicateSettings ? { duplicateSettings: secret.duplicateSettings } : {}),
     ...(secret.details ? { details: secret.details } : {})
   };
+}
+
+function rememberDuplicateSettings(secret: SecretRecord, nextPolicy: SecretPolicy): void {
+  const previous = secret.policy.injectEnv;
+  const next = nextPolicy.injectEnv;
+  if (!previous || !next || previous === next) return;
+  secret.duplicateSettings = uniqueStrings([...(secret.duplicateSettings || []), previous, next]);
 }
 
 function makeHandle(type: SecretType): string {

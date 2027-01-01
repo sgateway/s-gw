@@ -184,7 +184,7 @@ import {
   saveLayouts,
   type PanelId
 } from "@/lib/layout";
-import { credentialBackendLabel, credentialProviderPresentation } from "@/lib/credential-presentation";
+import { credentialBackendLabel, credentialProviderPresentation, hasDuplicateSettings } from "@/lib/credential-presentation";
 import { addDemoData, DEMO_DATA_STORAGE_KEY } from "@/lib/demo-data";
 import { agentBlurb, agentCardView, agentMissingParts, agentStateCounts, agentSummaryText, agentVendor, sortAgentsForCards } from "@/lib/agent-status";
 import {
@@ -1823,7 +1823,7 @@ const CREDENTIAL_COLUMNS: Array<{ id: CredentialColumnId; label: string; classNa
   { id: "updated", label: "Updated", className: "w-[110px] text-right" }
 ];
 
-function CredentialsView({
+export function CredentialsView({
   state,
   setCredential,
   search,
@@ -1913,6 +1913,7 @@ function CredentialsView({
                     <span className="flex min-w-0 items-center gap-2">
                       <span className="truncate">{handle.name}</span>
                       {handle.demo ? <DemoBadge /> : null}
+                      {hasDuplicateSettings(handle) ? <Badge variant="outline" data-duplicate-settings>Duplicate settings</Badge> : null}
                     </span>
                   </TableCell>
                   <TableCell data-credential-column="provider"><ProviderIdentity provider={handle.provider} backend={handle.backend} /></TableCell>
@@ -1934,7 +1935,7 @@ function CredentialsView({
 function credentialMatchesSearch(handle: HandleSummary, needle: string): boolean {
   if (!needle) return true;
   const values = CREDENTIAL_COLUMNS.map((column) => credentialColumnValue(handle, column.id));
-  values.push(handle.type, handle.policy.injectEnv || "", handle.source || "");
+  values.push(handle.type, handle.policy.injectEnv || "", handle.source || "", ...(handle.duplicateSettings || []));
   return values.some((value) => value.toLowerCase().includes(needle));
 }
 
@@ -3938,6 +3939,13 @@ function CredentialSheet({
                   ["Updated", relativeTime(credential.updatedAt)]
                 ]}
               />
+              {hasDuplicateSettings(credential) ? (
+                <div className="rounded-md border border-border p-3 text-sm" data-duplicate-settings-detail>
+                  <p className="font-medium">Duplicate settings</p>
+                  <p className="mt-1 break-words">Seen in: {credential.duplicateSettings?.join(", ")}</p>
+                  <p className="mt-1 break-words">Current injection setting: {credential.policy.injectEnv || "Not configured"}</p>
+                </div>
+              ) : null}
               {credential.demo ? (
                 <div className="rounded-md border border-primary/25 bg-primary/5 p-3 text-sm text-muted-foreground">
                   Demo credentials are display-only and cannot be used or deleted.
