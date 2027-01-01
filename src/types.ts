@@ -282,4 +282,12 @@ export interface ScanFinding {
 export interface ScanResult {
   tokenizedText: string;
   findings: ScanFinding[];
+  warnings?: Array<{ code: "overlapping_distinct_values"; message: string }>;
+  overlapRecipes?: Array<{
+    originalStart: number;
+    originalEnd: number;
+    outputStart: number;
+    outputEnd: number;
+    pieces: Array<{ handle: string; start: number; end: number }>;
+  }>;
 }

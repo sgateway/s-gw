@@ -1646,7 +1646,9 @@ async function handleOnePasswordCommand(
       backend: "onepassword",
       capturedCount: result.findings.length,
       tokenizedText: result.tokenizedText,
-      findings: result.findings
+      ...(result.overlapRecipes ? { overlapRecipes: result.overlapRecipes } : {}),
+      findings: result.findings,
+      ...(result.warnings ? { warnings: result.warnings } : {})
     });
     return;
   }

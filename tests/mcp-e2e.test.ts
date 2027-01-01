@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -31,6 +31,101 @@ afterEach(async () => {
 });
 
 describe("MCP end-to-end flow", () => {
+  it("warns only for distinct overlapping values in both tools and persistence modes", async () => {
+    runCli(["init"]);
+    const a = "abcdefghijklmnopqrstuvwx";
+    const b = "qrstuvwxyz0123456789ABCD";
+    const repeated = "abcdefghabcdefghabcdefgh";
+    const cases = [
+      { text: `🔐 ${a}${b.slice(8)}\nTOKEN=${a}\nAuthorization: Bearer ${b}`, values: [a, b], warning: true },
+      { text: `${repeated}abcdefgh\nTOKEN=${repeated}`, values: [repeated], warning: false },
+      { text: `TOKEN=${a}\nAuthorization: Bearer ${b}`, values: [a, b], warning: false }
+    ];
+    const file = path.join(tmpHome, "synthetic-overlaps.txt");
+    const client = await connect({});
+    try {
+      for (const item of cases) {
+        await writeFile(file, item.text);
+        for (const persist of [false, true]) {
+          for (const name of ["sgw_scan_text", "sgw_scan_file"]) {
+            const args = name === "sgw_scan_text" ? { text: item.text, persist } : { path: file, persist };
+            const response = await client.callTool({ name, arguments: args });
+            expect(response.isError).not.toBe(true);
+            for (const value of item.values) expect(JSON.stringify(response).includes(value)).toBe(false);
+            const result = JSON.parse(response.content[0].text);
+            expect(result.findings).toHaveLength(item.values.length);
+            expect(result.findings.map((f: { start: number; end: number }) => item.text.slice(f.start, f.end))).toEqual(item.values);
+            expect(result.findings.every((f: { handle: string }) => persist ? !f.handle.startsWith("s-gw:preview:") : f.handle.startsWith("s-gw:preview:"))).toBe(true);
+            expect(result.warnings?.map((w: { code: string }) => w.code)).toEqual(item.warning ? ["overlapping_distinct_values"] : undefined);
+            if (item.text.startsWith("🔐") || item.text.startsWith(repeated)) {
+              expect(result.overlapRecipes.length).toBeGreaterThan(0);
+              const known = new Map<string, string>(result.findings.map((f: { handle: string; start: number; end: number }) => [f.handle, item.text.slice(f.start, f.end)]));
+              for (const recipe of result.overlapRecipes) {
+                const recovered = recipe.pieces.map((p: { handle: string; start: number; end: number }) => known.get(p.handle)!.slice(p.start, p.end)).join("");
+                expect(recovered).toBe(item.text.slice(recipe.originalStart, recipe.originalEnd));
+                expect(result.tokenizedText.slice(recipe.outputStart, recipe.outputEnd)).toMatch(/^<<SGW_SECRET:/);
+              }
+            } else expect(result.overlapRecipes).toBeUndefined();
+          }
+        }
+      }
+    } finally {
+      await client.close();
+    }
+  }, 30_000);
+
+  it("does not return repeated detected values from either preview scan tool", async () => {
+    const value = "abcdefghijklmnopqrstuvwxyz0123456789ABCD";
+    const text = `🔐 **Provider Token:** ${value}\nAuthorization: Bearer ${value}\n${value}`;
+    const file = path.join(tmpHome, "synthetic-input.txt");
+    await writeFile(file, text);
+    const client = await connect();
+    try {
+      const tools = await client.listTools();
+      const description = tools.tools.find(tool => tool.name === "sgw_scan_file")?.description;
+      expect(description).toContain("Persist defaults to true");
+      expect(description).toContain("persist=false previews handles without enrolling secrets");
+      for (const [name, args] of [
+        ["sgw_scan_text", { text, persist: false }],
+        ["sgw_scan_file", { path: file, persist: false }]
+      ] as const) {
+        const response = await client.callTool({ name, arguments: args });
+        expect(response.isError).not.toBe(true);
+        expect(JSON.stringify(response).includes(value)).toBe(false);
+        const result = JSON.parse(response.content[0].text);
+        expect(result.findings).toHaveLength(1);
+        expect(result.findings[0].start).toBe(text.indexOf(value, text.indexOf("Authorization")));
+        expect(result.findings[0].end).toBe(result.findings[0].start + value.length);
+        expect(result.findings[0].handle).toMatch(/^s-gw:preview:/);
+      }
+    } finally {
+      await client.close();
+    }
+  }, 20_000);
+
+  it("enrolls a file finding by default but not in preview", async () => {
+    runCli(["init"]);
+    const value = "abcdefghijklmnopqrstuvwxyz0123456789ABCD";
+    const file = path.join(tmpHome, "synthetic-input.txt");
+    await writeFile(file, `TOKEN=${value}`);
+    const client = await connect({});
+    try {
+      const preview = await client.callTool({ name: "sgw_scan_file", arguments: { path: file, persist: false } });
+      expect(preview.isError).not.toBe(true);
+      const previewResult = JSON.parse(preview.content[0].text);
+      expect(previewResult.findings[0].handle).toMatch(/^s-gw:preview:/);
+      let listed = await client.callTool({ name: "sgw_list_handles", arguments: {} });
+      expect(JSON.parse(listed.content[0].text)).toHaveLength(0);
+      const saved = await client.callTool({ name: "sgw_scan_file", arguments: { path: file } });
+      expect(saved.isError).not.toBe(true);
+      expect(JSON.stringify(saved).includes(value)).toBe(false);
+      const savedResult = JSON.parse(saved.content[0].text);
+      listed = await client.callTool({ name: "sgw_list_handles", arguments: {} });
+      expect(JSON.parse(listed.content[0].text).map((item: { handle: string }) => item.handle)).toEqual([savedResult.findings[0].handle]);
+    } finally {
+      await client.close();
+    }
+  }, 20_000);
   it("starts through the primary CLI", async () => {
     const transport = new StdioClientTransport({
       command: process.execPath,

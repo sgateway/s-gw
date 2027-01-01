@@ -53,7 +53,7 @@ server.registerTool(
   "sgw_scan_file",
   {
     title: "Scan Local File",
-    description: "Scan a local file for secrets and return tokenized text plus local handles. Raw values are not returned.",
+    description: "Scan a local file for supported secret patterns and return tokenized text plus handles. Persist defaults to true; persist=false previews handles without enrolling secrets. Undetected secrets may remain in the returned text.",
     inputSchema: {
       path: z.string().min(1),
       persist: z.boolean().optional()
@@ -69,7 +69,7 @@ server.registerTool(
   "sgw_scan_text",
   {
     title: "Scan Text",
-    description: "Scan supplied text and return tokenized text. Persist=false previews handles without enrolling secrets.",
+    description: "Scan supplied text for supported secret patterns and return tokenized text. Undetected secrets may remain in the returned text. Persist=false previews handles without enrolling secrets.",
     inputSchema: {
       text: z.string(),
       persist: z.boolean().optional(),

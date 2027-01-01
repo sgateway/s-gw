@@ -43,6 +43,19 @@ async function fixture(listener: RequestListener) {
 }
 
 describe("owned HTTPS operations", () => {
+  it("preserves overlap as before and masks an isolated repeat in the response", async () => {
+    const a = "abcdefghijklmnopqrstuvwx", b = "qrstuvwxyz0123456789ABCD";
+    const union = a + b.slice(8);
+    const f = await fixture((_req, res) => res.end(`${union}\n${a}\nTOKEN=${a}\nTOKEN=${b}`));
+    const request = await f.store.createRequest(f.handle.handle, buildHttpRequestAction(f.spec), "synthetic response");
+    await f.store.approveRequest(request.id);
+    const result = await executeApprovedRequest(f.store, request.id, { http: { ca: f.ca } });
+    const lines = JSON.parse(result.stdout).body.split("\n");
+    expect(lines[0]).toBe(union);
+    expect(lines[1]).toMatch(/^<<SGW_SECRET:/);
+    expect(lines[2]).toBe(`TOKEN=${lines[1]}`);
+    expect(lines[3]).toMatch(/^TOKEN=<<SGW_SECRET:/);
+  });
   it("requires exact destination policy and rejects URL/header/body ambiguity", async () => {
     const f = await fixture((_req, res) => res.end("fixture"));
     await expect(f.store.createRequest(f.handle.handle, buildHttpRequestAction({ ...f.spec, url: "https://other.example.test/" }), "wrong destination")).rejects.toThrow("exact");
