@@ -24,19 +24,27 @@ const args = [require('node:path').basename(process.argv[1] || ''), ...process.a
 const log = process.env.OP_LOG;
 if (log) fs.appendFileSync(log, 'x');
 let output;
-if (args[0] === 'item' && args[1] === 'list') output = JSON.stringify([{id:'item',title:'é-€-🔐'}]);
+if (process.env.OP_ERROR) output = Buffer.from(process.env.OP_BYTES, 'base64');
+else if (args[0] === 'item' && args[1] === 'list') output = JSON.stringify([{id:'item',title:'é-€-🔐'}]);
 else if (args[0] === 'item' && args[1] === 'get') output = JSON.stringify({id:'item',title:'é-€-🔐',fields:Array.from({length:1000},(_,i)=>({id:'p'+i,label:'password '+i,type:'CONCEALED',reference:'op://Example/é-€-🔐/p'+i}))});
 else if (process.env.OP_LARGE) output = 'x' + 'é'.repeat(34000) + '\\n';
 else output = Buffer.from(process.env.OP_BYTES, 'base64');
 const b = Buffer.isBuffer(output) ? output : Buffer.from(output);
 const split = Number(process.env.OP_SPLIT || 0);
 const fd = process.env.OP_ERROR ? 2 : 1;
+function writeAll(bytes) {
+  let offset = 0;
+  while (offset < bytes.length) {
+    try { offset += fs.writeSync(fd, bytes, offset); }
+    catch (error) { if (error.code !== 'EAGAIN') throw error; }
+  }
+}
 if (split > 0 && split < b.length) {
-  fs.writeSync(fd, b.subarray(0, split));
+  writeAll(b.subarray(0, split));
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 100);
-  fs.writeSync(fd, b.subarray(split));
+  writeAll(b.subarray(split));
   process.exit(process.env.OP_ERROR ? 1 : 0);
-} else { fs.writeSync(fd, b); process.exit(process.env.OP_ERROR ? 1 : 0); }
+} else { writeAll(b); process.exit(process.env.OP_ERROR ? 1 : 0); }
 }
 `);
   oldOptions = process.env.NODE_OPTIONS;
@@ -74,6 +82,12 @@ it("reads large values and preserves line endings and invalid trailing bytes", a
   }
 });
 
+it("decodes a split incomplete character at end of output", async () => {
+  process.env.OP_BYTES = Buffer.from([0x61, 0xe2, 0x82]).toString("base64");
+  process.env.OP_SPLIT = "2";
+  expect(await readOnePasswordReference("op://Example/item/field")).toBe("a�");
+});
+
 it("reads large item JSON with split characters", async () => {
   const bytes = Buffer.from(JSON.stringify([{ id: "item", title: "é-€-🔐" }]));
   process.env.OP_SPLIT = String(bytes.indexOf(Buffer.from("€")) + 1);
@@ -88,7 +102,7 @@ it("reads split error text", async () => {
   process.env.OP_SPLIT = String(bytes.indexOf(Buffer.from("🔐")) + 2);
   process.env.OP_ERROR = "1";
   await expect(readOnePasswordReference("op://Example/item/field")).rejects.toThrow(`1Password read failed: ${secret}`);
-  await expect(listOnePasswordSecretReferences("Example")).rejects.toThrow("1Password command failed:");
+  await expect(listOnePasswordSecretReferences("Example")).rejects.toThrow(`1Password command failed: ${secret}`);
 });
 
 it("caches the correct value for a reusable approval", async () => {
