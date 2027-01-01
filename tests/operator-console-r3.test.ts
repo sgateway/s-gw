@@ -123,6 +123,9 @@ function homeEntries(): string[] {
 
 const consolePlist = (args: unknown) => ({ ProgramArguments: args });
 
+// Windows checkouts may turn LF into CRLF; the source checks below expect LF text.
+const repoText = (file: string) => readFileSync(file, "utf8").replace(/\r\n/gu, "\n");
+
 // Searches only the writeLauncher() body, so another write earlier in the builder cannot
 // stand in for the launcher. Anything it cannot find is an error, never a pass.
 function launcherTemplate(buildSource: string): string {
@@ -144,7 +147,7 @@ function builderLauncherText(buildSource: string): string {
 const futureMarker = "# synthetic future launcher, test only\n";
 const markFuture = (text: string) => text.replace(/^(#![^\n]*\n)/u, `$1${futureMarker}`);
 function currentBuilder(): string {
-  return readFileSync(path.join(process.cwd(), "scripts", "build-installers.mjs"), "utf8");
+  return repoText(path.join(process.cwd(), "scripts", "build-installers.mjs"));
 }
 function futureLauncherText(): string {
   const text = markFuture(builderLauncherText(currentBuilder()));
@@ -361,7 +364,7 @@ describe("service definitions under the standard label", () => {
   });
 
   it("knows the launcher text the current app build writes", () => {
-    const build = readFileSync(path.join(process.cwd(), "scripts", "build-installers.mjs"), "utf8");
+    const build = repoText(path.join(process.cwd(), "scripts", "build-installers.mjs"));
     expectBuilderTextKnown(build, bundledLauncherTexts);
   });
 
@@ -687,7 +690,7 @@ describe("refusal guidance for the service check", () => {
   });
 
   it("points at a docs section that exists and does not promise a fix", () => {
-    const docs = readFileSync(path.join(process.cwd(), "docs", "deployment.md"), "utf8");
+    const docs = repoText(path.join(process.cwd(), "docs", "deployment.md"));
     const start = docs.indexOf("\n#### Operator console: service compatibility\n");
     expect(start).toBeGreaterThan(0);
     const section = docs.slice(start, docs.indexOf("\n#", start + 10));
@@ -759,7 +762,7 @@ describe("diagnostics across every refusal path", () => {
     // Nothing under LaunchAgents: only 8718 is reserved, and the check passes for another port.
     await expect(checkOperatorConsoleStart(check({ readPlist: () => { throw new Error("not read"); } }))).resolves.toBeUndefined();
     // The CLI imports only the start check, and calls it only under --operator-auth.
-    const cliSource = readFileSync(path.join(process.cwd(), "src", "cli.ts"), "utf8");
+    const cliSource = repoText(path.join(process.cwd(), "src", "cli.ts"));
     const imports = cliSource.split("\n").filter((line) => line.includes("operator-console"));
     expect(imports).toEqual(['import { checkOperatorConsoleStart } from "./operator-console.js";']);
     expect(cliSource).toMatch(/if \(protectedOperator\) \{\s*await checkOperatorConsoleStart\(/u);
@@ -767,7 +770,7 @@ describe("diagnostics across every refusal path", () => {
   });
 
   it("never uses the broad wording anywhere in the checks", () => {
-    const src = readFileSync(path.join(process.cwd(), "src", "operator-console.ts"), "utf8");
+    const src = repoText(path.join(process.cwd(), "src", "operator-console.ts"));
     expect(src).not.toContain("Nothing was changed");
   });
 
@@ -780,7 +783,8 @@ describe("diagnostics across every refusal path", () => {
     expect(homeEntries()).toEqual([]);
   });
 
-  it("explains a LaunchAgents path that cannot be checked", async () => {
+  // Windows reports ENOENT here and lets the start go on; the LaunchAgents check only matters on macOS.
+  it.skipIf(process.platform === "win32")("explains a LaunchAgents path that cannot be checked", async () => {
     // Library/LaunchAgents is a plain file here, so lstat of the plist fails with ENOTDIR.
     const odd = path.join(root, "oddhome");
     mkdirSync(path.join(odd, "Library"), { recursive: true });
@@ -822,6 +826,17 @@ describe("diagnostics across every refusal path", () => {
 
     const withUser = await run({ SGW_CONSOLE_URL: `ftp://user:${marker}@127.0.0.1:21/` });
     expect(withUser).not.toContain(marker);
+  });
+
+  it("refuses script-like menu-bar URLs and names their scheme", async () => {
+    placePlist("com.s-gw.sgw.menubar.plist");
+    const run = (value: string) => failOf(checkOperatorConsoleStart(check({ readPlist: () => ({ EnvironmentVariables: { SGW_CONSOLE_URL: value } }), selectedCli: selected })));
+    for (const [value, scheme] of [["javascript:alert(1)", "javascript:"], ["data:text/html,hi", "data:"], ["vbscript:msgbox(1)", "vbscript:"], ["VBScript:msgbox(1)", "vbscript:"]]) {
+      const message = await run(value);
+      expect(message).toContain(`does not recognise the ${scheme} SGW_CONSOLE_URL`);
+      expect(message).not.toContain("msgbox");
+      menuGuidance(message);
+    }
   });
 
   it("keeps the regular menu-bar URL working", () => {

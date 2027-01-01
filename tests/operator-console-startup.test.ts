@@ -1,7 +1,8 @@
 import { request as httpRequest } from "node:http";
+import { mkdtempSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
 
 // The real instance key resolves the s-gw home through realpath; these tests never
 // touch a store, so a constant stands in.
@@ -14,8 +15,12 @@ const { startConsoleServer } = await import("../src/console-server.js");
 
 type Running = Awaited<ReturnType<typeof startConsoleServer>>;
 
-// Never created. Every path the server might look at points here.
-const nowhere = path.join(os.tmpdir(), `sgw-startup-never-created-${process.pid}`);
+// Never created. Every path the server might look at points here. It sits inside a
+// private mkdtemp folder so nobody else can plant files at a guessable tmp path.
+const scratch = mkdtempSync(path.join(os.tmpdir(), "sgw-startup-"));
+const nowhere = path.join(scratch, "never-created");
+
+afterAll(() => rmSync(scratch, { recursive: true, force: true }));
 
 let running: Running | undefined;
 

@@ -419,7 +419,7 @@ function consoleFlags(args: string[]): CommandMatch {
 
 // Schemes named back in a refusal. Anything else is described, not quoted: the value is
 // a person's environment setting and its first part could be anything.
-const namedSchemes = ["ws:", "wss:", "file:", "unix:", "ftp:", "data:", "javascript:"];
+const namedSchemes = ["ws:", "wss:", "file:", "unix:", "ftp:", "data:", "javascript:", "vbscript:"];
 const privateCheck = "Look at SGW_CONSOLE_URL in that file yourself; you do not need to share its value. For this check it must be an http: or https: address.";
 
 export function menuBarConsolePort(file: string, plist: Record<string, unknown>): number | undefined {
