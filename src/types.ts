@@ -81,6 +81,8 @@ export interface SecretPolicy {
   injectEnv?: string;
   allowedCommands: string[];
   allowedDestinations?: string[];
+  allowedPaths?: string[];
+  allowedPins?: string[];
   maxOutputBytes: number;
 }
 
@@ -192,6 +194,7 @@ export interface HttpRequestSpec {
   method: "GET" | "HEAD" | "POST" | "PUT" | "PATCH" | "DELETE";
   headers: Record<string, string>;
   body?: string;
+  pinSha256?: string;
   auth: { kind: "bearer" } | { kind: "header"; name: string } | { kind: "basic"; username: string };
 }
 

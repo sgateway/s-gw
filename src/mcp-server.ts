@@ -258,12 +258,13 @@ server.registerTool(
       auth: z.discriminatedUnion("kind", [z.object({ kind: z.literal("bearer") }),
         z.object({ kind: z.literal("header"), name: z.string() }),
         z.object({ kind: z.literal("basic"), username: z.string() })]),
+      pinSha256: z.string().optional().describe("SHA-256 fingerprint of the one self-signed certificate to trust for this request."),
       timeoutMs: z.number().int().positive().optional(), reason: z.string().optional()
     }
   },
-  async ({ handle, url, method, headers, body, auth, timeoutMs, reason }) => {
+  async ({ handle, url, method, headers, body, auth, pinSha256, timeoutMs, reason }) => {
     const secret = await store.getSecretRecord(handle);
-    const action = buildHttpRequestAction({ url, method, headers: headers || {}, body, auth }, timeoutMs, secret.policy.injectEnv);
+    const action = buildHttpRequestAction({ url, method, headers: headers || {}, body, auth, ...(pinSha256 !== undefined ? { pinSha256 } : {}) }, timeoutMs, secret.policy.injectEnv);
     const request = await store.createRequest(handle, action, reason || "Agent requested an owned HTTPS operation.", mcpAgentContext());
     return asText({ approvalRequired: request.state !== "approved", request });
   }

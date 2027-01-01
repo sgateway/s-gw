@@ -409,11 +409,19 @@ struct HttpRequestSpec: Decodable, Hashable, Sendable {
   let method: String
   let headers: [String: String]
   let body: String?
+  let pinSha256: String?
   let auth: HttpAuthSpec
+
+  // Pinned requests say so on the card: the exact fingerprint and what it replaces. No credential is involved.
+  var certificateTrustDetails: String? {
+    guard let pinSha256, !pinSha256.isEmpty else { return nil }
+    return "Certificate pin: sha256:\(pinSha256)\nTrust mode: pinned certificate only. s-gw trusts this one self-signed certificate for this request and skips the certificate authority and hostname checks; a different certificate is refused before any credential is sent."
+  }
 
   var approvalDetails: String {
     let headerLines = headers.keys.sorted().map { "\($0): \(headers[$0]!)" }.joined(separator: "\n")
-    return "\(method) \(url)\nAuthentication: \(auth.kind) \(auth.name ?? auth.username ?? "")\nHeaders:\n\(headerLines)\nBody:\n\(body ?? "(none)")"
+    let trust = certificateTrustDetails.map { "\n\($0)" } ?? ""
+    return "\(method) \(url)\(trust)\nAuthentication: \(auth.kind) \(auth.name ?? auth.username ?? "")\nHeaders:\n\(headerLines)\nBody:\n\(body ?? "(none)")"
   }
 }
 

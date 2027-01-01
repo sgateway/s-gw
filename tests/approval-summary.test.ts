@@ -101,6 +101,18 @@ describe("approval summary text", () => {
     expect(summary.decisions.alwaysAllow.rows).toContainEqual({ label: "Request", value: "only this exact method, URL, headers and body" });
   });
 
+  it("marks a pinned self-signed request and shows the certificate and policy scope without credentials", async () => {
+    const pin = "cd".repeat(32);
+    const action = buildHttpRequestAction({ url: "https://lab.example.test:8443/api/v1/status", method: "GET", headers: {}, auth: { kind: "bearer" }, pinSha256: pin });
+    const handles = [{ ...context.handles[0], policy: { ...context.handles[0].policy, allowedPaths: ["/api/v1"], allowedPins: [pin] } }];
+    const summary = await buildApprovalSummary(requestFor(action), { ...context, handles });
+    expect(summary.action).toBe("send GET to lab.example.test:8443/api/v1/status (pinned self-signed certificate)");
+    expect(summary.details).toContain(`Certificate pin: sha256:${pin}`);
+    expect(summary.details).toContain("Policy paths: /api/v1");
+    expect(summary.details).toContain(`Policy certificate pins: sha256:${pin}`);
+    expect(summary.decisions.alwaysAllow.rows).toContainEqual({ label: "Request", value: `only this exact method, URL, headers and body, and certificate sha256:${pin}` });
+  });
+
   it("describes an SSH command with host and shows a broad target scope", async () => {
     const action = buildSshSessionAction({ target: "deploy@build.example.test", port: 2222, args: ["systemctl", "restart", "app"] });
     const summary = await buildApprovalSummary(requestFor(action), context);
