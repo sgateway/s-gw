@@ -5,9 +5,11 @@ import path from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { resolveCommandExecutable } from "./command-path.js";
 import type { SecretType } from "./types.js";
+import { maskSubmittedValue } from "./provider-error-mask.js";
 import { PublicError } from "./public-error.js";
 
 const GATED_REAL_OP_SUFFIX = ".sgw-real";
+const READ_VALUE_MASKS = ["[1Password value]", "[hidden]", "<masked>", "#"];
 
 // "approved" may use the real CLI behind a local op gate. Use it only after an
 // approved request or for metadata-only listing; everything else keeps going
@@ -274,8 +276,7 @@ export async function readOnePasswordReference(
   }
 
   if (status.code !== 0) {
-    const message = stderr.trim() || stdout.trim() || `${command} read failed.`;
-    throw new Error(`1Password read failed: ${message}`);
+    throw new Error(`1Password read failed: ${readFailureDetail(command, status.code, stdout, stderr)}`);
   }
 
   if (!stdout) {
@@ -283,6 +284,18 @@ export async function readOnePasswordReference(
   }
 
   return stdout.replace(/\r?\n$/, "");
+}
+
+// `op read` prints the value on standard output, so a failed read never repeats that
+// text. It is only used to find the same value inside the explanation on standard error.
+function readFailureDetail(command: string, code: number | null, stdout: string, stderr: string): string {
+  const explanation = stderr.trim();
+  const value = stdout.trim();
+  if (!explanation && !value) return `${command} read failed.`;
+  if (explanation && explanation !== value) return maskSubmittedValue(explanation, value, READ_VALUE_MASKS);
+
+  const ending = code === null ? "was stopped" : `exited with code ${code}`;
+  return `${command} ${ending}. Its output is not shown because it can hold the secret value.`;
 }
 
 async function runOpJson<T>(args: string[], route: OnePasswordRoute): Promise<T> {
