@@ -227,4 +227,6 @@ s-gw treats command grants as exact strings after normalization:
 printf '%s' "$TOKEN" | s-gw secret add --name prod-token --type api-token --value-stdin --inject-env TOKEN --allow-command "$(command -v node)"
 ```
 
+Optionally pin a helper by content. `--allow-command-sha256 /path/helper=SHA256` on `secret add` (or `secret allow-command HANDLE --command /path/helper --sha256 SHA256`) pins a direct helper for that handle; `request env-command --command-sha256 SHA256` pins it for one request; `approval policy add --command-sha256 SHA256` matches only those bytes. For an interpreter run such as `python3 job.py`, pin the script with `--arg-sha256 INDEX=SHA256` (INDEX counts `--arg` values from 0; a policy uses `--arg-digest SHA256`). A pin on an interpreter alone is refused because it would not pin the script. Pinned files run from a private copy, so they must be self-contained, at most 16 MiB, and are not supported on Windows. Unpinned commands behave exactly as before.
+
 If a handle is enrolled with `/opt/homebrew/bin/node`, an agent request for plain `node` is denied. If a handle is enrolled with plain `node`, an agent request for `/opt/homebrew/bin/node` is denied. Prefer absolute command paths for production policies.

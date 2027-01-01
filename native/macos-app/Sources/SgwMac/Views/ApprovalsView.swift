@@ -34,6 +34,22 @@ struct ApprovalsView: View {
                 .lineLimit(1)
                 .truncationMode(.middle)
                 .help(executable)
+              if let digest = request.action.commandSha256 {
+                Text("Executable SHA-256 \(digest)")
+                  .font(.caption2.monospaced())
+                  .foregroundStyle(.secondary)
+                  .lineLimit(1)
+                  .truncationMode(.middle)
+                  .help(digest)
+              }
+              ForEach(request.action.argPins ?? [], id: \.index) { pin in
+                Text("Script arg \(pin.index) SHA-256 \(pin.sha256)")
+                  .font(.caption2.monospaced())
+                  .foregroundStyle(.secondary)
+                  .lineLimit(1)
+                  .truncationMode(.middle)
+                  .help(pin.path ?? pin.sha256)
+              }
             }
           }
           TableColumn("Handle") { request in
@@ -79,6 +95,22 @@ struct RequestRow: View {
           .foregroundStyle(.secondary)
           .lineLimit(1)
           .truncationMode(.middle)
+        if let digest = request.action.commandSha256 {
+          Text("Executable SHA-256 \(digest) (file only)")
+            .font(.caption2.monospaced())
+            .foregroundStyle(.secondary)
+            .lineLimit(1)
+            .truncationMode(.middle)
+            .help(digest)
+        }
+        ForEach(request.action.argPins ?? [], id: \.index) { pin in
+          Text("Script arg \(pin.index) SHA-256 \(pin.sha256)")
+            .font(.caption2.monospaced())
+            .foregroundStyle(.secondary)
+            .lineLimit(1)
+            .truncationMode(.middle)
+            .help(pin.path ?? pin.sha256)
+        }
         Text(SGWText.shortHandle(request.handle))
           .font(.caption2.monospaced())
           .foregroundStyle(.secondary)

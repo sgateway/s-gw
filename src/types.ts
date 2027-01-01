@@ -49,6 +49,8 @@ export interface ApprovalPolicyConditions {
   actionKinds?: ApprovalPolicyActionKind[];
   commands?: string[];
   resolvedCommands?: string[];
+  commandSha256s?: string[];
+  argSha256s?: string[];
   injectEnvs?: string[];
   workingDirs?: string[];
   sshTargets?: string[];
@@ -80,6 +82,8 @@ export interface EncryptedBox {
 export interface SecretPolicy {
   injectEnv?: string;
   allowedCommands: string[];
+  // Optional SHA-256 of the helper file behind an allowed command, keyed by the normalized grant.
+  commandSha256?: Record<string, string>;
   allowedDestinations?: string[];
   maxOutputBytes: number;
 }
@@ -173,10 +177,19 @@ export interface CommandEnvBinding {
   injectEnv: string;
 }
 
+export interface ArgPin {
+  index: number;
+  sha256: string;
+  path?: string;
+}
+
 export interface CommandAction {
   kind: ApprovalPolicyActionKind;
   command: string;
   resolvedCommand?: string;
+  commandSha256?: string;
+  // Script or other file arguments pinned by content; execution runs a private copy of each.
+  argPins?: ArgPin[];
   args: string[];
   injectEnv: string;
   env?: CommandEnvBinding[];
