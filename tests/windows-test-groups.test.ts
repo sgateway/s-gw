@@ -47,7 +47,7 @@ describe("Windows test groups", () => {
     expect(workflow).toContain("needs: windows_shards");
     expect(workflow).toContain("WINDOWS_RESULT: ${{ needs.windows_shards.result }}");
     expect(workflow).toContain(
-      "SGW_WINDOWS_ACL_OPERATION_TIMEOUT_MS: ${{ matrix.group == 'acl' && '120000' || '' }}"
+      "SGW_WINDOWS_ACL_OPERATION_TIMEOUT_MS: ${{ (matrix.group == 'acl' || matrix.group == 'core') && '120000' || '' }}"
     );
     expect(workflow).toContain("SGW_WINDOWS_CREDENTIAL_HELPER_TIMEOUT_MS: 120000");
     expect(workflow).toContain(
