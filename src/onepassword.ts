@@ -2,6 +2,7 @@ import { spawn, spawnSync } from "node:child_process";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { StringDecoder } from "node:string_decoder";
 import { resolveCommandExecutable } from "./command-path.js";
 import type { SecretType } from "./types.js";
 import { PublicError } from "./public-error.js";
@@ -236,6 +237,8 @@ export async function readOnePasswordReference(
 
   let stdout = "";
   let stderr = "";
+  const stdoutDecoder = new StringDecoder("utf8");
+  const stderrDecoder = new StringDecoder("utf8");
   let timedOut = false;
   let killTimer: NodeJS.Timeout | undefined;
   const timeout = setTimeout(() => {
@@ -245,16 +248,18 @@ export async function readOnePasswordReference(
   }, timeoutMs);
 
   child.stdout?.on("data", (chunk: Buffer) => {
-    stdout += chunk.toString("utf8");
+    stdout += stdoutDecoder.write(chunk);
   });
   child.stderr?.on("data", (chunk: Buffer) => {
-    stderr += chunk.toString("utf8");
+    stderr += stderrDecoder.write(chunk);
   });
 
   const status = await new Promise<{ code: number | null; error?: Error }>((resolve) => {
     child.on("error", (error) => resolve({ code: null, error }));
     child.on("close", (code) => resolve({ code }));
   });
+  stdout += stdoutDecoder.end();
+  stderr += stderrDecoder.end();
   clearTimeout(timeout);
   if (killTimer) {
     clearTimeout(killTimer);
@@ -300,6 +305,8 @@ async function runOp(args: string[], route: OnePasswordRoute, input?: string): P
 
   let stdout = "";
   let stderr = "";
+  const stdoutDecoder = new StringDecoder("utf8");
+  const stderrDecoder = new StringDecoder("utf8");
   let timedOut = false;
   let killTimer: NodeJS.Timeout | undefined;
   const timeout = setTimeout(() => {
@@ -313,16 +320,18 @@ async function runOp(args: string[], route: OnePasswordRoute, input?: string): P
   }
 
   child.stdout?.on("data", (chunk: Buffer) => {
-    stdout += chunk.toString("utf8");
+    stdout += stdoutDecoder.write(chunk);
   });
   child.stderr?.on("data", (chunk: Buffer) => {
-    stderr += chunk.toString("utf8");
+    stderr += stderrDecoder.write(chunk);
   });
 
   const status = await new Promise<{ code: number | null; error?: Error }>((resolve) => {
     child.on("error", (error) => resolve({ code: null, error }));
     child.on("close", (code) => resolve({ code }));
   });
+  stdout += stdoutDecoder.end();
+  stderr += stderrDecoder.end();
   clearTimeout(timeout);
   if (killTimer) {
     clearTimeout(killTimer);
