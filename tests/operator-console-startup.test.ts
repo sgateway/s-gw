@@ -2,7 +2,7 @@ import { request as httpRequest } from "node:http";
 import { mkdtempSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 
 // The real instance key resolves the s-gw home through realpath; these tests never
 // touch a store, so a constant stands in.
@@ -17,10 +17,18 @@ type Running = Awaited<ReturnType<typeof startConsoleServer>>;
 
 // Never created. Every path the server might look at points here. It sits inside a
 // private mkdtemp folder so nobody else can plant files at a guessable tmp path.
-const scratch = mkdtempSync(path.join(os.tmpdir(), "sgw-startup-"));
-const nowhere = path.join(scratch, "never-created");
+// Made in beforeAll, after tests/setup.ts has created the Windows temp root.
+let scratch = "";
+let nowhere = "";
 
-afterAll(() => rmSync(scratch, { recursive: true, force: true }));
+beforeAll(() => {
+  scratch = mkdtempSync(path.join(os.tmpdir(), "sgw-startup-"));
+  nowhere = path.join(scratch, "never-created");
+});
+
+afterAll(() => {
+  if (scratch) rmSync(scratch, { recursive: true, force: true });
+});
 
 let running: Running | undefined;
 
