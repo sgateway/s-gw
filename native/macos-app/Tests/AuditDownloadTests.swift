@@ -10,6 +10,36 @@ import WebKit
 @MainActor private var suggestedName = ""
 @MainActor private var createAfterApproval = false
 
+@MainActor
+private final class NavigationProbe: NSObject, WKNavigationDelegate, WKDownloadDelegate {
+  let coordinator: ConsoleWebAppView.Coordinator
+  var downloads = 0
+  var lastPolicy: WKNavigationActionPolicy?
+  var temporaryFiles: [URL] = []
+  init(_ coordinator: ConsoleWebAppView.Coordinator) { self.coordinator = coordinator }
+  func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction, decisionHandler: @escaping @MainActor (WKNavigationActionPolicy) -> Void) {
+    if action.shouldPerformDownload { downloads += 1 }
+    coordinator.webView(webView, decidePolicyFor: action) { policy in
+      if action.shouldPerformDownload { self.lastPolicy = policy }
+      decisionHandler(policy)
+    }
+  }
+  func webView(_ webView: WKWebView, navigationAction: WKNavigationAction, didBecome download: WKDownload) {
+    coordinator.webView(webView, navigationAction: navigationAction, didBecome: download)
+    download.delegate = self
+  }
+  func download(_ download: WKDownload, decideDestinationUsing response: URLResponse, suggestedFilename: String, completionHandler: @escaping @MainActor (URL?) -> Void) {
+    coordinator.download(download, decideDestinationUsing: response, suggestedFilename: suggestedFilename) { url in
+      if let url { self.temporaryFiles.append(url) }
+      completionHandler(url)
+    }
+  }
+  func downloadDidFinish(_ download: WKDownload) { coordinator.downloadDidFinish(download) }
+  func download(_ download: WKDownload, didFailWithError error: any Error, resumeData: Data?) {
+    coordinator.download(download, didFailWithError: error, resumeData: resumeData)
+  }
+}
+
 extension NSSavePanel {
   @objc fileprivate func test_beginSheet(for window: NSWindow, completionHandler: @escaping (NSApplication.ModalResponse) -> Void) {
     panelCount += 1
@@ -91,6 +121,9 @@ struct AuditDownloadTests {
       let text = findWebView(view).flatMap { evaluate("document.body.innerText", $0) as? String } ?? "no web view"
       fail("audit control did not load. Page says: \(text)")
     }
+    guard let coordinator = webView.navigationDelegate as? ConsoleWebAppView.Coordinator else { fail("coordinator missing") }
+    let probe = NavigationProbe(coordinator)
+    webView.navigationDelegate = probe
     _ = evaluate("window.stillHere = true", webView)
     let click = "document.querySelector('.sgw-event-export').click()"
     let saved = folder.appendingPathComponent("saved.csv")
@@ -139,21 +172,34 @@ struct AuditDownloadTests {
     window.endSheet(window.sheets[0])
 
     // Nothing but the console's own export may reach the panel.
-    for href in ["data:text/csv,x", "/api/audit.csv", "blob:http://127.0.0.1:9/x"] {
+    for href in ["data:text/csv,x", "/api/audit.csv"] {
+      let before = probe.downloads
       _ = evaluate("(() => { const a = document.createElement('a'); a.href = '\(href)'; a.download = 'x.csv'; document.body.append(a); a.click(); })()", webView)
-      _ = waitUntil(1) { false }
+      guard waitUntil(5, { probe.downloads > before }) else { fail("\(href) did not start a download") }
+      guard probe.lastPolicy == .cancel else { fail("\(href) was not refused") }
       guard panelCount == 6 else { fail("\(href) reached the save panel") }
       guard evaluate("window.stillHere === true", webView) as? Bool == true else { fail("\(href) reloaded the console page") }
     }
     for spec in [("wrong.csv", "text/csv"), ("s-gw-audit.csv", "text/plain")] {
+      let before = probe.downloads
       _ = evaluate("(() => { const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob(['x'], {type: '\(spec.1)'})); a.download = '\(spec.0)'; a.click(); })()", webView)
+      guard waitUntil(5, { probe.downloads > before }) else { fail("wrong name or type did not start a download") }
       _ = waitUntil(1) { false }
       guard panelCount == 6 else { fail("wrong name or type reached the save panel") }
     }
+    guard !ConsoleWebAppView.Coordinator.isConsoleBlobURL(URL(string: "blob:http://127.0.0.1:9/x")!, console: url) else { fail("other-port blob accepted") }
+    webView.loadHTMLString("<html><body>ready</body></html>", baseURL: url)
+    guard waitUntil(5, { evaluate("document.body?.textContent === 'ready'", webView) as? Bool == true }) else { fail("subframe test page did not load") }
+    let beforeSubframe = probe.downloads
     let subframeClicked = evaluate("(() => { const frame = document.createElement('iframe'); document.body.append(frame); const doc = frame.contentDocument; const a = doc.createElement('a'); a.href = frame.contentWindow.URL.createObjectURL(new Blob(['x'], {type:'text/csv'})); a.download = 's-gw-audit.csv'; doc.body.append(a); let clicked = false; a.addEventListener('click', () => { clicked = true; }); a.click(); return clicked; })()", webView) as? Bool == true
     guard subframeClicked else { fail("subframe click did not run") }
-    _ = waitUntil(1) { false }
+    guard waitUntil(5, { probe.downloads > beforeSubframe }) else { fail("subframe download did not start") }
+    guard probe.lastPolicy == .cancel else { fail("subframe download was not refused") }
     guard panelCount == 6 else { fail("subframe download reached the save panel") }
+    guard !probe.temporaryFiles.isEmpty else { fail("no temporary files were observed") }
+    let leftover = probe.temporaryFiles.filter { FileManager.default.fileExists(atPath: $0.path) }
+    for file in leftover { try? FileManager.default.removeItem(at: file) }
+    guard leftover.isEmpty else { fail("temporary CSV was not removed") }
     print("AUDIT_DOWNLOAD_TESTS_OK")
   }
 }

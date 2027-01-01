@@ -28,7 +28,8 @@ struct ConsoleWebAppView: NSViewRepresentable {
   final class Coordinator: NSObject, WKNavigationDelegate, WKDownloadDelegate {
     private var requestedURL: URL?
     private var retryTask: Task<Void, Never>?
-    private weak var webView: WKWebView?
+    private static var activeDownloads: [ObjectIdentifier: Coordinator] = [:]
+    private var downloadWindows: [ObjectIdentifier: NSWindow] = [:]
     private var pendingSaves: [ObjectIdentifier: (temp: URL, target: URL, replace: Bool)] = [:]
 
     func load(_ url: URL, in webView: WKWebView) {
@@ -75,7 +76,9 @@ struct ConsoleWebAppView: NSViewRepresentable {
     }
 
     func webView(_ webView: WKWebView, navigationAction: WKNavigationAction, didBecome download: WKDownload) {
-      self.webView = webView
+      let id = ObjectIdentifier(download)
+      Self.activeDownloads[id] = self
+      if let window = webView.window { downloadWindows[id] = window }
       download.delegate = self
     }
 
@@ -85,53 +88,74 @@ struct ConsoleWebAppView: NSViewRepresentable {
       suggestedFilename: String,
       completionHandler: @escaping @MainActor (URL?) -> Void
     ) {
+      let id = ObjectIdentifier(download)
       guard suggestedFilename == "s-gw-audit.csv", response.mimeType?.lowercased() == "text/csv" else {
+        releaseDownload(id)
         return completionHandler(nil)
       }
-      guard let window = webView?.window else { return completionHandler(nil) }
+      guard let window = downloadWindows[id] else {
+        releaseDownload(id)
+        return completionHandler(nil)
+      }
       let panel = NSSavePanel()
       panel.nameFieldStringValue = "s-gw-audit.csv"
       panel.beginSheetModal(for: window) { answer in
-        guard answer == .OK, let target = panel.url else { return completionHandler(nil) }
+        guard answer == .OK, let target = panel.url else {
+          self.releaseDownload(id)
+          return completionHandler(nil)
+        }
         // WKDownload refuses a destination that exists, so replace only once the bytes are here.
         let temp = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         let replace = FileManager.default.fileExists(atPath: target.path)
-        self.pendingSaves[ObjectIdentifier(download)] = (temp, target, replace)
+        self.pendingSaves[id] = (temp, target, replace)
         completionHandler(temp)
       }
     }
 
     func downloadDidFinish(_ download: WKDownload) {
-      guard let save = pendingSaves.removeValue(forKey: ObjectIdentifier(download)) else { return }
-      defer { try? FileManager.default.removeItem(at: save.temp) }
+      let id = ObjectIdentifier(download)
+      guard let save = pendingSaves.removeValue(forKey: id) else { releaseDownload(id); return }
+      defer { try? FileManager.default.removeItem(at: save.temp); releaseDownload(id) }
       do {
         let data = try Data(contentsOf: save.temp)
         try data.write(to: save.target, options: save.replace ? .atomic : .withoutOverwriting)
       } catch {
-        showFailure(error)
+        showFailure(error, window: downloadWindows[id])
       }
     }
 
     func download(_ download: WKDownload, didFailWithError error: any Error, resumeData: Data?) {
-      guard let save = pendingSaves.removeValue(forKey: ObjectIdentifier(download)) else { return }
+      let id = ObjectIdentifier(download)
+      guard let save = pendingSaves.removeValue(forKey: id) else { releaseDownload(id); return }
+      defer { releaseDownload(id) }
       try? FileManager.default.removeItem(at: save.temp)
-      showFailure(error)
+      showFailure(error, window: downloadWindows[id])
     }
 
-    private func showFailure(_ error: any Error) {
-      guard let window = webView?.window else { return }
+    private func releaseDownload(_ id: ObjectIdentifier) {
+      downloadWindows.removeValue(forKey: id)
+      Self.activeDownloads.removeValue(forKey: id)
+    }
+
+    private func showFailure(_ error: any Error, window: NSWindow?) {
+      guard let window else { return }
       let alert = NSAlert(error: error)
       alert.messageText = "Could not save the audit CSV"
+      alert.informativeText = error.localizedDescription
       alert.beginSheetModal(for: window)
     }
 
     private func isConsoleBlob(_ action: WKNavigationAction) -> Bool {
-      guard let url = action.request.url, url.scheme == "blob", let requestedURL,
-            let inner = URL(string: String(url.absoluteString.dropFirst(5))) else { return false }
+      guard let url = action.request.url, let requestedURL else { return false }
       let origin = action.sourceFrame.securityOrigin
       return action.sourceFrame.isMainFrame && origin.protocol == requestedURL.scheme
         && origin.host == requestedURL.host && origin.port == (requestedURL.port ?? 80)
-        && inner.scheme == requestedURL.scheme
+        && Self.isConsoleBlobURL(url, console: requestedURL)
+    }
+
+    static func isConsoleBlobURL(_ url: URL, console requestedURL: URL) -> Bool {
+      guard url.scheme == "blob", let inner = URL(string: String(url.absoluteString.dropFirst(5))) else { return false }
+      return inner.scheme == requestedURL.scheme
         && inner.host == requestedURL.host && inner.port == requestedURL.port
     }
 
