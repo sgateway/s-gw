@@ -24,9 +24,9 @@ Current provider coverage includes:
 
 Scan tools replace every exact occurrence of a detected value with a `<<SGW_SECRET:...>>` handle token. Non-secret context around it remains visible so the agent can still reason about code structure. Detection covers supported patterns and cannot identify every secret.
 
-When occurrences overlap, scan results use one token for the entire span and include `overlapRecipes`, with original and tokenized output offsets and ordered slices of existing handles. Offsets and slice bounds use UTF-16 code units, with exclusive end positions. This metadata describes lengths and overlap relationships; it contains no secret values. s-gw cannot restore text from these recipes yet. A persisted recipe stops working if a referenced secret is deleted or replaced. A nonpersistent preview stores nothing and requires the original input to recover values. Approval summaries hide overlapping spans without returning recipes.
+When occurrences overlap, scan results use one token for the entire span and include `overlapRecipes`, with original and tokenized output offsets and ordered slices of existing handles. Offsets and slice bounds use UTF-16 code units, with exclusive end positions. This metadata describes lengths and overlap relationships; it contains no secret values. s-gw cannot restore text from these recipes yet. A persisted recipe stops working if a referenced secret is deleted or replaced. A nonpersistent preview stores nothing and requires the original input to recover values. Approval summaries hide repeated detected values within an argument and do not return recipes.
 
-Guard and HTTP output can still show a piece where two detected secrets overlap. Their existing output does not carry a recipe.
+Guard and HTTP output do not hide overlapping secrets that appear away from where they were detected. Every secret in that overlap can stay visible in full, not only the shared part, because this output does not carry a recipe. Repeats that do not overlap are hidden.
 
 ## Why Not Remote AI Detection
 

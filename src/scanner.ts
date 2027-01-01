@@ -314,7 +314,7 @@ export async function scanText(
   getHandle: HandleForCandidate,
   options: { includeOverlapRecipes?: boolean } = {}
 ): Promise<ScanResult> {
-  const candidates = collectCandidates(text);
+  const candidates = collectCandidates(text, options.includeOverlapRecipes === true);
   const findings: ScanFinding[] = [];
   const replacements: Array<{ start: number; end: number; token: string; handle: string; matched: boolean; value: string }> = [];
 
@@ -431,7 +431,7 @@ export function sanitizeKnownSecrets(text: string, pairs: Array<{ handle: string
   return out;
 }
 
-function collectCandidates(text: string): ScanCandidate[] {
+function collectCandidates(text: string, includeOverlaps = false): ScanCandidate[] {
   const found: ScanCandidate[] = [];
   for (const rule of detectorRules) {
     rule.regex.lastIndex = 0;
@@ -469,13 +469,16 @@ function collectCandidates(text: string): ScanCandidate[] {
 
   const out: ScanCandidate[] = [];
   let occupiedUntil = -1;
+  const spans = new Set<string>();
   for (const item of found) {
-    if (item.start < occupiedUntil) {
+    const span = `${item.start}:${item.end}`;
+    if (spans.has(span) || (!includeOverlaps && item.start < occupiedUntil)) {
       continue;
     }
 
     out.push(item);
-    occupiedUntil = item.end;
+    spans.add(span);
+    occupiedUntil = Math.max(occupiedUntil, item.end);
   }
 
   return out;
