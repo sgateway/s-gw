@@ -1866,7 +1866,10 @@ function logUnexpectedError(error: unknown, req: IncomingMessage): void {
   const areas = ["health", "state", "agents", "audit.csv", "approval", "scan", "secrets", "onepassword", "requests"];
   const area = areas.find((name) => pathname === `/api/${name}` || pathname.startsWith(`/api/${name}/`));
   const method = ["GET", "POST", "DELETE"].includes(req.method || "") ? req.method : "request";
-  const operation = area ? `${method} ${area}` : "console page";
+  const actions = ["approve", "approve-policy", "deny", "execute", "recover", "install", "uninstall", "preview", "import", "arrange"];
+  const lastSegment = pathname.split("/").at(-1) || "";
+  const action = actions.includes(lastSegment) ? ` ${lastSegment}` : "";
+  const operation = area ? `${method} ${area}${action}` : "page";
 
   let kind = error === null ? "null" : typeof error;
   let detail = "";
