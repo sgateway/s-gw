@@ -34,7 +34,18 @@ let running: RunningConsoleServer | undefined;
 let chrome: ChildProcess | undefined;
 let cdp: Cdp | undefined;
 let oldEnv: NodeJS.ProcessEnv;
-let browserSteps: string[] = [];
+let browserSteps: Array<{ name: string; elapsed: number; count: number; failed: boolean }> = [];
+
+function recordBrowserStep(name: string, elapsed: number, failed = false): void {
+  const index = browserSteps.findIndex((step) => step.name === name && step.failed === failed);
+  const previous = index < 0 ? undefined : browserSteps.splice(index, 1)[0];
+  browserSteps.push({ name, elapsed: elapsed + (previous?.elapsed ?? 0), count: (previous?.count ?? 0) + 1, failed });
+  if (browserSteps.length > 15) browserSteps.shift();
+}
+
+function formatBrowserSteps(): string {
+  return browserSteps.map((step) => `${step.name}: ${step.elapsed}ms${step.count > 1 ? ` (${step.count} times)` : ""}${step.failed ? " (failed)" : ""}`).join(", ");
+}
 
 async function browserStep<T>(name: string, pending: Promise<T>, ms = 8_000): Promise<T> {
   const start = performance.now();
@@ -43,13 +54,13 @@ async function browserStep<T>(name: string, pending: Promise<T>, ms = 8_000): Pr
     const result = await Promise.race([pending, new Promise<never>((_, reject) => {
       timer = setTimeout(() => reject(new Error(`timeout waiting for ${name}`)), ms);
     })]);
-    browserSteps.push(`${name}: ${Math.round(performance.now() - start)}ms`);
+    recordBrowserStep(name, Math.round(performance.now() - start));
     return result;
   } catch (error) {
     const message = error instanceof Error ? error.message : "unknown error";
     const elapsed = Math.round(performance.now() - start);
-    const previous = browserSteps.join(", ");
-    browserSteps.push(`${name}: ${elapsed}ms (failed)`);
+    const previous = formatBrowserSteps();
+    recordBrowserStep(name, elapsed, true);
     throw new Error(`${name} failed after ${elapsed}ms: ${message}; previous steps: ${previous}`);
   } finally {
     if (timer) clearTimeout(timer);
@@ -90,6 +101,18 @@ it("reports the stalled browser step with earlier timings", async () => {
   await expect(client.send("Runtime.evaluate", {}, 25)).rejects.toThrow(/Runtime\.evaluate.*earlier step: \d+ms/);
   await expect(waitFor(() => new Promise(() => {}), "stalled condition", 25)).rejects.toThrow(/stalled condition.*earlier step: \d+ms/);
   client.dispose();
+  chrome = Object.assign(new EventEmitter(), { exitCode: null, kill: () => true }) as unknown as ChildProcess;
+  await expect(stopChrome(25)).resolves.toBeUndefined();
+  expect(formatBrowserSteps()).toMatch(/Chrome shutdown.*failed/);
+});
+
+it("summarizes repeated browser steps and keeps only the latest 15", async () => {
+  for (let i = 0; i < 20; i++) await browserStep(`step ${i}`, Promise.resolve(), 25);
+  await browserStep("step 19", Promise.resolve(), 25);
+  await browserStep("step 19", Promise.resolve(), 25);
+  expect(browserSteps).toHaveLength(15);
+  expect(formatBrowserSteps()).not.toContain("step 4:");
+  expect(formatBrowserSteps()).toMatch(/step 19: \d+ms \(3 times\)/);
 });
 
 describeBrowser("React local console (real headless Chrome)", () => {
@@ -4354,7 +4377,8 @@ async function launchChrome(url: string, browserOptions: boolean | string[] = fa
       return await launchChromeOnce(url, browserOptions);
     } catch (error) {
       lastError = error;
-      await stopChrome();
+      // Leave room for both startup attempts within the 30-second tests.
+      await stopChrome(2_000);
       if (attempt === 0) {
         await rm(profileDir, { recursive: true, force: true }).catch(() => {});
         profileDir = await mkdtemp(path.join(os.tmpdir(), "sgw-react-chrome-"));
@@ -4423,7 +4447,7 @@ async function launchChromeOnce(url: string, browserOptions: boolean | string[])
   return { cdp: client, approvePostCount: () => approvePosts };
 }
 
-async function waitForChromeEndpoint(child: ChildProcess, ms = 8_000): Promise<string> {
+async function waitForChromeEndpoint(child: ChildProcess, ms = 12_000): Promise<string> {
   let onData: ((chunk: Buffer) => void) | undefined;
   let onExit: (() => void) | undefined;
   const endpoint = new Promise<string>((resolve, reject) => {
@@ -4598,14 +4622,21 @@ async function sendCdpSetup(
   return client.send(method, params);
 }
 
-async function stopChrome(): Promise<void> {
+async function stopChrome(ms = 3_000): Promise<void> {
   const runningChrome = chrome;
   chrome = undefined;
   if (!runningChrome || runningChrome.exitCode !== null) return;
 
-  const exited = new Promise<void>((resolve) => runningChrome.once("exit", () => resolve()));
+  let onExit: () => void;
+  const exited = new Promise<void>((resolve) => { onExit = resolve; runningChrome.once("exit", onExit); });
   runningChrome.kill("SIGKILL");
-  await browserStep("Chrome shutdown", exited, 3_000);
+  try {
+    await browserStep("Chrome shutdown", exited, ms);
+  } catch {
+    // A stuck exit should not prevent the remaining cleanup or the retry.
+  } finally {
+    runningChrome.off("exit", onExit!);
+  }
 }
 
 async function api<T = unknown>(pathName: string, body?: unknown): Promise<T> {
