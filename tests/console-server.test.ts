@@ -8,6 +8,8 @@ import { consoleMcpSnippet, startConsoleServer, type RunningConsoleServer } from
 import { getSgwInstanceKey } from "../src/paths.js";
 import { ReleaseChecker } from "../src/update-check.js";
 import { SecretStore } from "../src/store.js";
+import { decryptSecret, encryptSecret } from "../src/crypto.js";
+import { requireUnlockPassphrase } from "../src/unlock.js";
 
 let tmpHome = "";
 let running: RunningConsoleServer | undefined;
@@ -41,6 +43,13 @@ afterEach(async () => {
 });
 
 describe("local console server", () => {
+  it("tags real missing and incorrect passphrase errors", () => {
+    const encrypted = encryptSecret("synthetic-secret");
+    process.env.SGW_MASTER_PASSPHRASE = "another synthetic passphrase";
+    expect(() => decryptSecret(encrypted)).toThrow(expect.objectContaining({ sgwDiagnostic: "SGW_DECRYPT_FAILED" }));
+    delete process.env.SGW_MASTER_PASSPHRASE;
+    expect(() => requireUnlockPassphrase()).toThrow(expect.objectContaining({ sgwDiagnostic: "SGW_NO_PASSPHRASE" }));
+  });
   it.each([
     ["SGW_NO_PASSPHRASE", "no passphrase"],
     ["SGW_DECRYPT_FAILED", "decrypt failed"],
