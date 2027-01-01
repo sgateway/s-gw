@@ -6,6 +6,10 @@ import type {
   AgentIntegrationMutation,
   ConsoleState,
   HandleDetails,
+  IssueReportRecord,
+  IssueReportStatus,
+  IssueSubmissionPreview,
+  IssueSummary,
   RequestRecord,
   SecretSeverity
 } from "@/lib/types";
@@ -229,4 +233,40 @@ export async function downloadAuditCsv(): Promise<void> {
   } finally {
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   }
+}
+
+export function listIssues() {
+  return apiJson<IssueReportRecord[]>("/api/issues");
+}
+
+export function setIssueStatus(id: string, status: IssueReportStatus) {
+  return apiJson<IssueReportRecord>(`/api/issues/${encodeURIComponent(id)}/status`, {
+    method: "POST",
+    body: { status }
+  });
+}
+
+export function exportIssues(target: { id?: string; status?: IssueReportStatus | "all" }) {
+  const query = target.id ? `id=${encodeURIComponent(target.id)}` : `status=${encodeURIComponent(target.status || "open")}`;
+  return apiJson<{ count: number; markdown: string }>(`/api/issues/export?${query}`);
+}
+
+export function getIssueSubmission(id: string) {
+  return apiJson<IssueSubmissionPreview>(`/api/issues/${encodeURIComponent(id)}/submission`);
+}
+
+export function getIssueSummary() {
+  return apiJson<IssueSummary>("/api/issues/summary");
+}
+
+export function markIssueOpened(id: string) {
+  return apiJson<IssueReportRecord>(`/api/issues/${encodeURIComponent(id)}/submit`, { method: "POST", body: {} });
+}
+
+export function recheckIssue(id: string) {
+  return apiJson<{ report: IssueReportRecord; replaced: string[] }>(`/api/issues/${encodeURIComponent(id)}/recheck`, { method: "POST", body: {} });
+}
+
+export function linkIssueUrl(id: string, url: string) {
+  return apiJson<IssueReportRecord>(`/api/issues/${encodeURIComponent(id)}/link`, { method: "POST", body: { url } });
 }

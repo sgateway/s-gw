@@ -121,6 +121,14 @@ describe("command suggestions", () => {
     expect(KNOWN_COMMANDS).toContain(command);
   });
 
+  it("keeps issue and browser enrollment commands after combining changes", () => {
+    for (const command of ["issues add", "issues list", "issues show", "issues status", "issues link", "issues recheck", "issues export", "issues submit", "issue recheck", "browser-enrollment uninstall-host"]) {
+      expect(KNOWN_COMMANDS).toContain(command);
+    }
+    const input = "synthetic-private-value-123";
+    expect(unknownCommandMessage(["issues", "lisst", input])).not.toContain(input);
+  });
+
   it("suggests the missing noun and a misspelled subcommand", () => {
     expect(suggestCommands(["allow-command", "synthetic-handle"])[0]).toBe("secret allow-command");
     expect(suggestCommands(["secret", "allow-comand", "synthetic-handle"])[0]).toBe("secret allow-command");

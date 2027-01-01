@@ -207,6 +207,57 @@ s-gw run codex -- --ask-for-approval never
 
 MCP registration does not intercept every prompt, file read, shell, or environment variable. See [agent integration](docs/integrations.md) and the [agent profile matrix](docs/agents.md) for the supported paths and current limitations.
 
+## s-gw Issues
+
+When an agent runs into a credential problem it cannot solve (a bug, a missing capability, a confusing or blocking behaviour), it files an s-gw issue with the `sgw_report_issue` MCP tool instead of working around s-gw. The skill and MCP instructions tell agents:
+
+> If you hit a problem or a missing capability with credentials or s-gw, file an s-gw issue with sgw_report_issue as a fix or feature request. Describe the issue and the steps to reproduce in plain words. Never include secret values, code, file contents, personal data, hostnames or paths. Do not work around s-gw to get past the problem.
+
+Issues are stored in the local s-gw store. Each one holds a kind (`fix` or `feature`), a title, what happened or what is missing, steps to reproduce, expected and actual results, and optionally what was tried. s-gw adds only its version, the OS family, the agent name and the time.
+
+s-gw enforces privacy rules itself, as a best-effort guard; the person who reviews the exact text before it leaves the machine is the final check. Text is normalized (Unicode NFKC, invisible and bidi characters removed) before any check. Fields over their length cap are refused before anything else runs. s-gw refuses an issue, and says what to remove so the agent can rewrite it, when a field contains any of these (all fields read together get the checks that do not depend on letter case, so a secret split across fields is still caught):
+
+- anything the secret scanner recognizes
+- private key material
+- encoded or opaque strings: base64-alphabet runs of 16 or more characters that contain a digit, `+`, `/`, `=` or mixed case (a word with only its first letter capitalized counts as one case), single-case letter runs of 32 or more, hex runs of 16 or more, tokens of 20 or more mixed letters and digits, and key-like groups of 4 or more short segments joined by `-` or `_`
+- code blocks, any line that looks like code (plain `s-gw ...` commands in steps are fine, and so is a line holding only a detail placeholder such as `<host>`), or stack traces
+
+It replaces these with placeholders:
+
+- email addresses, `user@host` accounts and mentions
+- values of credentials stored in s-gw, as `<credential>`: s-gw compares the text with the decrypted stored values inside its own process, the way it redacts command output, so nothing is sent anywhere. Both sides are normalized the same way as report text and compared in decomposed form, so trimmed spaces or accents at the edges cannot leave part of a value readable. Each value is matched in two forms, normalized like a report field and with only its characters normalized (spaces and line breaks at its edges kept), and every form of 3 characters or more is matched at any position, including inside words and values with spaces, at any length. So a value such as ` q ` is matched wherever that exact sequence appears, while `q` alone is not. A placeholder typed by the agent, such as `<path>`, gets no exemption: s-gw records which placeholders it wrote itself when it saves an issue, with a digest of the saved text, and only those are trusted when the issue is submitted, including an issue filed while s-gw was locked. If the saved issue is changed afterwards (edited text, moved offsets or a different placeholder), the digest no longer matches and no placeholder in it is trusted. The digest is not keyed, so someone who can rewrite the s-gw store under the same OS account can forge it; the threat model leaves that account out of scope. Values of 1 or 2 characters in both forms are not matched, and 1Password values only while s-gw holds a cached copy. A value split across fields is refused instead
+- absolute paths and the local username: a slash that is not preceded by a letter or digit (and is not part of `://`) starts a path, and Windows drive paths and UNC paths such as `\\server` are masked too
+- IP addresses
+- hostnames with any TLD, including anything after them
+- URLs (only the scheme is kept) and protocol-relative links
+- scoped packages other than `@s-gw/`
+- handle IDs
+
+File names with common source or config extensions stay readable (a file name that could also be a host, such as `printer.js`, is kept as a file name). `s-gw.com` and `github.com/sgateway/s-gw` stay readable as hosts only, written lowercase and on https: any path, query or fragment after them becomes `/<path>`, except exact `https://github.com/sgateway/s-gw/issues/N` links. Field lengths are capped, and the exact saved text is returned. A repeat of an open issue with the same content from the same agent within a day raises its repeat count; a different report with the same title is kept as its own issue. Each agent can file 20 new issues a day. When the list is full (500), new issues are refused, never by dropping open ones, and the console shows how many were refused. The rules are pinned by `tests/fixtures/issue-guard-corpus.json`, shared with the s-gw.com intake. Its expected results are generated from the real sanitizer (`npx tsx tests/issue-guard-corpus-build.ts --write`), and a test fails when the file is out of date. The corpus pins behaviour on the cases it lists; it does not prove that the guard catches every private detail, or that the s-gw.com intake behaves the same on other input.
+
+### Submitting an issue
+
+Submitting is the user's step. In the console, open **Issues** and choose **Submit** on a row or in the detail panel.
+
+1. s-gw shows the exact title and body that will leave the machine, with a reminder that GitHub issues are public.
+2. It runs the privacy guard again on that text, including the stored-credential check. Filing never needs s-gw unlocked: an issue filed while s-gw was locked, or while a stored credential could not be read, is saved and marked "not yet checked". Submitting is different: it refuses until s-gw is unlocked and can read every stored credential, and says which of the two is missing. If Submit refuses an issue because it holds a value that matches a stored credential, for example an issue saved by an earlier build before s-gw recorded which placeholders it wrote, **Re-check** in the detail panel (or `s-gw issues recheck ISSUE_ID`) runs the saved text through the filing guard again as new input. Every placeholder in it then counts as typed text, matches are masked the way filing masks them (a match inside a placeholder leaves that placeholder partly replaced, such as `<hand<credential>`), and the issue gets fresh provenance. Re-check needs s-gw unlocked, refuses what filing refuses, and trusts nothing from the old record.
+3. **Open on GitHub** opens a prefilled new-issue page on `github.com/sgateway/s-gw` in your browser and marks the issue **opened**. You review it there and post it under your own account.
+4. Confirm it with **Yes, I submitted it**, or paste the created issue URL, which s-gw checks only for format and shows as unverified. The issue moves to **submitted**.
+
+s-gw holds no GitHub token, makes no network call, and the destination is fixed in code. Each user field goes into its own fenced block under a heading written by s-gw, so GitHub shows it literally: no headings, emphasis, lists, links, images, HTML, mentions or issue references. The exported Markdown uses the same layout, and the issue title is sent as plain text. A body too long for a GitHub link is trimmed with a note, and **Copy body** gives you the full text. The body ends with "Filed from s-gw VERSION on OS"; the agent name and machine details are not included.
+
+The MCP tool only files issues; it has no submit, link or status action. The CLI commands that open, link or mark an issue submitted ask for the issue id at an interactive terminal and refuse non-interactive runs. That protects against accidental use from scripts and pipes; it is not a boundary against an agent, which can drive a pseudo-terminal or the console API as the same user:
+
+```bash
+s-gw issues list --status open
+s-gw issues show ISSUE_ID
+s-gw issues export ISSUE_ID          # Markdown to review by hand
+s-gw issues recheck ISSUE_ID         # run the saved text through the filing guard again
+s-gw issues status ISSUE_ID done     # open, opened, submitted, done or dismissed
+s-gw issues submit ISSUE_ID          # typed confirmation: opens the prefilled GitHub draft
+s-gw issues link ISSUE_ID https://github.com/sgateway/s-gw/issues/123   # typed confirmation
+```
+
 ## Example Request Flow
 
 1. An agent sees `s-gw:credential:prod-readonly` and asks to run `aws sts get-caller-identity`.

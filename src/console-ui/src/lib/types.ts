@@ -398,3 +398,45 @@ export interface CredentialUsageReport {
   recordedUses: number;
   credentials: CredentialUsageRecord[];
 }
+
+export type IssueReportKind = "fix" | "feature";
+export type IssueReportStatus = "open" | "opened" | "submitted" | "done" | "dismissed";
+
+export interface IssueReportRecord {
+  id: string;
+  kind: IssueReportKind;
+  title: string;
+  whatHappened: string;
+  stepsToReproduce: string;
+  expected: string;
+  actual: string;
+  tried?: string;
+  status: IssueReportStatus;
+  agentName: string;
+  sgwVersion: string;
+  osFamily: string;
+  createdAt: string;
+  updatedAt: string;
+  lastReportedAt: string;
+  repeatCount: number;
+  credentialCheck?: "pending";
+  openedAt?: string;
+  submittedAt?: string;
+  issueUrl?: string;
+}
+
+export interface IssueSummary {
+  total: number;
+  limit: number;
+  perAgentPerDay: number;
+  overflow: { refused: number; lastRefusedAt?: string };
+}
+
+export interface IssueSubmissionPreview {
+  title: string;
+  body: string;
+  fullBody: string;
+  url: string;
+  trimmed: boolean;
+  warning: string;
+}

@@ -1,0 +1,3 @@
+# The s-gw.com intake pins this file by its exact bytes (SHA-256), and a test compares it
+# byte for byte, so it keeps LF line endings on every platform, including Windows checkouts.
+tests/fixtures/issue-guard-corpus.json text eol=lf

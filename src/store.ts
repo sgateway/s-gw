@@ -25,6 +25,24 @@ import {
 import { appendLedgerJournal, hasLedgerJournal, readLedgerJournal } from "./ledger-journal.js";
 import { CURRENT_VERSION } from "./version.js";
 import {
+  assertIssueInputWithinCaps,
+  placeholderDigest,
+  defaultSanitizeOptions,
+  isValidStoredIssueReport,
+  issueContentKey,
+  IssueReportRejected,
+  type GuardProblem,
+  ISSUE_REPORT_STATUSES,
+  osFamily,
+  sanitizeIssueReport,
+  TEXT_FIELDS,
+  type IssueReport,
+  type IssueReportInput,
+  type IssueReportStatus,
+  type SanitizeOptions
+} from "./issue-report.js";
+import { buildIssueSubmission, parseSubmittedIssueUrl, type IssueSubmission } from "./issue-submit.js";
+import {
   BrowserEnrollmentError,
   cleanCapturedValue,
   clampIntentTtl,
@@ -80,6 +98,13 @@ import type {
   StoreFile
 } from "./types.js";
 import { PublicError } from "./public-error.js";
+
+export class IssueNotFoundError extends Error {
+  constructor(id: string) {
+    super(`Unknown issue: ${id}`);
+    this.name = "IssueNotFoundError";
+  }
+}
 
 const defaultApprovalSettings: ApprovalSettings = {
   mode: "per-transaction",
@@ -139,6 +164,24 @@ const emptyStore = (): StoreFile => ({
   approvalGrants: [],
   approvalPolicyRules: []
 });
+
+export interface IssueSummary {
+  total: number;
+  limit: number;
+  perAgentPerDay: number;
+  overflow: { refused: number; lastRefusedAt?: string };
+}
+
+export interface FileIssueReportResult {
+  merged: boolean;
+  report: IssueReport;
+  replaced: string[];
+}
+
+const ISSUE_REPORT_REPEAT_WINDOW_MS = 24 * 60 * 60 * 1000;
+const MAX_ISSUE_REPORTS = 500;
+const ISSUE_REPORTS_PER_AGENT_PER_DAY = 20;
+const ISSUE_REPEAT_AUDIT_INTERVAL_MS = 60 * 60 * 1000;
 
 export interface AddSecretInput {
   name: string;
@@ -352,6 +395,14 @@ interface ControlPlaneHead {
 
 interface VerifiedRecoveryCandidate extends RecoveryCandidate {
   fingerprint: string;
+}
+
+function sameIssueText(a: IssueReport, b: IssueReport): boolean {
+  if (a.kind !== b.kind) return false;
+  for (const field of TEXT_FIELDS) {
+    if ((a[field] ?? null) !== (b[field] ?? null)) return false;
+  }
+  return true;
 }
 
 export class SecretStore {
@@ -1531,6 +1582,247 @@ export class SecretStore {
     if (kept.length) store.browserEnrollments = kept;
     else delete store.browserEnrollments;
     return kept;
+  }
+
+  async fileIssueReport(
+    input: IssueReportInput,
+    agentContext: AgentIdentityContext = {}
+  ): Promise<FileIssueReportResult> {
+    // refuse oversized input before any stored value is read
+    assertIssueInputWithinCaps(input);
+    const guard = await this.issueGuardOptions();
+    const sanitized = await sanitizeIssueReport(input, guard);
+    const agent = requestAgentIdentity("", agentContext);
+    const contentKey = issueContentKey(sanitized.report);
+
+    const outcome = await this.mutate((store): FileIssueReportResult | { refused: GuardProblem } => {
+      const now = new Date();
+      const nowMs = now.getTime();
+      const nowIso = now.toISOString();
+      const reports = store.issueReports || [];
+      const recent = (item: IssueReport) => nowMs - Date.parse(item.lastReportedAt) < ISSUE_REPORT_REPEAT_WINDOW_MS;
+      const repeat = reports.find((item) => (item.status === "open" || item.status === "opened")
+        && item.agentName === agent.name
+        && recent(item)
+        // same content only: a different report under the same title keeps its own body
+        && issueContentKey(item) === contentKey);
+
+      if (repeat) {
+        repeat.repeatCount += 1;
+        repeat.lastReportedAt = nowIso;
+        repeat.updatedAt = nowIso;
+        // a flood of repeats should not flood the audit log too
+        if (!repeat.lastRepeatAuditAt || nowMs - Date.parse(repeat.lastRepeatAuditAt) >= ISSUE_REPEAT_AUDIT_INTERVAL_MS) {
+          repeat.lastRepeatAuditAt = nowIso;
+          store.audit.push(audit("issue_report.repeated", `Issue ${repeat.id} (${repeat.kind}) repeated by ${agent.name}.`));
+        }
+        return { merged: true, report: structuredClone(repeat), replaced: sanitized.replaced };
+      }
+
+      const filedToday = reports.filter((item) => item.agentName === agent.name
+        && nowMs - Date.parse(item.createdAt) < ISSUE_REPORT_REPEAT_WINDOW_MS).length;
+      if (filedToday >= ISSUE_REPORTS_PER_AGENT_PER_DAY) {
+        return { refused: {
+          field: "issue",
+          code: "quota",
+          message: `${agent.name} already filed ${ISSUE_REPORTS_PER_AGENT_PER_DAY} new issues in the last day. Add detail to an existing issue instead, or wait.`
+        } };
+      }
+
+      const kept = dropClosedIssuesToFit(reports);
+      if (kept.length >= MAX_ISSUE_REPORTS) {
+        // never evict open work to make room; refuse and let the console show it
+        store.issueOverflow = { refused: (store.issueOverflow?.refused || 0) + 1, lastRefusedAt: nowIso };
+        return { refused: {
+          field: "issue",
+          code: "store_full",
+          message: `The s-gw issue list is full (${MAX_ISSUE_REPORTS}). Ask the user to dismiss or close some issues in the console before filing more.`
+        } };
+      }
+
+      const report: IssueReport = {
+        id: shortId("rpt"),
+        ...sanitized.report,
+        status: "open",
+        agentName: agent.name,
+        sgwVersion: CURRENT_VERSION,
+        osFamily: osFamily(),
+        createdAt: nowIso,
+        updatedAt: nowIso,
+        lastReportedAt: nowIso,
+        repeatCount: 1
+      };
+      if (!guard.storedValues) report.credentialCheck = "pending";
+      if (Object.keys(sanitized.placeholders).length) {
+        report.sgwPlaceholders = sanitized.placeholders;
+        report.sgwPlaceholderDigest = placeholderDigest(report, sanitized.placeholders);
+      }
+      kept.push(report);
+      store.issueReports = kept;
+      store.audit.push(audit("issue_report.filed", `Issue ${report.id} (${report.kind}) filed by ${agent.name}.`));
+      return { merged: false, report: structuredClone(report), replaced: sanitized.replaced };
+    });
+
+    if ("refused" in outcome) throw new IssueReportRejected([outcome.refused]);
+    return outcome;
+  }
+
+  async issueSummary(): Promise<IssueSummary> {
+    const store = await this.read();
+    return {
+      total: (store.issueReports || []).length,
+      limit: MAX_ISSUE_REPORTS,
+      perAgentPerDay: ISSUE_REPORTS_PER_AGENT_PER_DAY,
+      overflow: store.issueOverflow ? { ...store.issueOverflow } : { refused: 0 }
+    };
+  }
+
+  private async issueGuardOptions(): Promise<SanitizeOptions> {
+    // a locked store still takes issues; the shape checks run either way
+    const stored = await this.issueGuardSecretValues();
+    if ("unavailable" in stored) return { ...defaultSanitizeOptions(), storedValuesUnavailable: stored.unavailable };
+    return { ...defaultSanitizeOptions(), storedValues: stored.values };
+  }
+
+  // Stored credential values for the issue guard, compared in this process like command output
+  // redaction; they never leave it. 1Password values count only while s-gw holds a cached copy.
+  // "locked" when there is no passphrase; "unreadable" when the store is open but a value could
+  // not be read. Either way a new issue is saved as "not yet checked" and cannot be submitted.
+  private async issueGuardSecretValues(): Promise<{ values: string[] } | { unavailable: "locked" | "unreadable" }> {
+    const store = await this.read();
+    try {
+      fingerprintSecret("s-gw-unlock-probe");
+    } catch {
+      return { unavailable: "locked" };
+    }
+    const values: string[] = [];
+    try {
+      for (const record of store.secrets) {
+        if (record.backend === "onepassword") {
+          if (record.cache && isValidSecretCache(record.cache)) values.push(decryptSecret(record.cache.encrypted));
+          continue;
+        }
+        values.push(record.backend === "keychain" ? getMacKeychainItem(keychainRefFromRecord(record)) : decryptSecret(record.encrypted));
+      }
+    } catch {
+      return { unavailable: "unreadable" };
+    }
+    return { values };
+  }
+
+  // Builds the prefilled GitHub link from the stored record only. Changes nothing.
+  async prepareIssueSubmission(id: string): Promise<IssueSubmission> {
+    const report = await this.getIssueReport(id);
+    assertIssueInputWithinCaps(report);
+    return buildIssueSubmission(report, await this.issueGuardOptions());
+  }
+
+  // Recovery for a saved issue that cannot be submitted, for example one saved before s-gw recorded
+  // its own placeholders. The saved text goes through the filing guard again as new input, against
+  // the stored values s-gw can read now: every placeholder in it counts as typed text, matches are
+  // masked the way filing masks them, and fresh provenance is saved. Nothing is trusted from the
+  // old record, and the check refuses the same way filing does.
+  async recheckIssueReport(id: string): Promise<FileIssueReportResult> {
+    const saved = await this.getIssueReport(id);
+    const input: IssueReportInput = {
+      kind: saved.kind,
+      title: saved.title,
+      whatHappened: saved.whatHappened,
+      stepsToReproduce: saved.stepsToReproduce,
+      expected: saved.expected,
+      actual: saved.actual,
+      ...(saved.tried ? { tried: saved.tried } : {})
+    };
+    assertIssueInputWithinCaps(input);
+    const guard = await this.issueGuardOptions();
+    if (!guard.storedValues) {
+      throw new Error(guard.storedValuesUnavailable === "unreadable"
+        ? "s-gw could not read every stored credential, so this issue cannot be re-checked. Check that s-gw can read its credentials, then try again."
+        : "Unlock s-gw first so this issue can be re-checked against stored credentials.");
+    }
+    const sanitized = await sanitizeIssueReport(input, guard);
+    return this.mutate((store) => {
+      const found = (store.issueReports || []).find((item) => item.id === id);
+      if (!found) throw new IssueNotFoundError(id);
+      // the record changed while the check ran; compare exactly, since a case or spacing edit
+      // is still an edit, and let the person try again on the new text
+      if (!sameIssueText(found, saved)) {
+        throw new Error("The issue changed while it was being re-checked. Try again.");
+      }
+      Object.assign(found, sanitized.report);
+      if (!sanitized.report.tried) delete found.tried;
+      delete found.credentialCheck;
+      delete found.sgwPlaceholders;
+      delete found.sgwPlaceholderDigest;
+      if (Object.keys(sanitized.placeholders).length) {
+        found.sgwPlaceholders = sanitized.placeholders;
+        found.sgwPlaceholderDigest = placeholderDigest(found, sanitized.placeholders);
+      }
+      found.updatedAt = new Date().toISOString();
+      store.audit.push(audit("issue_report.rechecked", `Issue ${found.id} re-checked against stored credentials.`));
+      return { merged: false, report: structuredClone(found), replaced: sanitized.replaced };
+    });
+  }
+
+  // Opening the GitHub draft is not filing it. The person confirms or links it afterwards.
+  async markIssueOpened(id: string): Promise<IssueReport> {
+    // refuse here too, so a direct API call cannot mark something the guard would stop
+    await this.prepareIssueSubmission(id);
+    return this.mutate((store) => {
+      const found = (store.issueReports || []).find((item) => item.id === id);
+      if (!found) throw new IssueNotFoundError(id);
+      const nowIso = new Date().toISOString();
+      if (found.status === "open") found.status = "opened";
+      found.openedAt = nowIso;
+      found.updatedAt = nowIso;
+      delete found.credentialCheck;
+      store.audit.push(audit("issue_report.opened", `Issue ${found.id} opened as a GitHub draft.`));
+      return structuredClone(found);
+    });
+  }
+
+  async linkIssueUrl(id: string, url: unknown): Promise<IssueReport> {
+    const canonical = parseSubmittedIssueUrl(url);
+    return this.mutate((store) => {
+      const found = (store.issueReports || []).find((item) => item.id === id);
+      if (!found) throw new IssueNotFoundError(id);
+      const nowIso = new Date().toISOString();
+      found.issueUrl = canonical;
+      if (found.status === "open" || found.status === "opened") found.status = "submitted";
+      if (!found.submittedAt) found.submittedAt = nowIso;
+      found.updatedAt = nowIso;
+      store.audit.push(audit("issue_report.linked", `Issue ${found.id} linked to ${canonical}.`));
+      return structuredClone(found);
+    });
+  }
+
+  async listIssueReports(status?: IssueReportStatus): Promise<IssueReport[]> {
+    const store = await this.read();
+    const reports = (store.issueReports || []).filter((item) => !status || item.status === status);
+    return structuredClone(reports).sort((a, b) => b.lastReportedAt.localeCompare(a.lastReportedAt));
+  }
+
+  async getIssueReport(id: string): Promise<IssueReport> {
+    const store = await this.read();
+    const found = (store.issueReports || []).find((item) => item.id === id);
+    if (!found) throw new IssueNotFoundError(id);
+    return structuredClone(found);
+  }
+
+  async setIssueReportStatus(id: string, status: IssueReportStatus): Promise<IssueReport> {
+    if (!ISSUE_REPORT_STATUSES.includes(status)) {
+      throw new Error(`Issue status must be one of: ${ISSUE_REPORT_STATUSES.join(", ")}.`);
+    }
+    return this.mutate((store) => {
+      const found = (store.issueReports || []).find((item) => item.id === id);
+      if (!found) throw new IssueNotFoundError(id);
+      if (found.status === status) return structuredClone(found);
+      found.status = status;
+      found.updatedAt = new Date().toISOString();
+      if (status === "submitted" && !found.submittedAt) found.submittedAt = found.updatedAt;
+      store.audit.push(audit("issue_report.status", `Issue ${found.id} marked ${status}.`));
+      return structuredClone(found);
+    });
   }
 
   async auditLog(): Promise<AuditEvent[]> {
@@ -2919,8 +3211,32 @@ function normalizeStoreFile(parsed: Partial<StoreFile>): StoreFile {
       ? parsed.approvalGrants.filter(isValidApprovalGrant)
       : [],
     approvalPolicyRules: storedApprovalPolicyRules(parsed.approvalPolicyRules),
-    ...storedBrowserEnrollmentState(parsed)
+    ...storedBrowserEnrollmentState(parsed),
+    ...storedIssueReports(parsed)
   };
+}
+
+function storedIssueReports(parsed: Partial<StoreFile>): Pick<StoreFile, "issueReports" | "issueOverflow"> {
+  const out: Pick<StoreFile, "issueReports" | "issueOverflow"> = {};
+  const reports = Array.isArray(parsed.issueReports) ? parsed.issueReports.filter(isValidStoredIssueReport) : [];
+  if (reports.length) out.issueReports = reports;
+  const overflow = parsed.issueOverflow;
+  if (overflow && typeof overflow.refused === "number" && overflow.refused > 0) out.issueOverflow = overflow;
+  return out;
+}
+
+// Done and dismissed issues make room first. Open ones are never dropped.
+function dropClosedIssuesToFit(reports: IssueReport[]): IssueReport[] {
+  if (reports.length < MAX_ISSUE_REPORTS) return reports;
+  const closed = reports
+    .filter((item) => item.status === "done" || item.status === "dismissed")
+    .sort((a, b) => a.updatedAt.localeCompare(b.updatedAt));
+  const drop = new Set<string>();
+  for (const item of closed) {
+    if (reports.length - drop.size < MAX_ISSUE_REPORTS) break;
+    drop.add(item.id);
+  }
+  return reports.filter((item) => !drop.has(item.id));
 }
 
 function storedBrowserEnrollmentState(parsed: Partial<StoreFile>): Pick<StoreFile, "browserEnrollments" | "browserEnrollmentRules"> {
