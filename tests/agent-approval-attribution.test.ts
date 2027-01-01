@@ -93,8 +93,16 @@ describe("agent name approval provenance", () => {
     await store.approveRequest(seeded.id, { mode: "always", agentScope: "same-agent" });
     const guessed = await store.createRequest(secret.handle, action, "Cursor reason", reasonContext);
     expect(guessed.state).toBe("pending");
-    const configured = await store.createRequest(secret.handle, action, "other", { agentName: "Cursor", env: isolated });
-    expect(configured.state).toBe("approved");
+    const contexts = [
+      { agentName: "Cursor", env: isolated },
+      { mcpClientName: "Cursor", env: isolated },
+      { env: { CURSOR_AGENT: "1", ...isolated } },
+      { env: { SGW_AGENT_PROCESS_TREE: "/Applications/Cursor.app/Cursor" } }
+    ];
+    for (const context of contexts) {
+      const known = await store.createRequest(secret.handle, action, "other", context);
+      expect(known).toMatchObject({ state: "approved", approvalSource: "grant" });
+    }
     await store.approveRequest(guessed.id, { mode: "always", agentScope: "any-agent" });
     const any = await store.createRequest(secret.handle, action, "Cursor reason", reasonContext);
     expect(any).toMatchObject({ state: "approved", approvalSource: "grant" });
