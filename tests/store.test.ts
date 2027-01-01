@@ -117,6 +117,27 @@ afterEach(async () => {
 });
 
 describe("SecretStore", () => {
+  it("reconstructs an overlapping scan span using existing persisted records", async () => {
+    const store = new SecretStore();
+    await store.init();
+    const first = "abcdefghijklmnopqrstuvwx";
+    const second = "qrstuvwxyz0123456789ABCD";
+    const span = first + second.slice(8);
+    const text = `${span}\nTOKEN=${first}\nTOKEN=${second}`;
+    const result = await scanLocalText(store, text, { persist: true, backend: "local" });
+    const handles = await store.listHandles();
+    expect(handles).toHaveLength(2);
+    const recipe = result.overlapRecipes![0];
+    const pieces: string[] = [];
+    for (const piece of recipe.pieces) {
+      const source = await store.revealSecretForLocalUse(piece.handle);
+      pieces.push(source.slice(piece.start, piece.end));
+    }
+    expect(pieces.join("")).toBe(span);
+    expect(JSON.stringify(result)).not.toContain(first);
+    expect(JSON.stringify(result)).not.toContain(second);
+    expect(await readFile(store.storePath, "utf8")).not.toContain(span);
+  });
   it("stores encrypted secret values and lists only handle metadata", async () => {
     const store = new SecretStore();
     await store.init();
