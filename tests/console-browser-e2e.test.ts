@@ -3,7 +3,7 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "n
 import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { startConsoleServer, type RunningConsoleServer } from "../src/console-server.js";
 import { ReleaseChecker } from "../src/update-check.js";
 import { buildHttpRequestAction } from "../src/http-action.js";
@@ -59,6 +59,69 @@ afterEach(async () => {
 });
 
 describeBrowser("React local console (real headless Chrome)", () => {
+  it("opens the operator console only after sign-in, and sends reloaded or lapsed tabs to a restart", async () => {
+    process.env.SGW_MASTER_PASSPHRASE = "operator-browser-fixture";
+    process.env.SGW_SECRET_BACKEND = "local";
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const start = new Date("2026-12-27T12:00:00Z").getTime();
+    vi.setSystemTime(start);
+    try {
+      let code = "";
+      running = await startConsoleServer({ port: 0, operatorAuth: { displayCode: (value) => { code = value; }, platform: "darwin" } });
+      const launched = await launchChrome(running.url);
+      cdp = launched.cdp;
+
+      await waitFor(() => cdp!.eval<boolean>("Boolean(document.querySelector('#login'))"), "operator sign-in page");
+      expect(await cdp.eval<string>("window.SGW_CONSOLE_TOKEN || ''")).toBe("");
+      await cdp.eval(`(() => {
+        document.querySelector('#code').value = ${JSON.stringify(code)};
+        document.querySelector('#login').requestSubmit();
+        return true;
+      })()`);
+
+      await waitFor(() => cdp!.eval<boolean>("Boolean(window.SGW_CONSOLE_TOKEN)"), "signed-in console");
+      await waitFor(() => cdp!.eval<boolean>("Boolean(document.querySelector('#root')?.children.length)"), "operator React console");
+      // Keys and values both, so a proof kept under any name is caught.
+      const storedText = await cdp.eval<string>("JSON.stringify([sessionStorage, localStorage].flatMap((area) => Object.keys(area).flatMap((key) => [key, area.getItem(key)])))");
+      expect(storedText).not.toContain(await cdp.eval<string>("window.SGW_CONSOLE_TOKEN"));
+      const result = await cdp.eval<{ read: number; write: number; csvWithoutProof: number; csvWithProof: number }>(`(async () => {
+        const read = await fetch('/api/state');
+        const csvWithoutProof = await fetch('/api/audit.csv');
+        const csvWithProof = await fetch('/api/audit.csv', { headers: { 'X-SGW-Console-Token': window.SGW_CONSOLE_TOKEN } });
+        const write = await fetch('/api/scan', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-SGW-Console-Token': window.SGW_CONSOLE_TOKEN },
+          body: JSON.stringify({ text: 'no secret', persist: false })
+        });
+        return { read: read.status, write: write.status, csvWithoutProof: csvWithoutProof.status, csvWithProof: csvWithProof.status };
+      })()`);
+      expect(result).toEqual({ read: 403, write: 200, csvWithoutProof: 403, csvWithProof: 200 });
+
+      // The session lapses while the tab is open; the next poll lands on the restart page.
+      vi.setSystemTime(start + 15 * 60 * 1000 + 1000);
+      await waitFor(() => cdp!.eval<boolean>("Boolean(document.querySelector('#restart'))"), "restart page after the session lapsed", 15_000);
+      expect(await cdp.eval<string>("window.SGW_CONSOLE_TOKEN || ''")).toBe("");
+
+      // A reload of a still-valid session is also signed out (the proof lived only in the old page).
+      vi.setSystemTime(start);
+      await running.close();
+      running = await startConsoleServer({ port: Number(new URL(running.url).port), operatorAuth: { displayCode: (value) => { code = value; }, platform: "darwin" } });
+      await cdp.eval("window.location.reload()");
+      await waitFor(() => cdp!.eval<boolean>("Boolean(document.querySelector('#login'))"), "sign-in page after a restart");
+      await cdp.eval(`(() => {
+        document.querySelector('#code').value = ${JSON.stringify(code)};
+        document.querySelector('#login').requestSubmit();
+        return true;
+      })()`);
+      await waitFor(() => cdp!.eval<boolean>("Boolean(document.querySelector('#root')?.children.length)"), "console after the new code");
+      await cdp.eval("window.location.reload()");
+      await waitFor(() => cdp!.eval<boolean>("Boolean(document.querySelector('#restart'))"), "restart page after reload");
+      expect(await cdp.eval<string>("window.SGW_CONSOLE_TOKEN || ''")).toBe("");
+    } finally {
+      vi.useRealTimers();
+    }
+  }, 60_000);
+
   it.each(["audit", "palette"])("downloads the audit CSV from %s", async (source) => {
     process.env.SGW_MASTER_PASSPHRASE = "synthetic CSV test passphrase";
     process.env.SGW_DISABLE_UPDATE_CHECK = "1";

@@ -45,6 +45,10 @@ export async function apiJson<T>(pathName: string, options: ApiOptions = {}): Pr
     body: options.body === undefined ? undefined : JSON.stringify(options.body)
   });
   const payload = await response.json().catch(() => ({}));
+  if (response.status === 401 && isProtectedConsole()) {
+    // Operator session lapsed: the sign-in page explains how to get a new code.
+    window.location.replace("/");
+  }
   if (!response.ok) {
     throw new ApiError(payload.error || `HTTP ${response.status}`, response.status);
   }
@@ -229,4 +233,8 @@ export async function downloadAuditCsv(): Promise<void> {
   } finally {
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   }
+}
+
+export function isProtectedConsole(): boolean {
+  return window.SGW_CONSOLE_OPERATOR_AUTH === true;
 }

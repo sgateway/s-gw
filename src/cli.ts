@@ -14,6 +14,7 @@ import { getAgentCodeGuardPlan, listAgentProfiles, renderAgentMcpSnippet, resolv
 import { BROWSER_ENROLLMENT_HELP, handleBrowserEnrollmentCommand } from "./browser-enrollment-cli.js";
 import { unknownCommandMessage } from "./command-suggest.js";
 import { startConsoleServer } from "./console-server.js";
+import { checkOperatorConsoleStart } from "./operator-console.js";
 import { executeApprovedRequest, executeReusablePermit } from "./executor.js";
 import {
   buildEnvCommandAction,
@@ -188,12 +189,33 @@ async function main(): Promise<void> {
   if (first === "console") {
     const host = getFlag(parsed.flags, "host") || "127.0.0.1";
     const port = numericFlag(parsed.flags, "port", 8718);
+    const protectedOperator = hasFlag(parsed.flags, "operator-auth");
+    if (protectedOperator) {
+      await checkOperatorConsoleStart({
+        platform: process.platform,
+        stdinIsTTY: Boolean(process.stdin.isTTY),
+        stderrIsTTY: Boolean(process.stderr.isTTY),
+        host,
+        port,
+        sgwHome: store.home
+      });
+    }
+    const operatorAuth = protectedOperator ? {
+      displayCode: (code: string) => {
+        process.stderr.write(`s-gw one-time operator code: ${code}\n`);
+        process.stderr.write("The code works once and expires in five minutes. Reloading the page or a lapsed session needs a restart of this console for a new code. Stopping this console ends the sign-in.\n");
+        process.stderr.write("This only guards this port. A regular s-gw console on another port still works without a code, and anything able to use this terminal can read the code.\n");
+      }
+    } : undefined;
 
     let running;
     try {
-      running = await startConsoleServer({ host, port, store });
+      running = await startConsoleServer({ host, port, store, operatorAuth });
     } catch (error) {
       if (isAddressInUse(error)) {
+        if (protectedOperator) {
+          throw new Error(`Port ${port} on ${host} is already in use. Pick another --port; --operator-auth does not stop anything that is running.`);
+        }
         // Very common first-run snag: `s-gw setup`/`s-gw start` already left a
         // console daemon on this port, so the foreground `s-gw console` can't
         // bind it. Don't dump a raw Node listen error — say what's going on.
@@ -2528,7 +2550,7 @@ Commands:
   s-gw update plan [--package PATH_OR_SPEC]
   s-gw update install [--package PATH_OR_SPEC] [--dry-run]
   s-gw mcp
-  s-gw console [--host 127.0.0.1] [--port 8718] [--no-open]
+  s-gw console [--host 127.0.0.1] [--port 8718] [--no-open] [--operator-auth --port PORT (macOS, not the service port)]
   s-gw app app-path
   s-gw app install
   s-gw app open [--port 8718] [--console-url URL] [--browser]
