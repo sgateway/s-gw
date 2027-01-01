@@ -685,7 +685,7 @@ export class SecretStore {
       const secret = store.secrets.find((item) => item.handle === handle && item.backend === "onepassword");
       const primary = store.secrets.find((item) => item.handle === request.handle);
       const policyRule = request.approvalPolicyRuleId && primary
-        ? matchingApprovalPolicyRuleForAction(store, primary, request.action, request.agentName || requestAgentName(request.reason), now)
+        ? matchingApprovalPolicyRuleForAction(store, primary, request.action, request.agentName || requestAgentName(request.reason), now, canUseAgentForApproval(request.agentSource))
         : undefined;
       const policyAuthorized = Boolean(
         policyRule?.decision === "allow" &&
@@ -1167,7 +1167,8 @@ export class SecretStore {
     const rule = matchingApprovalPolicyRuleForAction(store, secret, request.action, agentName, now);
     if (rule?.decision === "deny") throw new PublicError("Owned operation was denied by the current policy.");
     if (request.approvalGrantId) {
-      const grant = activeApprovalGrant(store, request.handle, request.action, agentName, now);
+      const grantStore = { ...store, approvalGrants: store.approvalGrants.filter(item => item.id === request.approvalGrantId) };
+      const grant = activeApprovalGrant(grantStore, request.handle, request.action, agentName, now);
       if (!grant || grant.id !== request.approvalGrantId) throw new PublicError("Owned approval grant expired or was revoked.");
     }
     const error = automaticRequestAuthorizationError(store, request, now);
@@ -3579,9 +3580,20 @@ function automaticRequestAuthorizationError(
   nowIso: string
 ): string | undefined {
   const allowNamed = request.state === "executing" || !isEstablishedAutomaticApproval(store, request) || canUseAgentForApproval(request.agentSource);
+  const owned = ["http_request", "ssh_session"].includes(request.action.kind);
+  if (owned && request.approvalSource === "policy") {
+    const secret = store.secrets.find((item) => item.handle === request.handle);
+    const agentName = request.agentName || requestAgentName(request.reason);
+    const current = secret && matchingApprovalPolicyRuleForAction(store, secret, request.action, agentName, nowIso, allowNamed);
+    if (current && current.decision !== "allow") {
+      return "The approval policy for this request changed or no longer allows it; request approval again.";
+    }
+  }
   if (request.approvalSource === "grant") {
     const agentName = request.agentName || requestAgentName(request.reason);
-    const grant = activeApprovalGrant(store, request.handle, request.action, agentName, nowIso, currentLoginSessionId(), allowNamed);
+    const grantStore = owned
+      ? { ...store, approvalGrants: store.approvalGrants.filter(item => item.id === request.approvalGrantId) } : store;
+    const grant = activeApprovalGrant(grantStore, request.handle, request.action, agentName, nowIso, currentLoginSessionId(), allowNamed);
     if (!request.approvalGrantId || !grant || grant.id !== request.approvalGrantId) {
       return "The reusable approval for this request was revoked or expired; request approval again.";
     }
@@ -3590,8 +3602,10 @@ function automaticRequestAuthorizationError(
   if (request.approvalSource === "policy") {
     const secret = store.secrets.find((item) => item.handle === request.handle);
     const agentName = request.agentName || requestAgentName(request.reason);
+    const policyStore = owned
+      ? { ...store, approvalPolicyRules: store.approvalPolicyRules.filter(item => item.id === request.approvalPolicyRuleId) } : store;
     const policyRule = secret
-      ? matchingApprovalPolicyRuleForAction(store, secret, request.action, agentName, nowIso, allowNamed)
+      ? matchingApprovalPolicyRuleForAction(policyStore, secret, request.action, agentName, nowIso, allowNamed)
       : undefined;
     if (
       !request.approvalPolicyRuleId ||

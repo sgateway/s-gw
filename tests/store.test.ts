@@ -2160,9 +2160,13 @@ describe("SecretStore", () => {
         allowedCommands: [process.execPath]
       }
     });
+    await store.addApprovalPolicyRule({
+      name: "Named fixture policy", decision: "allow", priority: 1,
+      conditions: { handles: [record.handle], agents: ["Codex"], commands: [process.execPath], resolvedCommands: [resolvedNodeExecutable] }
+    });
     const rule = await store.addApprovalPolicyRule({
       name: "Allow policy-cached 1Password execution",
-      decision: "allow",
+      decision: "allow", priority: 2,
       conditions: {
         handles: [record.handle],
         commands: [process.execPath],
@@ -2175,14 +2179,14 @@ describe("SecretStore", () => {
       injectEnv: "SGW_OP_POLICY_CACHED_TOKEN"
     });
 
-    const first = await store.prepareOneShotExecution(record.handle, action, "Codex policy-cached one-shot run");
+    const first = await store.prepareOneShotExecution(record.handle, action, "Codex policy-cached one-shot run", { env: { SGW_DISABLE_PROCESS_AGENT_DETECTION: "1" } });
     expect(first.kind).toBe("reusable");
     if (first.kind !== "reusable") throw new Error("Expected reusable one-shot admission.");
     const firstSummary = await executeReusablePermit(store, first.permit, { engine: "typescript" });
     expect(firstSummary.stdout).toContain(tokenForHandle(record.handle));
     const afterFirst = await readFile(store.storePath, "utf8");
 
-    const second = await store.prepareOneShotExecution(record.handle, action, "Codex policy-cached one-shot run");
+    const second = await store.prepareOneShotExecution(record.handle, action, "Codex policy-cached one-shot run", { env: { SGW_DISABLE_PROCESS_AGENT_DETECTION: "1" } });
     expect(second.kind).toBe("reusable");
     if (second.kind !== "reusable") throw new Error("Expected reusable one-shot admission.");
     const secondSummary = await executeReusablePermit(store, second.permit, { engine: "typescript" });

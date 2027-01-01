@@ -1,4 +1,5 @@
 import { execFileSync } from "node:child_process";
+import path from "node:path";
 import type { AgentIdentitySource } from "./types.js";
 
 export type { AgentIdentitySource } from "./types.js";
@@ -119,7 +120,23 @@ export function detectProcessTreeAgentName(env: NodeJS.ProcessEnv = process.env)
     return undefined;
   }
 
-  return knownAgentNameFromText(readParentProcessTree());
+  for (const line of readParentProcessTree()) {
+    const name = processLineAgent(line);
+    if (name) return name;
+  }
+  return undefined;
+}
+
+function processLineAgent(line: string): string | undefined {
+  const tokens = line.match(/(?:[^\s"']+|"[^"]*"|'[^']*')+/g) || [];
+  const executable = (tokens[0] || "").replace(/^["']|["']$/g, "");
+  const base = path.basename(executable).toLowerCase();
+  if (/^(node|nodejs|bun|python(?:[0-9.]*)?)(?:\.exe)?$/.test(base)) {
+    const script = tokens[1];
+    if (!script || script.startsWith("-")) return undefined;
+    return knownAgentNameFromText(path.basename(script.replace(/^["']|["']$/g, "")));
+  }
+  return knownAgentNameFromText(base);
 }
 
 function hasAnyEnv(env: NodeJS.ProcessEnv, keys: string[]): boolean {
@@ -157,7 +174,7 @@ function knownAgentNameFromText(value: string): string | undefined {
   return undefined;
 }
 
-function readParentProcessTree(): string {
+function readParentProcessTree(): string[] {
   let pid = process.ppid;
   const rows: string[] = [];
 
@@ -170,7 +187,7 @@ function readParentProcessTree(): string {
     pid = row.parentPid;
   }
 
-  return rows.join("\n");
+  return rows;
 }
 
 function readProcessRow(pid: number): { parentPid: number; text: string } | undefined {
