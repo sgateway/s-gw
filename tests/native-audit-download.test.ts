@@ -31,6 +31,14 @@ native("native audit download", () => {
     if (dir) await rm(dir, { recursive: true, force: true });
   });
   it("saves the console audit export and nothing else", async () => {
+    for (const name of ["Synthetic alpha", "Synthetic beta"]) {
+      const response = await fetch(`${server.url}api/secrets`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-SGW-Console-Token": server.token },
+        body: JSON.stringify({ name, type: "api-token", value: `test-value-${name}-1234567890` })
+      });
+      expect(response.ok).toBe(true);
+    }
     const saves = path.join(dir, "saves");
     await mkdir(path.join(saves, "read-only"), { recursive: true });
     await chmod(path.join(saves, "read-only"), 0o555);
@@ -49,8 +57,10 @@ native("native audit download", () => {
     const served = Buffer.from(await answer.arrayBuffer());
     expect(answer.status).toBe(200);
     expect(await readFile(path.join(saves, "saved.csv"))).toEqual(served);
+    expect(await readFile(path.join(saves, "palette.csv"))).toEqual(served);
+    expect(served.toString()).toContain("secret.added");
     expect(await readFile(path.join(saves, "existing.csv"))).toEqual(served);
-    expect((await readdir(saves)).sort()).toEqual(["existing.csv", "raced.csv", "read-only", "saved.csv"]);
+    expect((await readdir(saves)).sort()).toEqual(["existing.csv", "palette.csv", "raced.csv", "read-only", "saved.csv"]);
     expect(await readdir(path.join(saves, "read-only"))).toEqual([]);
   }, 60_000);
 });

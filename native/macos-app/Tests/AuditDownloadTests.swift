@@ -107,6 +107,12 @@ struct AuditDownloadTests {
     guard evaluate("window.stillHere === true", webView) as? Bool == true else { fail("saving reloaded the console page") }
     guard suggestedName == "s-gw-audit.csv" else { fail("suggested name was \(suggestedName)") }
 
+    panelAnswer = folder.appendingPathComponent("palette.csv")
+    _ = evaluate("document.dispatchEvent(new KeyboardEvent('keydown',{key:'k',metaKey:true,bubbles:true}))", webView)
+    guard waitUntil(5, { evaluate("[...document.querySelectorAll('[cmdk-item]')].some(i => i.textContent.includes('Download audit CSV'))", webView) as? Bool == true }) else { fail("palette entry missing") }
+    _ = evaluate("[...document.querySelectorAll('[cmdk-item]')].find(i => i.textContent.includes('Download audit CSV')).click()", webView)
+    guard waitUntil(5, { FileManager.default.fileExists(atPath: folder.appendingPathComponent("palette.csv").path) }) else { fail("palette export saved no file") }
+
     // The person already agreed to replace this one in the panel.
     panelAnswer = existing
     _ = evaluate(click, webView)
@@ -114,7 +120,7 @@ struct AuditDownloadTests {
 
     panelAnswer = nil
     _ = evaluate(click, webView)
-    guard waitUntil(5, { panelCount == 3 }) else { fail("cancel case showed no save panel") }
+    guard waitUntil(5, { panelCount == 4 }) else { fail("cancel case showed no save panel") }
     _ = waitUntil(1) { false }
     guard window.sheets.isEmpty else { fail("cancel showed an error") }
 
@@ -136,14 +142,17 @@ struct AuditDownloadTests {
     for href in ["data:text/csv,x", "/api/audit.csv", "blob:http://127.0.0.1:9/x"] {
       _ = evaluate("(() => { const a = document.createElement('a'); a.href = '\(href)'; a.download = 'x.csv'; document.body.append(a); a.click(); })()", webView)
       _ = waitUntil(1) { false }
-      guard panelCount == 5 else { fail("\(href) reached the save panel") }
+      guard panelCount == 6 else { fail("\(href) reached the save panel") }
       guard evaluate("window.stillHere === true", webView) as? Bool == true else { fail("\(href) reloaded the console page") }
     }
     for spec in [("wrong.csv", "text/csv"), ("s-gw-audit.csv", "text/plain")] {
       _ = evaluate("(() => { const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob(['x'], {type: '\(spec.1)'})); a.download = '\(spec.0)'; a.click(); })()", webView)
       _ = waitUntil(1) { false }
-      guard panelCount == 5 else { fail("wrong name or type reached the save panel") }
+      guard panelCount == 6 else { fail("wrong name or type reached the save panel") }
     }
+    _ = evaluate("(() => { const frame = document.createElement('iframe'); document.body.append(frame); const doc = frame.contentDocument; const a = doc.createElement('a'); a.href = frame.contentWindow.URL.createObjectURL(new Blob(['x'], {type:'text/csv'})); a.download = 's-gw-audit.csv'; doc.body.append(a); a.click(); })()", webView)
+    _ = waitUntil(1) { false }
+    guard panelCount == 6 else { fail("subframe download reached the save panel") }
     print("AUDIT_DOWNLOAD_TESTS_OK")
   }
 }
