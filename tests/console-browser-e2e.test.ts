@@ -10,6 +10,7 @@ import { buildHttpRequestAction } from "../src/http-action.js";
 import { SecretStore } from "../src/store.js";
 import { sampleState } from "../src/console-ui/src/lib/sample-data.js";
 import { clippedByBounds } from "./console-usage-visibility.js";
+import { EventEmitter } from "node:events";
 
 const CHROME_CANDIDATES = [
   "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
@@ -33,8 +34,27 @@ let running: RunningConsoleServer | undefined;
 let chrome: ChildProcess | undefined;
 let cdp: Cdp | undefined;
 let oldEnv: NodeJS.ProcessEnv;
+let browserSteps: string[] = [];
+
+async function browserStep<T>(name: string, pending: Promise<T>, ms = 8_000): Promise<T> {
+  const start = performance.now();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const result = await Promise.race([pending, new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new Error(`timeout waiting for ${name}`)), ms);
+    })]);
+    browserSteps.push(`${name}: ${Math.round(performance.now() - start)}ms`);
+    return result;
+  } catch (error) {
+    const message = error instanceof Error ? error.message : "unknown error";
+    throw new Error(`${name} failed after ${Math.round(performance.now() - start)}ms: ${message}; previous steps: ${browserSteps.join(", ")}`);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
 
 beforeEach(async () => {
+  browserSteps = [];
   oldEnv = { ...process.env };
   tmpHome = await mkdtemp(path.join(os.tmpdir(), "sgw-react-browser-"));
   profileDir = await mkdtemp(path.join(os.tmpdir(), "sgw-react-chrome-"));
@@ -56,6 +76,17 @@ afterEach(async () => {
   await rm(tmpHome, { recursive: true, force: true }).catch(() => {});
   await rm(`${tmpHome}-recovery`, { recursive: true, force: true }).catch(() => {});
   await rm(profileDir, { recursive: true, force: true }).catch(() => {});
+});
+
+it("reports the stalled browser step with earlier timings", async () => {
+  await browserStep("earlier step", Promise.resolve(), 25);
+  const child = Object.assign(new EventEmitter(), { stderr: new EventEmitter() });
+  await expect(waitForChromeEndpoint(child as unknown as ChildProcess, 25)).rejects.toThrow(/Chrome startup.*earlier step: \d+ms/);
+  const socket = { onmessage: null, onopen: null, onerror: null, send() {}, close() {} };
+  const client = new (Cdp as unknown as { new(socket: CdpSocket): Cdp })(socket);
+  await expect(client.send("Runtime.evaluate", {}, 25)).rejects.toThrow(/Runtime\.evaluate.*earlier step: \d+ms/);
+  await expect(waitFor(() => new Promise(() => {}), "stalled condition", 25)).rejects.toThrow(/stalled condition.*earlier step: \d+ms/);
+  client.dispose();
 });
 
 describeBrowser("React local console (real headless Chrome)", () => {
@@ -1454,7 +1485,7 @@ describeBrowser("React local console (real headless Chrome)", () => {
     expect(await client.eval<string>("document.querySelector('[data-bulk-count]').textContent")).toBe("No requests selected");
 
     // Nothing uncertain is retried, even across a refresh, and the row buttons still work.
-    await new Promise((resolve) => setTimeout(resolve, 5_500));
+    await delay(5_500);
     expect(posts).toHaveLength(4);
     await waitFor(() => client.eval<boolean>("document.querySelectorAll('[data-row-approve]').length === 3"), "three rows still pending");
 
@@ -3442,7 +3473,7 @@ describeBrowser("React local console (real headless Chrome)", () => {
         agentName
       });
       // keep created times distinct so the order does not depend on a same-millisecond tie
-      await new Promise((resolve) => setTimeout(resolve, 5));
+      await delay(5);
     }
 
     cdp = (await launchChrome(new URL("overview", running.url).toString())).cdp;
@@ -4352,27 +4383,12 @@ async function launchChromeOnce(url: string, browserOptions: boolean | string[])
     { stdio: ["ignore", "ignore", "pipe"] }
   );
 
-  const wsUrl = await new Promise<string>((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error("timeout waiting for DevTools endpoint")), 30_000);
-    let buf = "";
-    chrome!.stderr?.on("data", (chunk: Buffer) => {
-      buf += chunk.toString();
-      const match = buf.match(/DevTools listening on (ws:\/\/\S+)/);
-      if (match) {
-        clearTimeout(timer);
-        resolve(match[1]);
-      }
-    });
-    chrome!.on("exit", () => {
-      clearTimeout(timer);
-      reject(new Error("chrome exited before announcing DevTools endpoint"));
-    });
-  });
+  const wsUrl = await waitForChromeEndpoint(chrome);
 
   const httpBase = wsUrl.replace(/^ws:\/\/([^/]+)\/.*$/, "http://$1");
   let target: { type: string; webSocketDebuggerUrl?: string } | undefined;
   await waitFor(async () => {
-    const list = (await fetch(`${httpBase}/json`).then((r) => r.json()).catch(() => [])) as Array<{
+    const list = (await fetch(`${httpBase}/json`, { signal: AbortSignal.timeout(8000) }).then((r) => r.json()).catch(() => [])) as Array<{
       type: string;
       webSocketDebuggerUrl?: string;
     }>;
@@ -4402,6 +4418,28 @@ async function launchChromeOnce(url: string, browserOptions: boolean | string[])
   });
 
   return { cdp: client, approvePostCount: () => approvePosts };
+}
+
+async function waitForChromeEndpoint(child: ChildProcess, ms = 8_000): Promise<string> {
+  let onData: ((chunk: Buffer) => void) | undefined;
+  let onExit: (() => void) | undefined;
+  const endpoint = new Promise<string>((resolve, reject) => {
+    let buf = "";
+    onData = (chunk: Buffer) => {
+      buf += chunk.toString();
+      const match = buf.match(/DevTools listening on (ws:\/\/\S+)/);
+      if (match) resolve(match[1]);
+    };
+    onExit = () => reject(new Error("chrome exited before announcing DevTools endpoint"));
+    child.stderr?.on("data", onData);
+    child.on("exit", onExit);
+  });
+  try {
+    return await browserStep("Chrome startup", endpoint, ms);
+  } finally {
+    if (onData) child.stderr?.off("data", onData);
+    if (onExit) child.off("exit", onExit);
+  }
 }
 
 // The dialog opens on the template picker; the classic single-value form is one keypress away
@@ -4554,17 +4592,7 @@ async function sendCdpSetup(
   method: string,
   params: Record<string, unknown> = {}
 ): Promise<unknown> {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  try {
-    return await Promise.race([
-      client.send(method, params),
-      new Promise<never>((_, reject) => {
-        timer = setTimeout(() => reject(new Error(`timeout waiting for ${method}`)), 8_000);
-      })
-    ]);
-  } finally {
-    if (timer) clearTimeout(timer);
-  }
+  return client.send(method, params);
 }
 
 async function stopChrome(): Promise<void> {
@@ -4574,7 +4602,7 @@ async function stopChrome(): Promise<void> {
 
   const exited = new Promise<void>((resolve) => runningChrome.once("exit", () => resolve()));
   runningChrome.kill("SIGKILL");
-  await Promise.race([exited, delay(3000)]);
+  await browserStep("Chrome shutdown", exited, 3_000);
 }
 
 async function api<T = unknown>(pathName: string, body?: unknown): Promise<T> {
@@ -4874,6 +4902,16 @@ async function waitForTouch(
     process.stderr.write(`polling recovered after errors: ${JSON.stringify(info)}\n`);
   }
 ): Promise<void> {
+  return browserStep(`wait for ${safeTouchLabel(label)}`, waitForTouchLoop(cond, label, ms, diagnostics, reportRecovery), ms + 1000);
+}
+
+async function waitForTouchLoop(
+  cond: () => Promise<unknown> | unknown,
+  label: string,
+  ms: number,
+  diagnostics: (() => Promise<unknown>) | undefined,
+  reportRecovery: (info: { count: number; errors: string[] }) => void
+): Promise<void> {
   const start = performance.now();
   const errors: string[] = [];
   let errorCount = 0;
@@ -4906,6 +4944,10 @@ async function waitForTouch(
 }
 
 async function waitFor(cond: () => Promise<unknown> | unknown, label: string, ms = 12_000): Promise<void> {
+  return browserStep(`wait for ${label}`, waitForLoop(cond, label, ms), ms + 100);
+}
+
+async function waitForLoop(cond: () => Promise<unknown> | unknown, label: string, ms: number): Promise<void> {
   const start = performance.now();
   for (;;) {
     try {
@@ -4919,7 +4961,7 @@ async function waitFor(cond: () => Promise<unknown> | unknown, label: string, ms
 }
 
 function delay(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
+  return browserStep(`delay ${ms}ms`, new Promise((resolve) => setTimeout(resolve, ms)), ms + 1_000);
 }
 
 interface CdpMessage {
@@ -4950,20 +4992,30 @@ class Cdp {
   }
 
   static async attach(wsUrl: string): Promise<Cdp> {
-    const ws = await openSocket(wsUrl);
-    await new Promise<void>((resolve, reject) => {
-      ws.onopen = () => resolve();
-      ws.onerror = () => reject(new Error("failed to open CDP websocket"));
-    });
+    const ws = await browserStep("open CDP socket", openSocket(wsUrl));
+    try {
+      await browserStep("CDP connection", new Promise<void>((resolve, reject) => {
+        ws.onopen = () => resolve();
+        ws.onerror = () => reject(new Error("failed to open CDP websocket"));
+      }));
+    } catch (error) {
+      ws.close();
+      throw error;
+    }
     return new Cdp(ws);
   }
 
-  send(method: string, params: Record<string, unknown> = {}): Promise<unknown> {
+  async send(method: string, params: Record<string, unknown> = {}, ms = 8_000): Promise<unknown> {
     const id = ++this.nextId;
-    return new Promise((resolve, reject) => {
+    const pending = new Promise((resolve, reject) => {
       this.pending.set(id, { resolve, reject });
       this.ws.send(JSON.stringify({ id, method, params }));
     });
+    try {
+      return await browserStep(`CDP ${method}`, pending, ms);
+    } finally {
+      this.pending.delete(id);
+    }
   }
 
   on(fn: (msg: CdpMessage) => void): void {
