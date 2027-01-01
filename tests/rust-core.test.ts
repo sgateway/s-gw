@@ -41,6 +41,32 @@ afterAll(() => {
 });
 
 describe("Rust execution core", () => {
+  it("preserves split UTF-8 in the core response and validates its proof", async () => {
+    if (process.platform === "win32") return;
+    const fakeCore = path.join(tmpHome, "split-core");
+    await writeFile(fakeCore, [
+      "#!/usr/bin/env node",
+      "const { createHash } = require('node:crypto');",
+      "let input = '';",
+      "process.stdin.on('data', chunk => input += chunk);",
+      "process.stdin.on('end', () => {",
+      "  const request = JSON.parse(input);",
+      "  const stdout = 'ordinary output 🔐 ok';",
+      "  const proof = createHash('sha256').update(request.requestId).update(request.handle).update(stdout).update('').digest('base64url').slice(0, 24);",
+      "  const response = Buffer.from(JSON.stringify({ exitCode: 0, signal: null, stdout, stderr: '', proof: `s-gw-proof:${request.requestId}:${proof}`, durationMs: 1, timeoutMs: request.timeoutMs, timedOut: false, sanitized: false }));",
+      "  const split = response.indexOf(Buffer.from('🔐')) + 2;",
+      "  process.stdout.write(response.subarray(0, split));",
+      "  setTimeout(() => process.stdout.write(response.subarray(split)), 100);",
+      "});"
+    ].join('\n'), { mode: 0o700 });
+    const store = new SecretStore();
+    const record = await addCredential(store, "split core", "synthetic-core-credential");
+    const request = await createRequest(store, record.handle, "SGW_CORE_TOKEN", "0");
+    await store.approveRequest(request.id);
+    const summary = await executeApprovedRequest(store, request.id, { engine: "rust", coreBinary: fakeCore });
+    expect(summary.stdout).toBe("ordinary output 🔐 ok");
+  });
+
   coreIt("isolates parent credentials and sanitizes consecutive approved executions", async () => {
     process.env.AWS_SECRET_ACCESS_KEY = "parent-credential-must-not-reach-child";
     const store = new SecretStore();
