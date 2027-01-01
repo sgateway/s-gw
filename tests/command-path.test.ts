@@ -51,7 +51,7 @@ describe("credential command path pinning", () => {
       injectEnv: "SGW_PIN_PRIMARY",
       env: [{ handle: extra.handle, injectEnv: "SGW_PIN_EXTRA" }]
     });
-    const request = await store.createRequest(primary.handle, action, "Codex pinned executable first request");
+    const request = await store.createRequest(primary.handle, action, "Codex pinned executable first request", { agentName: "Codex", env: {} });
     expect(request.action.command).toBe(command);
     expect(request.action.resolvedCommand).toBe(await realpath(firstExecutable));
 
@@ -64,11 +64,11 @@ describe("credential command path pinning", () => {
     await expect(store.createRequest(
       primary.handle,
       buildEnvCommandAction({ command: firstExecutable, injectEnv: "SGW_PIN_PRIMARY" }),
-      "Codex absolute request against bare grant"
+      "Codex absolute request against bare grant", { agentName: "Codex", env: {} }
     )).rejects.toThrow(/not allowed/i);
 
     process.env.PATH = withOriginalPath(secondBin);
-    const next = await store.createRequest(primary.handle, action, "Codex pinned executable after PATH swap");
+    const next = await store.createRequest(primary.handle, action, "Codex pinned executable after PATH swap", { agentName: "Codex", env: {} });
     expect(next.action.resolvedCommand).toBe(await realpath(secondExecutable));
     expect(next.state).toBe("pending");
     expect(next.approvalGrantId).toBeUndefined();
@@ -93,9 +93,9 @@ describe("credential command path pinning", () => {
     const store = new SecretStore();
     const record = await addSecret(store, "permit", "SGW_PIN_PERMIT", command);
     const action = buildEnvCommandAction({ command, injectEnv: "SGW_PIN_PERMIT" });
-    const first = await store.createRequest(record.handle, action, "Codex reusable pin approval");
+    const first = await store.createRequest(record.handle, action, "Codex reusable pin approval", { agentName: "Codex", env: {} });
     await store.approveRequest(first.id, { mode: "timed-session", durationMs: 60 * 60 * 1000 });
-    const admission = await store.prepareOneShotExecution(record.handle, action, "Codex reusable pin run");
+    const admission = await store.prepareOneShotExecution(record.handle, action, "Codex reusable pin run", { agentName: "Codex", env: {} });
     expect(admission.kind).toBe("reusable");
     if (admission.kind !== "reusable") throw new Error("Expected a reusable permit.");
 
@@ -116,7 +116,7 @@ describe("credential command path pinning", () => {
         args: ["-e", "process.stdout.write('legacy-absolute-ok')"],
         injectEnv: "SGW_LEGACY_ABSOLUTE"
       }),
-      "Codex legacy absolute request"
+      "Codex legacy absolute request", { agentName: "Codex", env: {} }
     );
     await removeStoredPin(store.storePath, absoluteRequest.id);
     await store.approveRequest(absoluteRequest.id);
@@ -131,7 +131,7 @@ describe("credential command path pinning", () => {
         args: ["-e", "0"],
         injectEnv: "SGW_LEGACY_ABSOLUTE"
       }),
-      "Codex legacy policy request"
+      "Codex legacy policy request", { agentName: "Codex", env: {} }
     );
     await removeStoredPin(store.storePath, legacyPolicyRequest.id);
     await expect(store.approveRequestWithScopedPolicy(legacyPolicyRequest.id))
@@ -146,7 +146,7 @@ describe("credential command path pinning", () => {
     const bareRequest = await store.createRequest(
       bareSecret.handle,
       buildEnvCommandAction({ command: bare, injectEnv: "SGW_LEGACY_BARE" }),
-      "Codex legacy bare request"
+      "Codex legacy bare request", { agentName: "Codex", env: {} }
     );
     await removeStoredPin(store.storePath, bareRequest.id);
     await store.approveRequest(bareRequest.id);

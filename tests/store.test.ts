@@ -244,7 +244,7 @@ describe("SecretStore", () => {
       command: process.execPath,
       args: ["-e", "0"],
       injectEnv: "ANY_COMMAND_POLICY_TOKEN"
-    }), "Codex any command policy request");
+    }), "Codex any command policy request", { agentName: "Codex", env: {} });
 
     expect(rule.conditions.commands).toEqual([]);
     expect(rule.conditions.resolvedCommands).toEqual([]);
@@ -1838,12 +1838,12 @@ describe("SecretStore", () => {
       injectEnv: "SGW_TIMED_TOKEN"
     });
 
-    const first = await store.createRequest(record.handle, action, "timed session first");
+    const first = await store.createRequest(record.handle, action, "timed session first", { agentName: "Fixture", env: {} });
     expect(first.state).toBe("pending");
     const approved = await store.approveRequest(first.id);
     expect(approved.approvalGrantId).toMatch(/^grant_/);
 
-    const second = await store.createRequest(record.handle, action, "timed session second");
+    const second = await store.createRequest(record.handle, action, "timed session second", { agentName: "Fixture", env: {} });
     expect(second.state).toBe("approved");
     expect(second.approvalGrantId).toBe(approved.approvalGrantId);
   });
@@ -1864,12 +1864,12 @@ describe("SecretStore", () => {
       args: ["-e", "process.stdout.write('approved')"],
       injectEnv: "SGW_REVOKED_AUTO_APPROVED_REQUEST"
     });
-    const manual = await store.createRequest(record.handle, action, "Codex manual approval");
+    const manual = await store.createRequest(record.handle, action, "Codex manual approval", { agentName: "Codex", env: {} });
     const approved = await store.approveRequest(manual.id, {
       mode: "timed-session",
       durationMs: 60 * 60 * 1000
     });
-    const automatic = await store.createRequest(record.handle, action, "Codex reusable approval");
+    const automatic = await store.createRequest(record.handle, action, "Codex reusable approval", { agentName: "Codex", env: {} });
     expect(manual.approvalSource).toBeUndefined();
     expect(approved.approvalSource).toBe("manual");
     expect(automatic.approvalSource).toBe("grant");
@@ -1906,17 +1906,17 @@ describe("SecretStore", () => {
       injectEnv: "SGW_LOGIN_TOKEN"
     });
 
-    const first = await store.createRequest(record.handle, action, "login session first");
+    const first = await store.createRequest(record.handle, action, "login session first", { agentName: "Fixture", env: {} });
     process.env.SGW_LOGIN_SESSION_ID = "login-session-b";
     const approved = await store.approveRequest(first.id);
     const grant = (await store.listApprovalGrants()).find((item) => item.id === approved.approvalGrantId);
     expect(grant?.loginSessionId).toBe("login-session-a");
 
-    const differentLogin = await store.createRequest(record.handle, action, "different login");
+    const differentLogin = await store.createRequest(record.handle, action, "different login", { agentName: "Fixture", env: {} });
     expect(differentLogin.state).toBe("pending");
 
     process.env.SGW_LOGIN_SESSION_ID = "login-session-a";
-    const sameLogin = await store.createRequest(record.handle, action, "same login");
+    const sameLogin = await store.createRequest(record.handle, action, "same login", { agentName: "Fixture", env: {} });
     expect(sameLogin.state).toBe("approved");
   });
 
@@ -2036,7 +2036,7 @@ describe("SecretStore", () => {
     const headBeforeMtime = (await stat(headPath)).mtimeMs;
 
     for (let index = 0; index < 12; index += 1) {
-      const admission = await store.prepareOneShotExecution(record.handle, action, "Codex one-shot policy run");
+      const admission = await store.prepareOneShotExecution(record.handle, action, "Codex one-shot policy run", { agentName: "Codex", env: {} });
       expect(admission.kind).toBe("reusable");
       if (admission.kind !== "reusable") throw new Error("Expected reusable one-shot admission.");
       const summary = await executeReusablePermit(store, admission.permit, { engine: "typescript" });
@@ -2049,7 +2049,7 @@ describe("SecretStore", () => {
     expect((await stat(headPath)).mtimeMs).toBe(headBeforeMtime);
     await store.setApprovalPolicyRuleEnabled(rule.id, false);
 
-    const invalidated = await store.prepareOneShotExecution(record.handle, action, "Codex one-shot policy run");
+    const invalidated = await store.prepareOneShotExecution(record.handle, action, "Codex one-shot policy run", { agentName: "Codex", env: {} });
     expect(invalidated.kind).toBe("request");
   }, 15_000);
 
@@ -2146,6 +2146,27 @@ describe("SecretStore", () => {
     expect((failure as Error).message).toMatch(/authorization changed|approval policy changed/i);
   });
 
+  it.each(["direct first", "automatic first"])("keeps policy caches scoped with %s", async (order) => {
+    const counterPath = path.join(tmpHome, "op-direct-policy-count.txt");
+    process.env.SGW_OP_CLI = await writeCountingFakeOp("synthetic-cache-value-123456789", counterPath);
+    const store = new SecretStore();
+    const secret = await store.addOnePasswordReference({ name: "cache fixture", type: "api-token", reference: onePasswordFixtureRef(), policy: { injectEnv: "TEST_TOKEN", allowedCommands: [process.execPath] } });
+    const action = buildEnvCommandAction({ command: process.execPath, args: ["-e", "process.stdout.write('ok')"], injectEnv: "TEST_TOKEN", workingDir: process.cwd() });
+    const request = await store.createRequest(secret.handle, action, "Codex fixture", { env: { SGW_DISABLE_PROCESS_AGENT_DETECTION: "1" } });
+    const approved = await store.approveRequestWithScopedPolicy(request.id);
+    const automatic = { ...approved.request, approvalDecision: "automatic" as const };
+    if (order === "automatic first") {
+      await store.revealSecretForLocalUse(secret.handle, automatic);
+      expect((await store.getSecretRecord(secret.handle)).cache).toBeUndefined();
+    }
+    await executeApprovedRequest(store, request.id, { engine: "typescript" });
+    expect((await store.getSecretRecord(secret.handle)).cache?.approvalPolicyRuleId).toBe(approved.rule.id);
+    if (order === "direct first") await store.revealSecretForLocalUse(secret.handle, automatic);
+    const configured = await store.createRequest(secret.handle, action, "fixture", { agentName: "Codex", env: {} });
+    await executeApprovedRequest(store, configured.id, { engine: "typescript" });
+    expect(await readCount(counterPath)).toBe(2);
+  }, 30000);
+
   it("caches policy-authorized 1Password one-shot execution after the first run", async () => {
     const counterPath = path.join(tmpHome, "op-policy-read-count.txt");
     process.env.SGW_OP_CLI = await writeCountingFakeOp("op-policy-cache-secret-value-1234567890", counterPath);
@@ -2160,9 +2181,13 @@ describe("SecretStore", () => {
         allowedCommands: [process.execPath]
       }
     });
+    await store.addApprovalPolicyRule({
+      name: "Named fixture policy", decision: "allow", priority: 1,
+      conditions: { handles: [record.handle], agents: ["Codex"], commands: [process.execPath], resolvedCommands: [resolvedNodeExecutable] }
+    });
     const rule = await store.addApprovalPolicyRule({
       name: "Allow policy-cached 1Password execution",
-      decision: "allow",
+      decision: "allow", priority: 2,
       conditions: {
         handles: [record.handle],
         commands: [process.execPath],
@@ -2175,14 +2200,14 @@ describe("SecretStore", () => {
       injectEnv: "SGW_OP_POLICY_CACHED_TOKEN"
     });
 
-    const first = await store.prepareOneShotExecution(record.handle, action, "Codex policy-cached one-shot run");
+    const first = await store.prepareOneShotExecution(record.handle, action, "Codex policy-cached one-shot run", { env: { SGW_DISABLE_PROCESS_AGENT_DETECTION: "1" } });
     expect(first.kind).toBe("reusable");
     if (first.kind !== "reusable") throw new Error("Expected reusable one-shot admission.");
     const firstSummary = await executeReusablePermit(store, first.permit, { engine: "typescript" });
     expect(firstSummary.stdout).toContain(tokenForHandle(record.handle));
     const afterFirst = await readFile(store.storePath, "utf8");
 
-    const second = await store.prepareOneShotExecution(record.handle, action, "Codex policy-cached one-shot run");
+    const second = await store.prepareOneShotExecution(record.handle, action, "Codex policy-cached one-shot run", { env: { SGW_DISABLE_PROCESS_AGENT_DETECTION: "1" } });
     expect(second.kind).toBe("reusable");
     if (second.kind !== "reusable") throw new Error("Expected reusable one-shot admission.");
     const secondSummary = await executeReusablePermit(store, second.permit, { engine: "typescript" });
@@ -2469,7 +2494,7 @@ describe("SecretStore", () => {
       args: ["-e", "console.log(process.env.SGW_POLICY_CODEX_TOKEN)"],
       injectEnv: "SGW_POLICY_CODEX_TOKEN"
     });
-    const request = await store.createRequest(record.handle, action, "Codex policy run");
+    const request = await store.createRequest(record.handle, action, "Codex policy run", { agentName: "Codex", env: {} });
     expect(request.state).toBe("approved");
     expect(request.approvalPolicyRuleId).toMatch(/^policy_/);
     expect(request.approvalGrantId).toBeUndefined();
@@ -2690,7 +2715,7 @@ describe("SecretStore", () => {
       workingDirs: [tmpHome]
     });
 
-    const matching = await store.createRequest(record.handle, action, "Codex scoped policy retry");
+    const matching = await store.createRequest(record.handle, action, "Codex scoped policy retry", { agentName: "Codex", env: {} });
     expect(matching.state).toBe("approved");
     expect(matching.approvalPolicyRuleId).toBe(approved.rule.id);
 
@@ -2744,7 +2769,7 @@ describe("SecretStore", () => {
       { handle: secondary.handle, injectEnv: "SGW_BINDING_SECONDARY" }
     ]);
 
-    const matching = await store.createRequest(primary.handle, action, "Codex binding policy retry");
+    const matching = await store.createRequest(primary.handle, action, "Codex binding policy retry", { agentName: "Codex", env: {} });
     expect(matching.state).toBe("approved");
     expect(matching.approvalPolicyRuleId).toBe(approved.rule.id);
 
@@ -2893,7 +2918,7 @@ describe("SecretStore", () => {
       sshPorts: [2222]
     });
 
-    const matching = await store.createRequest(record.handle, action, "Codex SSH scoped policy retry");
+    const matching = await store.createRequest(record.handle, action, "Codex SSH scoped policy retry", { agentName: "Codex", env: {} });
     expect(matching.state).toBe("approved");
 
     const differentPort = await store.createRequest(
@@ -3067,7 +3092,7 @@ describe("SecretStore", () => {
       injectEnv: "SGW_LEGACY_WRAPPER_PASSWORD"
     });
 
-    const first = await store.createRequest(record.handle, firstAction, "Codex legacy wrapper first run");
+    const first = await store.createRequest(record.handle, firstAction, "Codex legacy wrapper first run", { agentName: "Codex", env: {} });
     const approved = await store.approveRequest(first.id, {
       mode: "timed-session",
       durationMs: 8 * 60 * 60 * 1000,
@@ -3079,13 +3104,13 @@ describe("SecretStore", () => {
     raw.approvalGrants[0].actionKey = legacyKey;
     await writeFile(store.storePath, `${JSON.stringify(raw, null, 2)}\n`);
 
-    const matching = await store.prepareOneShotExecution(record.handle, firstAction, "Codex legacy wrapper repeat");
+    const matching = await store.prepareOneShotExecution(record.handle, firstAction, "Codex legacy wrapper repeat", { agentName: "Codex", env: {} });
     expect(matching.kind).toBe("reusable");
 
-    const changed = await store.prepareOneShotExecution(record.handle, secondAction, "Codex legacy wrapper follow-up");
+    const changed = await store.prepareOneShotExecution(record.handle, secondAction, "Codex legacy wrapper follow-up", { agentName: "Codex", env: {} });
     expect(changed.kind).toBe("request");
 
-    const next = await store.createRequest(record.handle, secondAction, "Codex legacy wrapper follow-up");
+    const next = await store.createRequest(record.handle, secondAction, "Codex legacy wrapper follow-up", { agentName: "Codex", env: {} });
     expect(approved.approvalGrantId).toBeTruthy();
     expect(next.state).toBe("pending");
     expect(next.approvalGrantId).toBeUndefined();
@@ -3303,14 +3328,14 @@ describe("SecretStore", () => {
       injectEnv: "SGW_UNLIMITED_TOKEN"
     });
 
-    const first = await store.createRequest(record.handle, action, "Codex persistent approval");
+    const first = await store.createRequest(record.handle, action, "Codex persistent approval", { agentName: "Codex", env: {} });
     const approved = await store.approveRequest(first.id, {
       mode: "always",
       agentScope: "same-agent"
     });
 
     process.env.SGW_LOGIN_SESSION_ID = "login-session-b";
-    const afterLoginChange = await store.createRequest(record.handle, action, "Codex after login switch");
+    const afterLoginChange = await store.createRequest(record.handle, action, "Codex after login switch", { agentName: "Codex", env: {} });
     expect(afterLoginChange.state).toBe("approved");
     expect(afterLoginChange.approvalGrantId).toBe(approved.approvalGrantId);
   });
@@ -3384,7 +3409,7 @@ describe("SecretStore", () => {
       injectEnv: "SGW_OP_CACHED_TOKEN"
     });
 
-    const first = await store.createRequest(record.handle, action, "Codex cached 1Password first run");
+    const first = await store.createRequest(record.handle, action, "Codex cached 1Password first run", { agentName: "Codex", env: {} });
     const approved = await store.approveRequest(first.id, {
       mode: "timed-session",
       durationMs: 8 * 60 * 60 * 1000,
@@ -3393,7 +3418,7 @@ describe("SecretStore", () => {
     const firstSummary = await executeApprovedRequest(store, first.id);
     expect(firstSummary.stdout).toContain(tokenForHandle(record.handle));
 
-    const second = await store.createRequest(record.handle, action, "Codex cached 1Password second run");
+    const second = await store.createRequest(record.handle, action, "Codex cached 1Password second run", { agentName: "Codex", env: {} });
     expect(second.state).toBe("approved");
     expect(second.approvalGrantId).toBe(approved.approvalGrantId);
     const secondSummary = await executeApprovedRequest(store, second.id);

@@ -220,6 +220,7 @@ export interface RequestRecord {
   updatedAt: string;
   approvedAt?: string;
   approvalSource?: RequestApprovalSource;
+  approvalDecision?: "operator" | "automatic";
   approvalGrantId?: string;
   approvalPolicyRuleId?: string;
   deniedAt?: string;
