@@ -7,6 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { consoleMcpSnippet, startConsoleServer, type RunningConsoleServer } from "../src/console-server.js";
 import { getSgwInstanceKey } from "../src/paths.js";
 import { ReleaseChecker } from "../src/update-check.js";
+import { SecretStore } from "../src/store.js";
 
 let tmpHome = "";
 let running: RunningConsoleServer | undefined;
@@ -40,6 +41,24 @@ afterEach(async () => {
 });
 
 describe("local console server", () => {
+  it.each([
+    ["Error", () => new TypeError("synthetic-secret user@example.test /Users/example/private")],
+    ["string", () => "synthetic-secret user@example.test /Users/example/private"],
+    ["object", () => ({ toString: () => "synthetic-secret user@example.test /Users/example/private" })],
+    ["cause", () => new Error("outer synthetic-secret user@example.test /Users/example/private", { cause: new Error("inner synthetic-secret user@example.test /Users/example/private") })]
+  ])("keeps private details out of unexpected %s logs", async (_label, makeError) => {
+    running = await startConsoleServer({ port: 0 });
+    vi.spyOn(SecretStore.prototype, "getApprovalSettings").mockRejectedValue(makeError());
+    const logged = vi.spyOn(console, "error").mockImplementation(() => {});
+    const response = await fetch(consoleUrl("api/approval"), { headers: authHeaders() });
+    expect(response.status).toBe(500);
+    const line = logged.mock.calls.flat().join(" ");
+    expect(line).not.toContain("synthetic-secret");
+    expect(line).not.toContain("user@example.test");
+    expect(line).not.toContain("/Users/example/private");
+    expect(line).toMatch(/approval/i);
+    expect(line).toMatch(/error|string|object/i);
+  });
   it("identifies the credential home on the unauthenticated health endpoint", async () => {
     running = await startConsoleServer({ port: 0 });
 
