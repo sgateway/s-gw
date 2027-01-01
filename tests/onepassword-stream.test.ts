@@ -23,6 +23,11 @@ if (fs.realpathSync(process.execPath) === fs.realpathSync(${JSON.stringify(fake)
 const args = [require('node:path').basename(process.argv[1] || ''), ...process.argv.slice(2)];
 const log = process.env.OP_LOG;
 if (log) fs.appendFileSync(log, 'x');
+if (process.env.OP_FAIL_CODE) {
+  fs.writeSync(1, Buffer.from(process.env.OP_BYTES || '', 'base64'));
+  fs.writeSync(2, Buffer.from(process.env.OP_STDERR || '', 'base64'));
+  process.exit(Number(process.env.OP_FAIL_CODE));
+}
 let output;
 if (process.env.OP_ERROR) output = Buffer.from(process.env.OP_BYTES, 'base64');
 else if (args[0] === 'item' && args[1] === 'list') output = JSON.stringify([{id:'item',title:'é-€-🔐'}, ...Array.from({length:1000},(_,i)=>({id:'other'+i,title:'Other '+i}))]);
@@ -53,7 +58,7 @@ if (split > 0 && split < b.length) {
 });
 
 afterEach(async () => {
-  for (const key of ["SGW_OP_CLI", "OP_BYTES", "OP_SPLIT", "OP_ERROR", "OP_LARGE", "OP_LOG", "SGW_MASTER_PASSPHRASE"]) delete process.env[key];
+  for (const key of ["SGW_OP_CLI", "OP_BYTES", "OP_SPLIT", "OP_ERROR", "OP_LARGE", "OP_LOG", "OP_FAIL_CODE", "OP_STDERR", "SGW_MASTER_PASSPHRASE"]) delete process.env[key];
   if (oldOptions === undefined) delete process.env.NODE_OPTIONS;
   else process.env.NODE_OPTIONS = oldOptions;
   await rm(dir, { recursive: true, force: true, maxRetries: 4, retryDelay: 250 });
@@ -103,6 +108,38 @@ it("reads split error text", async () => {
   process.env.OP_ERROR = "1";
   await expect(readOnePasswordReference("op://Example/item/field")).rejects.toThrow(`1Password read failed: ${secret}`);
   await expect(listOnePasswordSecretReferences("Example")).rejects.toThrow(`1Password command failed: ${secret}`);
+});
+
+it.each([
+  ["no explanation", "", " exited with code 4. Its output is not shown because it can hold the secret value."],
+  ["a blank explanation", "  \n", " exited with code 4. Its output is not shown because it can hold the secret value."],
+  ["the same text twice", `${secret}\n`, " exited with code 4. Its output is not shown because it can hold the secret value."],
+  ["an explanation around it", `[ERROR] stopped at ${secret}: connection closed\n`, "[ERROR] stopped at [1Password value]: connection closed"],
+  ["a separate explanation", "[ERROR] connection closed\n", "[ERROR] connection closed"]
+])("reports a failed read with %s", async (name, stderr, detail) => {
+  process.env.SGW_MASTER_PASSPHRASE = "test passphrase";
+  process.env.OP_FAIL_CODE = "4";
+  process.env.OP_BYTES = Buffer.from(`${secret}\n`).toString("base64");
+  process.env.OP_STDERR = Buffer.from(stderr).toString("base64");
+  const store = new SecretStore();
+  const rec = await store.addOnePasswordReference({ name: `failed ${name}`, type: "credential", reference: `op://Example/${name}/field`, policy: { injectEnv: "SGW_T", allowedCommands: [process.execPath] } });
+  const req = await store.createRequest(rec.handle, buildEnvCommandAction({ command: process.execPath, args: ["-e", "0"], injectEnv: "SGW_T" }), "test");
+  await store.approveRequest(req.id);
+  const failure = await executeApprovedRequest(store, req.id, { engine: "typescript" }).then(() => "no error", (error: Error) => error.message);
+  expect(failure.startsWith("1Password read failed: ") && failure.endsWith(detail)).toBe(true);
+  expect(failure.includes(secret)).toBe(false);
+  expect((await store.getRequest(req.id)).error === failure).toBe(true);
+  const audit = (await store.read()).audit.filter((entry) => entry.requestId === req.id);
+  expect(audit.some((entry) => entry.message.endsWith(failure))).toBe(true);
+  expect(JSON.stringify(audit).includes(secret)).toBe(false);
+});
+
+it("keeps the error text of a failed read that printed no value", async () => {
+  process.env.OP_FAIL_CODE = "6";
+  process.env.OP_STDERR = Buffer.from("[ERROR] not signed in\n").toString("base64");
+  await expect(readOnePasswordReference("op://Example/item/field")).rejects.toThrow(/^1Password read failed: \[ERROR\] not signed in$/);
+  delete process.env.OP_STDERR;
+  await expect(readOnePasswordReference("op://Example/item/field")).rejects.toThrow(/ read failed\.$/);
 });
 
 it("caches the correct value for a reusable approval", async () => {
