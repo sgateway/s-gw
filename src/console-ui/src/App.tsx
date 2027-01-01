@@ -158,16 +158,14 @@ import {
   isLiveConsole,
   approveRequestWithScopedPolicy,
   arrangePolicies,
-  auditCsvUrl,
+  downloadAuditCsv,
   clearGrants,
   createSecret,
   deletePolicy,
   deleteSecret,
   denyRequest,
-  downloadAuditCsv,
   fetchConsoleState,
   installAgentIntegration,
-  isProtectedConsole,
   saveApprovalSettings,
   setPolicyEnabled,
   updatePolicy,
@@ -225,6 +223,10 @@ import type {
   UsageFlowRow
 } from "@/lib/types";
 import { cn } from "@/lib/utils";
+
+function exportAuditCsv() {
+  void downloadAuditCsv().catch(() => toast.error("Could not export audit CSV. Please try again."));
+}
 
 const ResponsiveGridLayout = Responsive;
 
@@ -2930,19 +2932,12 @@ function EventLogTable({
           </SelectContent>
         </Select>
         <div className="sgw-event-count">{countLabel}</div>
-        {mode === "audit" ? (isProtectedConsole() ? (
-          <Button variant="outline" size="sm" className="sgw-event-export" onClick={() => void downloadAuditCsv().catch((error) => toast.error(String(error)))}>
+        {mode === "audit" ? (
+          <Button variant="outline" size="sm" className="sgw-event-export" onClick={exportAuditCsv}>
             <Download className="h-4 w-4" />
             Export CSV
           </Button>
-        ) : (
-          <Button asChild variant="outline" size="sm" className="sgw-event-export">
-            <a href={auditCsvUrl()} download>
-              <Download className="h-4 w-4" />
-              Export CSV
-            </a>
-          </Button>
-        )) : null}
+        ) : null}
       </div>
 
       {filtersOpen ? (
@@ -5092,10 +5087,7 @@ function CommandPalette({
               Review pending approvals
               <CommandShortcut>{approvalQueueSummary(state, stale)}</CommandShortcut>
             </CommandItem>
-            <CommandItem onSelect={() => {
-              if (isProtectedConsole()) void downloadAuditCsv().catch((error) => toast.error(String(error)));
-              else window.open(auditCsvUrl(), "_blank");
-            }}>
+            <CommandItem onSelect={() => { onOpenChange(false); exportAuditCsv(); }}>
               <Download className="h-4 w-4" />
               Download audit CSV
             </CommandItem>
