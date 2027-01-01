@@ -97,9 +97,9 @@ export function requireUnlockPassphrase(): string {
     return fromKeychain;
   }
 
-  throw new Error(
+  throw Object.assign(new Error(
     "s-gw needs a local unlock passphrase. Run `s-gw unlock keychain set --value-stdin` or set SGW_MASTER_PASSPHRASE."
-  );
+  ), { sgwDiagnostic: "SGW_NO_PASSPHRASE" });
 }
 
 export function unlockStatus(): UnlockStatus {

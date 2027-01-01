@@ -1711,7 +1711,10 @@ export class SecretStore {
       if (recovered) {
         return recovered;
       }
-      throw new Error(`s-gw store is invalid and no verified recovery copy is available: ${errorMessage(error)}`);
+      const code = (error as NodeJS.ErrnoException)?.code;
+      throw Object.assign(new Error(`s-gw store is invalid and no verified recovery copy is available: ${errorMessage(error)}`), {
+        sgwDiagnostic: code === "EACCES" || code === "EPERM" ? "SGW_STORE_UNREADABLE" : "SGW_STORE_INVALID"
+      });
     }
 
     const fingerprint = controlPlaneFingerprint(store);
