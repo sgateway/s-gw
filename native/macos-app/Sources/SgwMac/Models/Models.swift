@@ -377,6 +377,7 @@ struct HandleSummary: Decodable, Identifiable, Hashable {
   var source: String?
   var fingerprint: String
   var policy: SecretPolicy
+  var duplicateSettings: [String]?
 
   var id: String { handle }
   var severityValue: SecretSeverity { SecretSeverity.parse(severity) }

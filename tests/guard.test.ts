@@ -38,6 +38,25 @@ afterEach(async () => {
 });
 
 describe("guard mode", () => {
+  it("marks duplicate detected settings while preserving the latest binding and child handles", async () => {
+    const store = new SecretStore(tmpHome);
+    const raw = fakeOpenAiToken("_duplicate");
+    const prepared = await prepareGuardedRun(store, {
+      agent: "codex", command: process.execPath, persist: true,
+      env: { FIRST_TOKEN: raw, SECOND_TOKEN: raw, PATH: "/usr/bin:/bin" }
+    });
+    const handles = await store.listHandles();
+    expect(handles).toHaveLength(1);
+    expect(handles[0].duplicateSettings).toEqual(["FIRST_TOKEN", "SECOND_TOKEN"]);
+    expect(handles[0].policy.injectEnv).toBe("SECOND_TOKEN");
+    const child = execFileSync(process.execPath, ["-e", "process.stdout.write(JSON.stringify([process.env.FIRST_TOKEN, process.env.SECOND_TOKEN]))"], {
+      env: prepared.env, encoding: "utf8"
+    });
+    expect(child).not.toContain(raw);
+    const values = JSON.parse(child);
+    expect(values).toEqual([`<<SGW_SECRET:${handles[0].handle}>>`, `<<SGW_SECRET:${handles[0].handle}>>`]);
+  });
+
   it("replaces credential-looking environment values with SGW handles before launch", async () => {
     const store = new SecretStore(tmpHome);
     await store.init();
