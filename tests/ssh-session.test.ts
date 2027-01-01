@@ -13,6 +13,7 @@ import {
   WINDOWS_SSH_KEY_ONLY_ERROR
 } from "../src/ssh.js";
 import { SecretStore } from "../src/store.js";
+import { tokenForHandle } from "../src/scanner.js";
 
 let tmpHome = "";
 const originalPlatform = process.platform;
@@ -58,6 +59,25 @@ afterEach(async () => {
 });
 
 describe.sequential("s-gw-owned SSH sessions", () => {
+  unixIt.each([["é", 1], ["€", 1], ["€", 2], ["🔐", 1], ["🔐", 2], ["🔐", 3]])("redacts a UTF-8 key split at %s byte %i", async (character, splitAt) => {
+    const secret = `${fakePrivateKey()}-${character}-synthetic-tail`;
+    const fake = await writeFakeSsh({ splitOutput: secret, splitCharacter: character, splitAt });
+    process.env.SGW_SSH_CLI = fake.bin;
+    const store = new SecretStore();
+    const record = await store.addSecret({
+      name: "split SSH fixture", type: "private-key", value: secret,
+      policy: { injectEnv: "SGW_SSH_PRIVATE_KEY", allowedCommands: [SGW_SSH_SESSION_COMMAND], maxOutputBytes: 4096 }
+    });
+    const request = await store.createRequest(record.handle, buildSshSessionAction({
+      target: "fixture@example.test", args: ["fixture"], injectEnv: "SGW_SSH_PRIVATE_KEY"
+    }), "split SSH output test");
+    await store.approveRequest(request.id);
+    const summary = await executeApprovedRequest(store, request.id);
+    expect(summary.stdout === `${tokenForHandle(record.handle)}�`).toBe(true);
+    expect(summary.stderr === `${tokenForHandle(record.handle)}�`).toBe(true);
+    expect(summary.sanitized).toBe(true);
+  });
+
   it("reuses approval for the same SSH target but not a different target", async () => {
     const store = new SecretStore();
     const record = await store.addSecret({
@@ -556,6 +576,9 @@ async function windowsAuthDirs(temp: string): Promise<string[]> {
 }
 
 interface FakeSshOptions {
+  splitOutput?: string;
+  splitCharacter?: string;
+  splitAt?: number;
   exitCode?: number;
   stderr?: string;
   delayMs?: number;
@@ -616,6 +639,18 @@ if (args.includes('-M')) {
 const portIndex = args.lastIndexOf('-p');
 const afterPort = portIndex >= 0 ? portIndex + 2 : 0;
 const remote = args.slice(afterPort + 1).join(' ') || 'true';
+${options.splitOutput ? `
+const value = Buffer.from(${JSON.stringify(options.splitOutput)});
+const split = value.indexOf(Buffer.from(${JSON.stringify(options.splitCharacter)})) + ${options.splitAt};
+for (const stream of [process.stdout, process.stderr]) stream.write(value.subarray(0, split));
+setTimeout(() => {
+  for (const stream of [process.stdout, process.stderr]) {
+    stream.write(value.subarray(split));
+    stream.write(Buffer.from([0xe2, 0x82]));
+  }
+}, 100);
+return;
+` : ""}
 ${options.stderr ? `process.stderr.write(${JSON.stringify(`${options.stderr}\n`)});` : ""}
 ${options.delayMs ? `Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ${options.delayMs});` : ""}
 ${options.exitCode ? `process.exit(${options.exitCode});` : ""}

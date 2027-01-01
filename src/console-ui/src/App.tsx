@@ -158,7 +158,7 @@ import {
   isLiveConsole,
   approveRequestWithScopedPolicy,
   arrangePolicies,
-  auditCsvUrl,
+  downloadAuditCsv,
   clearGrants,
   createSecret,
   deletePolicy,
@@ -223,6 +223,10 @@ import type {
   UsageFlowRow
 } from "@/lib/types";
 import { cn } from "@/lib/utils";
+
+function exportAuditCsv() {
+  void downloadAuditCsv().catch(() => toast.error("Could not export audit CSV. Please try again."));
+}
 
 const ResponsiveGridLayout = Responsive;
 
@@ -2929,11 +2933,9 @@ function EventLogTable({
         </Select>
         <div className="sgw-event-count">{countLabel}</div>
         {mode === "audit" ? (
-          <Button asChild variant="outline" size="sm" className="sgw-event-export">
-            <a href={auditCsvUrl()} download>
-              <Download className="h-4 w-4" />
-              Export CSV
-            </a>
+          <Button variant="outline" size="sm" className="sgw-event-export" onClick={exportAuditCsv}>
+            <Download className="h-4 w-4" />
+            Export CSV
           </Button>
         ) : null}
       </div>
@@ -5085,7 +5087,7 @@ function CommandPalette({
               Review pending approvals
               <CommandShortcut>{approvalQueueSummary(state, stale)}</CommandShortcut>
             </CommandItem>
-            <CommandItem onSelect={() => window.open(auditCsvUrl(), "_blank")}>
+            <CommandItem onSelect={() => { onOpenChange(false); exportAuditCsv(); }}>
               <Download className="h-4 w-4" />
               Download audit CSV
             </CommandItem>

@@ -234,11 +234,13 @@ function startRustEnvCommand(
   let stderr = "";
   const responseLimit = Math.max(1_048_576, maxOutput * 4);
 
-  child.stdout.on("data", (chunk: Buffer) => {
-    stdout = appendBounded(stdout, chunk.toString("utf8"), responseLimit);
+  child.stdout.setEncoding("utf8");
+  child.stderr.setEncoding("utf8");
+  child.stdout.on("data", (chunk: string) => {
+    stdout = appendBounded(stdout, chunk, responseLimit);
   });
-  child.stderr.on("data", (chunk: Buffer) => {
-    stderr = appendBounded(stderr, chunk.toString("utf8"), responseLimit);
+  child.stderr.on("data", (chunk: string) => {
+    stderr = appendBounded(stderr, chunk, responseLimit);
   });
 
   const childCompletion = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve, reject) => {
@@ -497,11 +499,13 @@ function startTypeScriptEnvCommand(
     }, request.action.timeoutMs)
     : undefined;
 
-  child.stdout.on("data", (chunk: Buffer) => {
-    stdout = appendBounded(stdout, chunk.toString("utf8"), captureCap);
+  child.stdout.setEncoding("utf8");
+  child.stderr.setEncoding("utf8");
+  child.stdout.on("data", (chunk: string) => {
+    stdout = appendBounded(stdout, chunk, captureCap);
   });
-  child.stderr.on("data", (chunk: Buffer) => {
-    stderr = appendBounded(stderr, chunk.toString("utf8"), captureCap);
+  child.stderr.on("data", (chunk: string) => {
+    stderr = appendBounded(stderr, chunk, captureCap);
   });
 
   const completion = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve, reject) => {
