@@ -120,23 +120,47 @@ export function detectProcessTreeAgentName(env: NodeJS.ProcessEnv = process.env)
     return undefined;
   }
 
-  for (const line of readParentProcessTree()) {
-    const name = processLineAgent(line);
+  for (const row of readParentProcessTree()) {
+    const name = processLineAgent(row.text, row.executable);
     if (name) return name;
   }
   return undefined;
 }
 
-function processLineAgent(line: string): string | undefined {
+function processLineAgent(line: string, executable?: string): string | undefined {
   const tokens = line.match(/(?:[^\s"']+|"[^"]*"|'[^']*')+/g) || [];
-  const executable = (tokens[0] || "").replace(/^["']|["']$/g, "");
-  const base = path.basename(executable).toLowerCase();
-  if (/^(node|nodejs|bun|python(?:[0-9.]*)?)(?:\.exe)?$/.test(base)) {
-    const script = tokens[1];
-    if (!script || script.startsWith("-")) return undefined;
-    return knownAgentNameFromText(path.basename(script.replace(/^["']|["']$/g, "")));
+  const clean = (value: string) => value.replace(/^["']|["']$/g, "");
+  const program = executable || clean(tokens[0] || "");
+  const base = path.basename(program).toLowerCase();
+  if (!/^(node|nodejs|bun|python(?:[0-9.]*)?)(?:\.exe)?$/.test(base)) {
+    if (base.includes("mcp")) return undefined;
+    const name = base === "agy" ? "Antigravity" : knownAgentNameFromText(base);
+    return name === "MCP" ? undefined : name;
   }
-  return knownAgentNameFromText(base);
+  for (let i = 1; i < tokens.length; i++) {
+    const arg = clean(tokens[i]);
+    if (["-e", "--eval", "-c", "-p", "--print"].includes(arg) || /^-(?:e|c|p).+/.test(arg) || /^(?:--eval|--print)=/.test(arg)) return undefined;
+    if (arg === "-m") {
+      const name = knownAgentNameFromText(clean(tokens[i + 1] || "").split(".")[0]);
+      return name === "MCP" ? undefined : name;
+    }
+    if (["-r", "--require", "--import", "--loader", "--experimental-loader", "-W", "-X"].includes(arg)) { i++; continue; }
+    if (/^--(?:no-warnings|trace-warnings|experimental-strip-types)(?:=.*)?$/.test(arg) || arg === "-u" || arg === "-B") continue;
+    if (arg.startsWith("-")) return undefined;
+    const parts = arg.split(/[\\/]+/);
+    const moduleIndex = parts.lastIndexOf("node_modules");
+    let identity = parts[parts.length - 1];
+    if (moduleIndex >= 0 && parts[moduleIndex + 1]) {
+      identity = parts[moduleIndex + 1].startsWith("@") ? `${parts[moduleIndex + 1]}/${parts[moduleIndex + 2] || ""}` : parts[moduleIndex + 1];
+    } else {
+      const dist = parts.lastIndexOf("dist");
+      if (dist > 0 && parts[dist - 1] && knownAgentNameFromText(parts[dist - 1])?.toLowerCase() === parts[dist - 1].toLowerCase()) identity = parts[dist - 1];
+    }
+    if (identity.toLowerCase().includes("mcp")) return undefined;
+    const name = identity.toLowerCase() === "agy" ? "Antigravity" : knownAgentNameFromText(identity);
+    return name === "MCP" ? undefined : name;
+  }
+  return undefined;
 }
 
 function hasAnyEnv(env: NodeJS.ProcessEnv, keys: string[]): boolean {
@@ -174,23 +198,23 @@ function knownAgentNameFromText(value: string): string | undefined {
   return undefined;
 }
 
-function readParentProcessTree(): string[] {
+function readParentProcessTree(): Array<{ text: string; executable?: string }> {
   let pid = process.ppid;
-  const rows: string[] = [];
+  const rows: Array<{ text: string; executable?: string }> = [];
 
   for (let depth = 0; depth < 8 && pid > 1; depth += 1) {
     const row = readProcessRow(pid);
     if (!row) {
       break;
     }
-    rows.push(row.text);
+    rows.push(row);
     pid = row.parentPid;
   }
 
   return rows;
 }
 
-function readProcessRow(pid: number): { parentPid: number; text: string } | undefined {
+function readProcessRow(pid: number): { parentPid: number; text: string; executable?: string } | undefined {
   try {
     const output = execFileSync("/bin/ps", ["-p", String(pid), "-o", "ppid=", "-o", "command="], {
       encoding: "utf8",
@@ -206,7 +230,11 @@ function readProcessRow(pid: number): { parentPid: number; text: string } | unde
       return undefined;
     }
 
+    const executable = process.platform === "darwin"
+      ? execFileSync("/bin/ps", ["-p", String(pid), "-o", "comm="], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 250 }).trim()
+      : undefined;
     return {
+      executable,
       parentPid: Number(match[1]),
       text: match[2]
     };

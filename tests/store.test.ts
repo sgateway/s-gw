@@ -2146,6 +2146,27 @@ describe("SecretStore", () => {
     expect((failure as Error).message).toMatch(/authorization changed|approval policy changed/i);
   });
 
+  it.each(["direct first", "automatic first"])("keeps policy caches scoped with %s", async (order) => {
+    const counterPath = path.join(tmpHome, "op-direct-policy-count.txt");
+    process.env.SGW_OP_CLI = await writeCountingFakeOp("synthetic-cache-value-123456789", counterPath);
+    const store = new SecretStore();
+    const secret = await store.addOnePasswordReference({ name: "cache fixture", type: "api-token", reference: onePasswordFixtureRef(), policy: { injectEnv: "TEST_TOKEN", allowedCommands: [process.execPath] } });
+    const action = buildEnvCommandAction({ command: process.execPath, args: ["-e", "process.stdout.write('ok')"], injectEnv: "TEST_TOKEN", workingDir: process.cwd() });
+    const request = await store.createRequest(secret.handle, action, "Codex fixture", { env: { SGW_DISABLE_PROCESS_AGENT_DETECTION: "1" } });
+    const approved = await store.approveRequestWithScopedPolicy(request.id);
+    const automatic = { ...approved.request, approvalDecision: "automatic" as const };
+    if (order === "automatic first") {
+      await store.revealSecretForLocalUse(secret.handle, automatic);
+      expect((await store.getSecretRecord(secret.handle)).cache).toBeUndefined();
+    }
+    await executeApprovedRequest(store, request.id, { engine: "typescript" });
+    expect((await store.getSecretRecord(secret.handle)).cache?.approvalPolicyRuleId).toBe(approved.rule.id);
+    if (order === "direct first") await store.revealSecretForLocalUse(secret.handle, automatic);
+    const configured = await store.createRequest(secret.handle, action, "fixture", { agentName: "Codex", env: {} });
+    await executeApprovedRequest(store, configured.id, { engine: "typescript" });
+    expect(await readCount(counterPath)).toBe(2);
+  }, 30000);
+
   it("caches policy-authorized 1Password one-shot execution after the first run", async () => {
     const counterPath = path.join(tmpHome, "op-policy-read-count.txt");
     process.env.SGW_OP_CLI = await writeCountingFakeOp("op-policy-cache-secret-value-1234567890", counterPath);

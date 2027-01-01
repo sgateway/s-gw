@@ -618,7 +618,12 @@ export class SecretStore {
   ): Promise<string> {
     const record = await this.getSecretRecord(handle);
     if (record.backend === "onepassword") {
-      const cached = cachedOnePasswordValue(record, request);
+      let cached = cachedOnePasswordValue(record, request);
+      if (cached && request && record.cache?.approvalPolicyRuleId && !canUseAgentForApproval(request.agentSource)) {
+        const store = await this.read();
+        const rule = store.approvalPolicyRules.find(item => item.id === record.cache?.approvalPolicyRuleId);
+        if (rule?.conditions.agents?.length && !hasDirectPolicyApproval(store, request)) cached = undefined;
+      }
       if (cached) {
         return cached;
       }
@@ -685,7 +690,7 @@ export class SecretStore {
       const secret = store.secrets.find((item) => item.handle === handle && item.backend === "onepassword");
       const primary = store.secrets.find((item) => item.handle === request.handle);
       const policyRule = request.approvalPolicyRuleId && primary
-        ? matchingApprovalPolicyRuleForAction(store, primary, request.action, request.agentName || requestAgentName(request.reason), now, canUseAgentForApproval(request.agentSource))
+        ? matchingApprovalPolicyRuleForAction(store, primary, request.action, request.agentName || requestAgentName(request.reason), now, hasDirectPolicyApproval(store, request) || canUseAgentForApproval(request.agentSource))
         : undefined;
       const policyAuthorized = Boolean(
         policyRule?.decision === "allow" &&
@@ -3542,6 +3547,12 @@ function executionAdmissionContext(
   const policyRule = matchingApprovalPolicyRuleForAction(store, secret, admittedAction, agent.name, now, canUseAgentForApproval(agent.source));
   const grant = activeApprovalGrant(store, handle, admittedAction, agent.name, now, loginSessionId, canUseAgentForApproval(agent.source));
   return { secret, action: admittedAction, agent, loginSessionId, now, policyRule, grant };
+}
+
+function hasDirectPolicyApproval(store: StoreFile, request: RequestRecord): boolean {
+  if (request.approvalDecision) return request.approvalDecision === "operator";
+  const prefix = `Approved execution request ${request.id} with approval policy `;
+  return store.audit.some(event => event.requestId === request.id && event.type === "request.approved_by_policy" && event.message.startsWith(prefix) && event.message.length > prefix.length);
 }
 
 function isEstablishedAutomaticApproval(store: StoreFile, request: RequestRecord): boolean {
