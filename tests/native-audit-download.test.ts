@@ -1,12 +1,14 @@
 import { spawn, spawnSync } from "node:child_process";
-import { mkdtemp, rm } from "node:fs/promises";
+import { existsSync } from "node:fs";
+import { chmod, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { startConsoleServer, type RunningConsoleServer } from "../src/console-server.js";
 
 const root = process.cwd();
-const native = process.platform === "darwin" && spawnSync("swiftc", ["--version"], { stdio: "ignore" }).status === 0 ? describe : describe.skip;
+const hasReactBuild = existsSync(path.join(root, "dist/console-ui/index.html"));
+const native = hasReactBuild && process.platform === "darwin" && spawnSync("swiftc", ["--version"], { stdio: "ignore" }).status === 0 ? describe : describe.skip;
 let dir = "";
 let binary = "";
 let server: RunningConsoleServer;
@@ -17,8 +19,6 @@ native("native audit download", () => {
     dir = await mkdtemp(path.join(os.tmpdir(), "sgw-audit-download-"));
     binary = path.join(dir, "test");
     oldEnv = { ...process.env };
-    process.env.SGW_HOME = path.join(dir, "store");
-    process.env.SGW_RECOVERY_HOME = path.join(dir, "recovery");
     process.env.SGW_DISABLE_KEYCHAIN = "1";
     process.env.SGW_MASTER_PASSPHRASE = "synthetic test passphrase";
     server = await startConsoleServer({ port: 0, agentHomeDir: dir, agentPathEnv: dir });
@@ -30,9 +30,13 @@ native("native audit download", () => {
     process.env = oldEnv;
     if (dir) await rm(dir, { recursive: true, force: true });
   });
-  it("opens a save dialog for an audit export", async () => {
+  it("saves the console audit export and nothing else", async () => {
+    const saves = path.join(dir, "saves");
+    await mkdir(path.join(saves, "read-only"), { recursive: true });
+    await chmod(path.join(saves, "read-only"), 0o555);
+    await writeFile(path.join(saves, "existing.csv"), "old");
     const result = await new Promise<{ code: number | null; output: string }>((resolve) => {
-      const child = spawn(binary, [server.url]);
+      const child = spawn(binary, [server.url, saves]);
       let output = "";
       child.stdout.on("data", chunk => { output += chunk; });
       child.stderr.on("data", chunk => { output += chunk; });
@@ -40,5 +44,13 @@ native("native audit download", () => {
     });
     expect(result.output).toContain("AUDIT_DOWNLOAD_TESTS_OK");
     expect(result.code).toBe(0);
-  }, 30_000);
+
+    const answer = await fetch(`${server.url}api/audit.csv`, { headers: { "X-SGW-Console-Token": server.token } });
+    const served = Buffer.from(await answer.arrayBuffer());
+    expect(answer.status).toBe(200);
+    expect(await readFile(path.join(saves, "saved.csv"))).toEqual(served);
+    expect(await readFile(path.join(saves, "existing.csv"))).toEqual(served);
+    expect((await readdir(saves)).sort()).toEqual(["existing.csv", "read-only", "saved.csv"]);
+    expect(await readdir(path.join(saves, "read-only"))).toEqual([]);
+  }, 60_000);
 });
