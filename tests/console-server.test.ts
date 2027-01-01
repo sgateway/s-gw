@@ -45,7 +45,11 @@ describe("local console server", () => {
     ["Error", () => new TypeError("synthetic-secret user@example.test /Users/example/private")],
     ["string", () => "synthetic-secret user@example.test /Users/example/private"],
     ["object", () => ({ toString: () => "synthetic-secret user@example.test /Users/example/private" })],
-    ["cause", () => new Error("outer synthetic-secret user@example.test /Users/example/private", { cause: new Error("inner synthetic-secret user@example.test /Users/example/private") })]
+    ["cause", () => new Error("outer failure", { cause: new Error("synthetic-secret user@example.test /Users/example/private") })],
+    ["untrusted name and code", () => Object.assign(new Error("failure"), {
+      name: "synthetic-secret user@example.test /Users/example/private",
+      code: "synthetic-secret user@example.test /Users/example/private"
+    })]
   ])("keeps private details out of unexpected %s logs", async (_label, makeError) => {
     running = await startConsoleServer({ port: 0 });
     vi.spyOn(SecretStore.prototype, "getApprovalSettings").mockRejectedValue(makeError());
@@ -273,7 +277,7 @@ describe("local console server", () => {
       expect(text).not.toContain(tmpHome);
       expect(text).not.toContain(".lock");
       expect(JSON.parse(text).error).toMatch(/unexpected error/i);
-      expect(logged.mock.calls.some((call) => String(call[0]).includes("Timed out waiting for s-gw store lock"))).toBe(true);
+      expect(logged.mock.calls.some((call) => String(call[0]).includes("store lock timeout"))).toBe(true);
     } finally {
       logged.mockRestore();
       rmSync(lockPath, { recursive: true, force: true });
