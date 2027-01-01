@@ -49,7 +49,8 @@ describe("local console server", () => {
     ["untrusted name and code", () => Object.assign(new Error("failure"), {
       name: "synthetic-secret user@example.test /Users/example/private",
       code: "synthetic-secret user@example.test /Users/example/private"
-    })]
+    })],
+    ["non-string message", () => Object.assign(new Error(), { message: null })]
   ])("keeps private details out of unexpected %s logs", async (_label, makeError) => {
     running = await startConsoleServer({ port: 0 });
     vi.spyOn(SecretStore.prototype, "getApprovalSettings").mockRejectedValue(makeError());

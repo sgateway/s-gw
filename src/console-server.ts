@@ -1878,7 +1878,9 @@ function logUnexpectedError(error: unknown, req: IncomingMessage): void {
     kind = names.includes(error.name) ? error.name : "Error";
     const code = (error as NodeJS.ErrnoException).code;
     if (typeof code === "string" && Object.hasOwn(osConstants.errno, code)) detail = ` (${code})`;
-    if (error.message.startsWith("Timed out waiting for s-gw store lock")) detail = " (store lock timeout)";
+    if (typeof error.message === "string" && error.message.startsWith("Timed out waiting for s-gw store lock")) {
+      detail = " (store lock timeout)";
+    }
   }
   console.error(`s-gw console ${operation} failed: ${kind}${detail}`);
 }
