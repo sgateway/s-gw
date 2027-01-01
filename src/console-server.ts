@@ -3,6 +3,7 @@ import { existsSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { isIP, type AddressInfo } from "node:net";
+import { constants as osConstants } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
@@ -174,12 +175,12 @@ export async function startConsoleServer(options: ConsoleServerOptions = {}): Pr
       // Drain the unread body so the client gets the refusal instead of a reset socket.
       req.resume();
       res.shouldKeepAlive = false;
-      sendError(res, error);
+      sendError(res, error, req);
       return;
     }
 
     handleRequest(req, res, store, token, uiDir, updateChecker, agentOptions, instanceKey).catch((error) => {
-      sendError(res, error);
+      sendError(res, error, req);
     });
   });
 
@@ -1861,19 +1862,62 @@ function credentialProviderError(error: unknown, submitted = ""): unknown {
   return new PublicError(maskSubmittedValue(error.message, submitted), statusForErrorMessage(error.message));
 }
 
-function logUnexpectedError(error: unknown): void {
-  if (!(error instanceof Error)) {
-    console.error("s-gw console request failed:", String(error));
-    return;
+function throwSite(error: Error): string {
+  if (typeof error.stack !== "string") return "";
+  const own = path.dirname(fileURLToPath(import.meta.url));
+  for (const line of error.stack.split("\n").slice(1)) {
+    const match = line.match(/^\s+at (?:async )?(?:[\w$.]+ \()?(.+?):(\d{1,6}):\d+\)?$/);
+    if (!match) continue;
+    let source = match[1];
+    try {
+      if (source.startsWith("file://")) source = fileURLToPath(source);
+    } catch {
+      continue;
+    }
+    if (path.dirname(source) !== own) continue;
+    const file = path.basename(source);
+    if (/^[a-z0-9-]+\.(?:js|ts)$/.test(file) && existsSync(path.join(own, file))) return ` at ${file}:${match[2]}`;
   }
+  return "";
+}
 
-  const code = (error as NodeJS.ErrnoException).code;
-  console.error(`s-gw console request failed: ${error.name}${code ? ` (${code})` : ""}: ${error.message}`);
+function logUnexpectedError(error: unknown, req: IncomingMessage): void {
+  const pathname = (req.url || "").split("?", 1)[0];
+  const areas = ["health", "state", "agents", "audit.csv", "approval", "scan", "secrets", "onepassword", "requests"];
+  const area = areas.find((name) => pathname === `/api/${name}` || pathname.startsWith(`/api/${name}/`));
+  const method = ["GET", "POST", "PUT", "PATCH", "DELETE"].includes(req.method || "") ? req.method : "request";
+  const actions = ["approve", "approve-policy", "deny", "execute", "recover", "install", "uninstall", "preview", "import", "arrange"];
+  const lastSegment = pathname.split("/").at(-1) || "";
+  const action = actions.includes(lastSegment) ? ` ${lastSegment}` : "";
+  const operation = area ? `${method} ${area}${action}` : "page";
+
+  let kind = error === null ? "null" : typeof error;
+  let detail = "";
+  if (error instanceof Error) {
+    const names = ["Error", "TypeError", "RangeError", "ReferenceError", "SyntaxError", "URIError", "EvalError", "AggregateError"];
+    kind = names.includes(error.name) ? error.name : "Error";
+    const code = (error as NodeJS.ErrnoException).code;
+    if (typeof code === "string" && (Object.hasOwn(osConstants.errno, code) || ["ERR_INVALID_ARG_VALUE", "ERR_INVALID_ARG_TYPE", "ERR_OUT_OF_RANGE"].includes(code))) detail = ` (${code})`;
+    const labels: Record<string, string> = {
+      SGW_NO_PASSPHRASE: "no passphrase", SGW_DECRYPT_FAILED: "decrypt failed",
+      SGW_STORE_INVALID: "store invalid", SGW_STORE_UNREADABLE: "store not readable",
+      SGW_ONEPASSWORD_FAILED: "1Password failed"
+    };
+    const diagnostic = (error as Error & { sgwDiagnostic?: unknown }).sgwDiagnostic;
+    let known = typeof diagnostic === "string" && Object.hasOwn(labels, diagnostic);
+    if (known) detail = ` (${labels[diagnostic as string]})`;
+    if (typeof error.message === "string" && error.message.startsWith("Timed out waiting for s-gw store lock")) {
+      detail = " (store lock timeout)";
+      known = true;
+    }
+    if (!known) detail += throwSite(error);
+  }
+  console.error(`s-gw console ${operation} failed: ${kind}${detail}`);
 }
 
 // Only errors written for clients (HttpError, PublicError) are echoed. Plain errors can
 // carry lock paths, helper paths or wrapped tool output, so they get a fixed message.
-function sendError(res: ServerResponse, error: unknown): void {
+function sendError(res: ServerResponse, error: unknown, req: IncomingMessage): void {
   if (error instanceof HttpError) {
     sendJson(res, error.status, { error: error.message });
     return;
@@ -1884,7 +1928,7 @@ function sendError(res: ServerResponse, error: unknown): void {
     return;
   }
 
-  logUnexpectedError(error);
+  logUnexpectedError(error, req);
   sendJson(res, 500, { error: UNEXPECTED_ERROR_MESSAGE });
 }
 

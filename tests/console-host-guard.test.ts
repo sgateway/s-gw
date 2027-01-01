@@ -131,7 +131,10 @@ describe("console host guard on non-default binds", () => {
       expect(result.body).not.toContain(coreHint);
       expect(result.body).not.toContain("Rust execution core");
       expect(JSON.parse(result.body).error).toMatch(/unexpected error/i);
-      expect(String(logged.mock.calls[0]?.[0])).toContain(coreHint);
+      const line = String(logged.mock.calls[0]?.[0]);
+      expect(line).not.toContain(coreHint);
+      expect(line).toContain("POST requests execute");
+      expect(line).toContain("Error");
     } finally {
       await running.close();
     }
