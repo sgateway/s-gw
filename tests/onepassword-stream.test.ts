@@ -56,7 +56,7 @@ afterEach(async () => {
   for (const key of ["SGW_OP_CLI", "OP_BYTES", "OP_SPLIT", "OP_ERROR", "OP_LARGE", "OP_LOG", "SGW_MASTER_PASSPHRASE"]) delete process.env[key];
   if (oldOptions === undefined) delete process.env.NODE_OPTIONS;
   else process.env.NODE_OPTIONS = oldOptions;
-  await rm(dir, { recursive: true, force: true });
+  await rm(dir, { recursive: true, force: true, maxRetries: 4, retryDelay: 250 });
 });
 
 it("reads every split within two, three and four byte characters", async () => {
