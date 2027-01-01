@@ -214,6 +214,19 @@ export function uninstallAgentIntegration(agentId: string) {
   });
 }
 
-export function auditCsvUrl(): string {
-  return "/api/audit.csv";
+export async function downloadAuditCsv(): Promise<void> {
+  const response = await fetch("/api/audit.csv", {
+    headers: { "X-SGW-Console-Token": consoleToken() }
+  });
+  if (!response.ok) throw new Error(`Could not export audit CSV (HTTP ${response.status})`);
+  const blob = await response.blob();
+  const url = URL.createObjectURL(blob);
+  try {
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = "s-gw-audit.csv";
+    link.click();
+  } finally {
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
 }
