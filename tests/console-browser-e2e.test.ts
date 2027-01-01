@@ -47,7 +47,10 @@ async function browserStep<T>(name: string, pending: Promise<T>, ms = 8_000): Pr
     return result;
   } catch (error) {
     const message = error instanceof Error ? error.message : "unknown error";
-    throw new Error(`${name} failed after ${Math.round(performance.now() - start)}ms: ${message}; previous steps: ${browserSteps.join(", ")}`);
+    const elapsed = Math.round(performance.now() - start);
+    const previous = browserSteps.join(", ");
+    browserSteps.push(`${name}: ${elapsed}ms (failed)`);
+    throw new Error(`${name} failed after ${elapsed}ms: ${message}; previous steps: ${previous}`);
   } finally {
     if (timer) clearTimeout(timer);
   }
@@ -94,13 +97,13 @@ describeBrowser("React local console (real headless Chrome)", () => {
     process.env.SGW_MASTER_PASSPHRASE = "synthetic CSV test passphrase";
     process.env.SGW_DISABLE_UPDATE_CHECK = "1";
     running = await startConsoleServer({ port: 0, agentHomeDir: tmpHome, agentPathEnv: tmpHome });
-    const denied = await fetch(new URL("api/audit.csv", running.url));
+    const denied = await browserFetch("request audit CSV without token", new URL("api/audit.csv", running.url));
     expect(denied.status).toBe(403);
-    const expected = await fetch(new URL("api/audit.csv", running.url), {
+    const expected = await browserFetch("request audit CSV", new URL("api/audit.csv", running.url), {
       headers: { "X-SGW-Console-Token": running.token }
     });
     expect(expected.status).toBe(200);
-    const csv = await expected.text();
+    const csv = await browserStep("read audit CSV", expected.text());
     cdp = (await launchChrome(new URL("audit", running.url).toString(), true)).cdp;
     await waitFor(() => cdp!.eval<boolean>("Boolean(document.querySelector('.sgw-event-export'))"), "audit export control");
     await cdp.send("Page.setDownloadBehavior", { behavior: "allow", downloadPath: profileDir });
@@ -2828,7 +2831,7 @@ describeBrowser("React local console (real headless Chrome)", () => {
     expect(result.approvalPolicyRules).toHaveLength(0);
     expect(launched.approvePostCount()).toBe(1);
 
-    const execute = (id: string) => fetch(new URL(`api/requests/${id}/execute`, running!.url), {
+    const execute = (id: string) => browserFetch("execute request", new URL(`api/requests/${id}/execute`, running!.url), {
       method: "POST",
       headers: { "Content-Type": "application/json", "X-SGW-Console-Token": running!.token },
       body: "{}"
@@ -2836,7 +2839,7 @@ describeBrowser("React local console (real headless Chrome)", () => {
     expect((await execute(denied.id)).status).toBe(409);
     const execution = await execute(approved.id);
     expect(execution.status).toBe(200);
-    expect(await execution.json()).toMatchObject({ exitCode: 0 });
+    expect(await browserStep("read execution response", execution.json())).toMatchObject({ exitCode: 0 });
     expect((await execute(approved.id)).status).toBe(409);
   }, 45_000);
 
@@ -4606,7 +4609,7 @@ async function stopChrome(): Promise<void> {
 }
 
 async function api<T = unknown>(pathName: string, body?: unknown): Promise<T> {
-  const response = await fetch(new URL(pathName, running!.url).toString(), {
+  const response = await browserFetch(`request ${pathName}`, new URL(pathName, running!.url).toString(), {
     method: body === undefined ? "GET" : "POST",
     headers: {
       "Content-Type": "application/json",
@@ -4614,11 +4617,15 @@ async function api<T = unknown>(pathName: string, body?: unknown): Promise<T> {
     },
     body: body === undefined ? undefined : JSON.stringify(body)
   });
-  const payload = await response.json();
+  const payload = await browserStep(`read response ${pathName}`, response.json());
   if (!response.ok) {
     throw new Error((payload as { error?: string }).error || `HTTP ${response.status}`);
   }
   return payload as T;
+}
+
+function browserFetch(name: string, input: Parameters<typeof fetch>[0], init?: RequestInit): Promise<Response> {
+  return browserStep(name, fetch(input, { ...init, signal: init?.signal ?? AbortSignal.timeout(8_000) }));
 }
 
 async function key(client: Cdp, name: "Tab" | "Escape" | "Enter", modifiers = 0): Promise<void> {
