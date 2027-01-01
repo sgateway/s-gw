@@ -12,6 +12,7 @@ export interface AgentIdentityContext {
   agentName?: string;
   mcpClientName?: string;
   env?: NodeJS.ProcessEnv;
+  skipProcessDetection?: boolean;
 }
 
 export function agentNameFromReason(reason: string): string {
@@ -39,14 +40,14 @@ export function requestAgentIdentity(reason: string, context: AgentIdentityConte
     return { name: runtime, source: "runtime" };
   }
 
-  const processAgent = detectProcessTreeAgentName(env);
+  const processAgent = context.skipProcessDetection ? undefined : detectProcessTreeAgentName(env);
   if (processAgent) {
     return { name: processAgent, source: "process" };
   }
 
   const fromReason = agentNameFromReason(reason);
   if (fromReason !== "Agent") {
-    return { name: fromReason, source: "reason" };
+    return { name: fromReason, source: context.skipProcessDetection ? "unknown" : "reason" };
   }
 
   return { name: "Agent", source: "unknown" };
@@ -215,4 +216,8 @@ function displayNameForAgentId(value: string): string {
   if (normalized === "console") return "Console";
   if (normalized === "mcp") return "MCP";
   return value.trim();
+}
+
+export function canUseAgentForApproval(source: AgentIdentitySource | undefined): boolean {
+  return source === "configured" || source === "mcp-client" || source === "runtime" || source === "process";
 }

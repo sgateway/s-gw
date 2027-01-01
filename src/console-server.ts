@@ -464,7 +464,8 @@ async function handleApi(
       optionalString(body.reason) || "Local console request",
       {
         agentName: optionalString(body.agentName),
-        env: {}
+        env: {},
+        skipProcessDetection: true
       }
     );
 
