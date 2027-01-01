@@ -42,11 +42,6 @@ struct CredentialsView: View {
             TableColumn("Name") { handle in
               VStack(alignment: .leading, spacing: 2) {
                 Text(handle.name)
-                if let settings = handle.duplicateSettings, settings.count > 1 {
-                  Label("Duplicate settings", systemImage: "exclamationmark.triangle")
-                    .font(.caption)
-                    .foregroundStyle(.orange)
-                }
                 Text(SGWText.shortHandle(handle.handle))
                   .font(.caption2.monospaced())
                   .foregroundStyle(.secondary)
@@ -150,9 +145,6 @@ struct CredentialsView: View {
         }
         detailRow("Fingerprint", selectedHandle.fingerprint)
         detailRow("Inject env", selectedHandle.policy.injectEnv ?? "Not configured")
-        if let settings = selectedHandle.duplicateSettings, settings.count > 1 {
-          detailRow("Previously seen in settings", settings.joined(separator: ", "))
-        }
         detailCommands(selectedHandle.policy.allowedCommands)
         Divider()
         HStack {

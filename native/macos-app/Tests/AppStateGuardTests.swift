@@ -256,7 +256,6 @@ private func waitUntil(_ timeoutSeconds: Double, _ predicate: () -> Bool) async 
 @main
 struct AppStateGuardTests {
   static func main() async {
-    testDuplicateSettingsDecode()
     let scratch = Scratch()
     defer { scratch.cleanup() }
 
@@ -921,20 +920,5 @@ struct AppStateGuardTests {
     }
     """
     return try! JSONDecoder().decode(StatusPayload.self, from: Data(json.utf8))
-  }
-}
-
-private func testDuplicateSettingsDecode() {
-  let old = #"{"handle":"s-gw:test:one","name":"Fixture","type":"api-token","createdAt":"2027-01-01","updatedAt":"2027-01-01","fingerprint":"fixture","policy":{"allowedCommands":[],"maxOutputBytes":100}}"#
-  let duplicate = #"{"handle":"s-gw:test:one","name":"Fixture","type":"api-token","createdAt":"2027-01-01","updatedAt":"2027-01-01","fingerprint":"fixture","policy":{"injectEnv":"SECOND_TOKEN","allowedCommands":[],"maxOutputBytes":100},"duplicateSettings":["FIRST_TOKEN","SECOND_TOKEN"]}"#
-  let decoder = JSONDecoder()
-  do {
-    let legacy = try decoder.decode(HandleSummary.self, from: Data(old.utf8))
-    let current = try decoder.decode(HandleSummary.self, from: Data(duplicate.utf8))
-    check(legacy.duplicateSettings == nil, "older handle summaries remain readable")
-    check(current.duplicateSettings == ["FIRST_TOKEN", "SECOND_TOKEN"], "duplicate settings are decoded")
-    check(current.policy.injectEnv == "SECOND_TOKEN", "current setting remains visible")
-  } catch {
-    fail("handle summary decoding: \(error)")
   }
 }

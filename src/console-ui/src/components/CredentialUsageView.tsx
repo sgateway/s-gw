@@ -18,6 +18,7 @@ import {
   type UsageStatus
 } from "@/lib/credential-usage";
 import { shortHandle } from "@/lib/format";
+import { hasDuplicateSettings } from "@/lib/credential-presentation";
 import type { ConsoleState, HandleSummary } from "@/lib/types";
 
 type Scope = "stale" | "all" | "expired" | "duplicates" | "reused" | "no-history";
@@ -58,7 +59,7 @@ export function CredentialUsageView({
   const rows = useMemo(() => {
     const needle = search.trim().toLowerCase();
     return allRows.filter((row) => {
-      if (scope === "stale" && !isStaleOrUnused(row)) return false;
+      if (scope === "stale" && !isStaleOrUnused(row) && !hasDuplicateSettings(row.credential)) return false;
       if (scope === "no-history" && row.status !== "no-history") return false;
       if (scope === "expired" && expirationStatus(row.credential.details?.expiresAt) !== "expired") return false;
       if (scope === "duplicates" && !matches.has(row.credential.handle)) return false;
@@ -188,6 +189,7 @@ export function CredentialUsageView({
                     {expirationStatus(row.credential.details?.expiresAt) === "invalid" ? <div>Invalid expiry date. Check credential details.</div> : null}
                     {matches.has(row.credential.handle) ? <div>Possible metadata matches: {matches.get(row.credential.handle)?.map((match) => <button key={match.handle} type="button" className="mr-2 underline focus-visible:outline focus-visible:outline-2" onClick={(event) => { event.stopPropagation(); setCredential(match); }}>{match.name} ({shortHandle(match.handle)})</button>)} Compare purpose before any removal.</div> : null}
                     {reused.has(row.credential.handle) ? <div>Existing handle matched during enrollment or storage migration.</div> : null}
+                    {hasDuplicateSettings(row.credential) ? <div data-duplicate-settings>Duplicate settings: {row.credential.duplicateSettings?.join(", ")}. Current injection setting: {row.credential.policy.injectEnv || "Not configured"}.</div> : null}
                     {isStaleOrUnused(row) ? <div>Review dependencies before considering deletion.</div> : null}
                   </TableCell>
                   <TableCell className="truncate text-xs sm:text-sm" title={summarizeTally(row.usage?.agents, 99)}>{summarizeTally(row.usage?.agents)}</TableCell>
@@ -218,6 +220,7 @@ function countStatuses(rows: UsageRow[]): Record<UsageStatus, number> {
 function rowMatches(row: UsageRow, needle: string): boolean {
   if (!needle) return true;
   const values = [row.credential.name, row.credential.handle, row.credential.type, row.label];
+  values.push(...(row.credential.duplicateSettings || []));
   for (const item of row.usage?.agents || []) values.push(item.name);
   for (const item of row.usage?.commands || []) values.push(item.name);
   return values.some((value) => String(value || "").toLowerCase().includes(needle));

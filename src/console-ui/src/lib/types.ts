@@ -91,6 +91,7 @@ export interface HandleSummary {
   source?: string;
   fingerprint: string;
   policy: SecretPolicy;
+  duplicateSettings?: string[];
   details?: HandleDetails;
 }
 
